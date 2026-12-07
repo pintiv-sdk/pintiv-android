@@ -1,0 +1,261 @@
+package dev.pintiv.feedback.ui
+
+import java.util.UUID
+
+/** The kind of feedback the person picked, as the API names it (`meta.type`). */
+internal enum class FeedbackType(val apiValue: String) { IDEA("idea"), PROBLEM("problem") }
+
+/** A box the person drew to hide part of the screenshot, 0 to 1 across and down the image. */
+internal data class NormalizedRect(val left: Float, val top: Float, val right: Float, val bottom: Float) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+
+    fun contains(x: Float, y: Float): Boolean = x >= left && x <= right && y >= top && y <= bottom
+
+    companion object {
+        /** The box between two points, ordered and kept inside the image; null when it has no area. */
+        fun between(x1: Float, y1: Float, x2: Float, y2: Float): NormalizedRect? {
+            if (!(x1.isFinite() && y1.isFinite() && x2.isFinite() && y2.isFinite())) return null
+            val l = minOf(x1, x2).coerceIn(0f, 1f)
+            val r = maxOf(x1, x2).coerceIn(0f, 1f)
+            val t = minOf(y1, y2).coerceIn(0f, 1f)
+            val b = maxOf(y1, y2).coerceIn(0f, 1f)
+            return if (r > l && b > t) NormalizedRect(l, t, r, b) else null
+        }
+    }
+}
+
+/** How the screenshot was taken (the submission's `meta.capture`), read on the main thread at capture time. */
+internal data class CaptureFacts(
+    val landscape: Boolean,
+    /** Pixels per dp. */
+    val scale: Double,
+    /** The safe area's top and bottom, in dp. */
+    val safeAreaTop: Double,
+    val safeAreaBottom: Double,
+    val keyboardVisible: Boolean,
+)
+
+/** Elapsed time in milliseconds, from a clock that never goes back (SystemClock.elapsedRealtime in the app). */
+internal fun interface Clock {
+    fun nowMillis(): Long
+}
+
+/**
+ * One piece of feedback being written, in memory only: never written to disk, a cache or a log.
+ *
+ * The screenshot is the capture's masked JPEG; the person's own masks stay separate until [FeedbackSender] time,
+ * when [ScreenshotFinalizer] paints them into a new JPEG. The idempotency key is made with the draft and kept for
+ * every send and "Try again" of the same content; changing the content after a send gives it a new key, so the
+ * server never sees one key used for two different bodies.
+ */
+internal class Draft(
+    var screenshotJpeg: ByteArray?,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    /** The app's own masks, 0 to 1 across and down (shown in review as "Hidden by the app"). */
+    val appMasks: List<NormalizedRect>,
+    val screenId: String?,
+    private val keys: () -> String = { UUID.randomUUID().toString() },
+    /**
+     * The scope (project key and API server, [draftScope]) the draft was written under: it is only ever
+     * restored and sent under the same one.
+     */
+    val scope: String? = null,
+    /** How the screenshot was taken, or null (text-only, or unknown). */
+    val capture: CaptureFacts? = null,
+) {
+    var comment: String = ""
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+    var type: FeedbackType? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+    var pin: NormalizedPoint? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+    /** Whether the person signed in for update emails (the submission's `wantsUpdates`): part of the body. */
+    var wantsUpdates: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+    private val masks = ArrayList<NormalizedRect>()
+
+    /** The person's masks, oldest first. */
+    val customerMasks: List<NormalizedRect> get() = masks
+
+    var idempotencyKey: String = keys()
+        private set
+
+    /** Whether a send of the current content was attempted: the next change needs a new key. */
+    private var sent = false
+
+    /** The JPEG with the person's masks painted in, made for the last send; dropped when the content changes. */
+    var finalJpeg: ByteArray? = null
+
+    val hasScreenshot: Boolean get() = screenshotJpeg != null
+
+    fun addMask(r: NormalizedRect): Boolean {
+        if (masks.size >= MAX_CUSTOMER_MASKS) return false
+        masks.add(r)
+        changed()
+        return true
+    }
+
+    fun removeMask(r: NormalizedRect): Boolean {
+        val removed = masks.remove(r)
+        if (removed) changed()
+        return removed
+    }
+
+    fun replaceMasks(list: List<NormalizedRect>) {
+        if (list == masks) return
+        masks.clear()
+        masks.addAll(list.take(MAX_CUSTOMER_MASKS))
+        changed()
+    }
+
+    /** Drops the screenshot, its pin and masks: the draft goes on text-only. */
+    fun removeScreenshot() {
+        if (screenshotJpeg == null) return
+        screenshotJpeg = null
+        finalJpeg = null
+        masks.clear()
+        pin = null
+        changed()
+    }
+
+    /** A send of the current content started: its key stays until the content changes. */
+    fun markSent() {
+        sent = true
+    }
+
+    private fun changed() {
+        finalJpeg = null
+        if (sent) {
+            sent = false
+            idempotencyKey = keys()
+        }
+    }
+
+    companion object {
+        const val MAX_COMMENT_CHARS: Int = 2_000
+
+        /** The person's masks are capped: a runaway gesture can't grow the draft without bound. */
+        const val MAX_CUSTOMER_MASKS: Int = 50
+
+        /** A closed draft lives this long, in memory only. */
+        const val TTL_MILLIS: Long = 24L * 60 * 60 * 1000
+    }
+}
+
+/**
+ * Keeps one draft after the flow closes (Close after a failure), for 24 hours from then, in memory only. Reopening
+ * feedback restores it once, under the same project key only. A timer drops it at 24 hours even if feedback never
+ * opens again, so the comment and screenshot don't stay in memory past then. Main thread.
+ */
+/**
+ * A kept draft's scope: the project key and the API base URL the network uses (null when it has none). Another key or
+ * server is another scope, so a draft written for one never goes to the other.
+ */
+internal fun draftScope(projectKey: String, baseUrl: String?): String = "$projectKey|${baseUrl ?: "none"}"
+
+internal class DraftStore(private val clock: Clock, private val scheduler: Scheduler? = null) {
+    private var kept: Draft? = null
+    private var keptAt: Long = 0
+    /**
+     * The timer counts the main looper's uptime, which stops in deep sleep: when it fires, the age is checked on the
+     * elapsed clock and it waits again for what's left. [sweep] (run when an activity resumes) drops a draft that
+     * aged out while the device slept.
+     */
+    private val expire: Runnable = object : Runnable {
+        override fun run() {
+            if (kept == null) return
+            val left = Draft.TTL_MILLIS - (clock.nowMillis() - keptAt)
+            if (left <= 0) clear() else scheduler?.postDelayed(this, left)
+        }
+    }
+
+    /** Drops the kept draft if it is 24 hours old (any project). */
+    fun sweep() {
+        if (kept == null) return
+        val age = clock.nowMillis() - keptAt
+        if (age < 0 || age >= Draft.TTL_MILLIS) clear()
+    }
+
+    fun keep(draft: Draft) {
+        kept = draft
+        keptAt = clock.nowMillis()
+        scheduler?.cancel(expire)
+        scheduler?.postDelayed(expire, Draft.TTL_MILLIS)
+    }
+
+    /** The kept draft for [scope], or null when there is none, it's 24 hours old or another project's or server's. */
+    fun peek(scope: String?): Draft? {
+        val d = kept ?: return null
+        val age = clock.nowMillis() - keptAt
+        if (age < 0 || age >= Draft.TTL_MILLIS || d.scope != scope) {
+            clear()
+            return null
+        }
+        return d
+    }
+
+    /** A send of the kept draft's content succeeded after all (it was closed mid-send): it's dropped. */
+    fun dropIfKey(idempotencyKey: String) {
+        if (kept?.idempotencyKey == idempotencyKey) clear()
+    }
+
+    /** Takes the live draft for [scope] out of the store (to restore it), or null. */
+    fun take(scope: String?): Draft? = peek(scope).also { if (it != null) clear() }
+
+    fun clear() {
+        kept = null
+        keptAt = 0
+        scheduler?.cancel(expire)
+    }
+
+    /** Whether a draft is still held in memory, whatever its age (tests). */
+    val holdsDraft: Boolean get() = kept != null
+}
+
+/**
+ * The boxes being drawn in review, kept on the session (not the view) so a recreation keeps them. Done and the back
+ * gesture commit them to the draft; the close button drops them. Main thread.
+ */
+internal class ReviewEdit {
+    var masks: List<NormalizedRect>? = null
+        private set
+
+    val isOpen: Boolean get() = masks != null
+
+    fun start(draft: Draft) {
+        if (masks == null) masks = ArrayList(draft.customerMasks)
+    }
+
+    fun update(list: List<NormalizedRect>) {
+        if (masks != null) masks = ArrayList(list.take(Draft.MAX_CUSTOMER_MASKS))
+    }
+
+    /** Leaves review: [keep] commits the boxes to the draft (Done, back), else drops them (close). */
+    fun leave(draft: Draft?, keep: Boolean) {
+        val m = masks ?: return
+        masks = null
+        if (keep) draft?.replaceMasks(m)
+    }
+}

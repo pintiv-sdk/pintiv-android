@@ -1,0 +1,276 @@
+package dev.pintiv.feedback.ui
+
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.animation.LinearInterpolator
+import android.widget.TextView
+import dev.pintiv.feedback.PintivTheme
+
+/** The design's icons (Material Symbols, from the frames' SVGs), as path data in their own units. */
+internal enum class Icon(val w: Float, val h: Float, val d: String) {
+    CLOSE(28f, 28f, "M2.8 28L0 25.2L11.2 14L0 2.8L2.8 0L14 11.2L25.2 0L28 2.8L16.8 14L28 25.2L25.2 28L14 16.8L2.8 28Z"),
+    CHEVRON(15f, 24f, "M9.2 12L0 2.8L2.8 0L14.8 12L2.8 24L0 21.2L9.2 12Z"),
+    CHECK(24.45f, 18.04f, "M8.55 18.0375L0 9.4875L2.1375 7.35L8.55 13.7625L22.3125 0L24.45 2.1375L8.55 18.0375Z"),
+    BELL(32f, 40f, "M0 34V30H4V16C4 13.2333 4.83333 10.7833 6.5 8.65C8.16667 6.48333 10.3333 5.06666 13 4.4V3C13 2.16667 " +
+        "13.2833 1.46667 13.85 0.899998C14.45 0.299999 15.1667 0 16 0C16.8333 0 17.5333 0.299999 18.1 0.899998C18.7 1.46667 19 " +
+        "2.16667 19 3V4.4C21.6667 5.06666 23.8333 6.48333 25.5 8.65C27.1667 10.7833 28 13.2333 28 16V30H32V34H0ZM16 40C14.9 40 " +
+        "13.95 39.6167 13.15 38.85C12.3833 38.05 12 37.1 12 36H20C20 37.1 19.6 38.05 18.8 38.85C18.0333 39.6167 17.1 40 16 40ZM8 " +
+        "30H24V16C24 13.8 23.2167 11.9167 21.65 10.35C20.0833 8.78333 18.2 8 16 8C13.8 8 11.9167 8.78333 10.35 10.35C8.78333 " +
+        "11.9167 8 13.8 8 16V30Z"),
+    ERROR(40f, 40f, "M20 30C20.5667 30 21.0417 29.8083 21.425 29.425C21.8083 29.0417 22 28.5667 22 28C22 27.4333 21.8083 26.9583 " +
+        "21.425 26.575C21.0417 26.1917 20.5667 26 20 26C19.4333 26 18.9583 26.1917 18.575 26.575C18.1917 26.9583 18 27.4333 18 " +
+        "28C18 28.5667 18.1917 29.0417 18.575 29.425C18.9583 29.8083 19.4333 30 20 30ZM18 22H22V10H18V22ZM20 40C17.2333 40 " +
+        "14.6333 39.475 12.2 38.425C9.76667 37.375 7.65 35.95 5.85 34.15C4.05 32.35 2.625 30.2333 1.575 27.8C0.525 25.3667 0 " +
+        "22.7667 0 20C0 17.2333 0.525 14.6333 1.575 12.2C2.625 9.76667 4.05 7.65 5.85 5.85C7.65 4.05 9.76667 2.625 12.2 " +
+        "1.575C14.6333 0.525 17.2333 0 20 0C22.7667 0 25.3667 0.525 27.8 1.575C30.2333 2.625 32.35 4.05 34.15 5.85C35.95 7.65 " +
+        "37.375 9.76667 38.425 12.2C39.475 14.6333 40 17.2333 40 20C40 22.7667 39.475 25.3667 38.425 27.8C37.375 30.2333 35.95 " +
+        "32.35 34.15 34.15C32.35 35.95 30.2333 37.375 27.8 38.425C25.3667 39.475 22.7667 40 20 40Z"),
+}
+
+/** Draws an [Icon] at [sizeDp] × its aspect, in [color]. Even-odd, so the error icon's mark is cut out. */
+internal class IconDrawable(context: Context, icon: Icon, widthDp: Float, color: Int) : Drawable() {
+    private val w = context.dp(Math.round(widthDp))
+    private val h = Math.round(w * icon.h / icon.w)
+    private val path = Path()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color; style = Paint.Style.FILL }
+
+    init {
+        val raw = Path().apply { fillType = Path.FillType.EVEN_ODD }
+        SvgPath.append(raw, icon.d)
+        val m = Matrix()
+        m.setScale(w / icon.w, h / icon.h)
+        raw.transform(m, path)
+        path.fillType = Path.FillType.EVEN_ODD
+    }
+
+    private var mirrored = false
+
+    override fun setAutoMirrored(mirrored: Boolean) {
+        this.mirrored = mirrored
+    }
+
+    override fun isAutoMirrored(): Boolean = mirrored
+
+    override fun getIntrinsicWidth(): Int = w
+    override fun getIntrinsicHeight(): Int = h
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        canvas.save()
+        canvas.translate(b.left + (b.width() - w) / 2f, b.top + (b.height() - h) / 2f)
+        // A chevron points the other way in right-to-left layouts.
+        if (mirrored && layoutDirection == android.util.LayoutDirection.RTL) canvas.scale(-1f, 1f, w / 2f, h / 2f)
+        canvas.drawPath(path, paint)
+        canvas.restore()
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Drawable API")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+/** Material 3 type roles used by the frames, in sp so they follow the system font size. */
+internal enum class Type(val sp: Float, val medium: Boolean) {
+    TITLE_LARGE(22f, false),
+    HEADLINE_SMALL(24f, false),
+    BODY_LARGE(16f, false),
+    BODY_MEDIUM(14f, false),
+    BODY_SMALL(12f, false),
+    LABEL_LARGE(14f, true),
+    LABEL_MEDIUM(12f, true),
+    LABEL_BUTTON(16f, true),
+}
+
+internal fun TextView.style(type: Type, color: Int) {
+    setTextSize(TypedValue.COMPLEX_UNIT_SP, type.sp)
+    typeface = Typeface.create(if (type.medium) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+    setTextColor(color)
+    includeFontPadding = true
+}
+
+internal fun rounded(color: Int, radiusPx: Float, strokeColor: Int? = null, strokePx: Int = 0): GradientDrawable =
+    GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radiusPx
+        if (strokeColor != null && strokePx > 0) setStroke(strokePx, strokeColor)
+    }
+
+/** A ripple over [content], so touches show on every control. */
+internal fun ripple(content: Drawable?, mask: Drawable?, rippleColor: Int = 0x1F040838): RippleDrawable =
+    RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+
+/**
+ * A Material 3 button as a TextView: [kind] picks filled, tonal, outlined or text. At least 48 dp tall for touch;
+ * [visualHeightDp] is the drawn height (the rest is transparent touch area).
+ */
+internal enum class ButtonKind { FILLED, TONAL, OUTLINED, TEXT }
+
+@SuppressLint("ViewConstructor")
+internal class PintivButton(
+    context: Context,
+    private val theme: PintivTheme,
+    kind: ButtonKind,
+    textRes: Int,
+    visualHeightDp: Int = 40,
+    type: Type = Type.LABEL_LARGE,
+) : TextView(context) {
+    var kind: ButtonKind = kind
+        set(value) {
+            field = value
+            restyle()
+        }
+    private val visualHeight = visualHeightDp
+    private val textType = type
+
+    init {
+        setText(textRes)
+        gravity = Gravity.CENTER
+        minHeight = dp(maxOf(48, visualHeightDp))
+        minimumHeight = dp(maxOf(48, visualHeightDp))
+        minWidth = dp(48)
+        isClickable = true
+        isFocusable = true
+        restyle()
+    }
+
+    private fun restyle() {
+        style(textType, when (kind) {
+            ButtonKind.FILLED -> theme.onPrimary
+            ButtonKind.TONAL -> theme.onPrimaryContainer
+            ButtonKind.OUTLINED -> theme.onSurfaceVariant
+            ButtonKind.TEXT -> theme.primary
+        })
+        val r = dpF(100f)
+        val fill = when (kind) {
+            ButtonKind.FILLED -> rounded(theme.primary, r)
+            ButtonKind.TONAL -> rounded(theme.primaryContainer, r)
+            ButtonKind.OUTLINED -> rounded(0, r, theme.outlineVariant, dp(1))
+            ButtonKind.TEXT -> null
+        }
+        val inset = ((maxOf(48, visualHeight) - visualHeight) / 2f).let { dp(Math.round(it)) }
+        val content = fill?.let { InsetDrawable(it, 0, inset, 0, inset) }
+        val mask = InsetDrawable(rounded(0xFF000000.toInt(), r), 0, inset, 0, inset)
+        background = ripple(content, mask, SheetTheme.ripple(theme))
+        refreshEnabled()
+    }
+
+    /** Setting a background resets the padding to the drawable's: the button's own padding goes back on after. */
+    private fun applyPadding() {
+        val horizontal = if (kind == ButtonKind.TEXT) 12 else 24
+        setPadding(dp(horizontal), 0, dp(horizontal), 0)
+    }
+
+    override fun setEnabled(enabled: Boolean) {
+        super.setEnabled(enabled)
+        refreshEnabled()
+    }
+
+    /** Disabled filled buttons: on-surface at 8% with text at 38%, as Material 3 and frame 3:3482 draw them. */
+    private fun refreshEnabled() {
+        if (kind != ButtonKind.FILLED) {
+            alpha = if (isEnabled) 1f else 0.38f
+            applyPadding()
+            return
+        }
+        alpha = 1f
+        val r = dpF(100f)
+        val inset = dp(Math.round((maxOf(48, visualHeight) - visualHeight) / 2f))
+        if (isEnabled) {
+            setTextColor(theme.onPrimary)
+            // On the filled color: on-primary at 16%, visible on the blue and on the dark sheet's light fill.
+            background = ripple(InsetDrawable(rounded(theme.primary, r), 0, inset, 0, inset), InsetDrawable(rounded(0xFF000000.toInt(), r), 0, inset, 0, inset), withAlpha(theme.onPrimary, 0.16f))
+        } else {
+            setTextColor(withAlpha(theme.onSurface, 0.38f))
+            background = InsetDrawable(rounded(withAlpha(theme.onSurface, 0.08f), r), 0, inset, 0, inset)
+        }
+        applyPadding()
+    }
+}
+
+internal fun withAlpha(color: Int, a: Float): Int = (Math.round(a.coerceIn(0f, 1f) * 255) shl 24) or (color and 0x00FFFFFF)
+
+/** The sending spinner: a ring that turns, or stands still when the system's animations are off. */
+internal class SpinnerView(context: Context, color: Int) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.STROKE
+        strokeWidth = context.dpF(2.5f)
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val oval = RectF()
+    private var angle = 0f
+    private var animator: ValueAnimator? = null
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    /**
+     * Turns only while it is really on screen (it and every parent visible, in a visible window): hidden inside the
+     * composer until a send starts, it costs the main thread nothing.
+     */
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (SpinnerPolicy.shouldRun(isVisible, isAttachedToWindow, animationsEnabled(context))) start() else stop()
+    }
+
+    override fun onDetachedFromWindow() {
+        stop()
+        super.onDetachedFromWindow()
+    }
+
+    private fun start() {
+        if (animator != null) return
+        animator = ValueAnimator.ofFloat(0f, 360f).apply {
+            duration = 900
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener { angle = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
+    private fun stop() {
+        animator?.cancel()
+        animator = null
+    }
+
+    /** Whether the animation is running (for tests). */
+    val isSpinning: Boolean get() = animator != null
+
+    override fun onDraw(canvas: Canvas) {
+        val s = paint.strokeWidth
+        oval.set(s, s, width - s, height - s)
+        canvas.drawArc(oval, angle - 90f, 270f, false, paint)
+    }
+}
+
+/** When the sending spinner turns. Pure, for JVM tests. */
+internal object SpinnerPolicy {
+    fun shouldRun(aggregatedVisible: Boolean, attached: Boolean, animations: Boolean): Boolean =
+        aggregatedVisible && attached && animations
+}

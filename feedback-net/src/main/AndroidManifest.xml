@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The API is reached over HTTPS. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application>
+        <!-- Holds a browser sign-in (opens the Custom Tab, comes back when it ends). Invisible, not exported. -->
+        <activity
+            android:name="dev.pintiv.feedback.net.PintivAuthActivity"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale|locale|layoutDirection"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Receives the project's return URL. Unexported and with no intent filter here: the host app adds both for its
+             own return URL (see the README), so nothing opens it unless the app asks. -->
+        <activity
+            android:name="dev.pintiv.feedback.net.PintivAuthRedirectActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>
