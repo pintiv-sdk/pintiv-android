@@ -30,7 +30,7 @@ internal class Credentials(
 /**
  * Builds the API's requests, exactly as the API's OpenAPI contract specifies them, and reads its answers. Pure: no I/O.
  */
-internal class ApiClient(private val baseUrl: String) {
+internal class ApiClient(private val baseUrl: String, private val build: SdkBuild = SdkBuild.STORE) {
 
     /**
      * `GET /v1/sdk/config`, with the install status headers the spec defines for the native SDKs (`getSdkConfig`'s
@@ -93,6 +93,77 @@ internal class ApiClient(private val baseUrl: String) {
         "$baseUrl/v1/auth/google/start?projectKey=${enc(c.projectKey)}&installId=${enc(c.installId)}" +
             "&codeChallenge=${enc(codeChallenge)}&codeChallengeMethod=S256"
 
+    // --- Pins, threads, replies, upvotes ---
+
+    /**
+     * `GET /v1/sdk/pins`, with [query]'s screen, scope and filters as query parameters; null when the screen is empty.
+     * Answers up to [MAX_PINS_RESPONSE_BYTES].
+     */
+    fun pins(c: Credentials, query: PinsQuery): HttpRequest? {
+        val q = PinsParser.pinsQuery(query) ?: return null
+        return HttpRequest("GET", "$baseUrl/v1/sdk/pins?$q", sdkHeaders(c), maxResponseBytes = MAX_PINS_RESPONSE_BYTES)
+    }
+
+    /**
+     * `GET /v1/sdk/feedback/{id}/thread`. [id] must be UUID-shaped (checked by the caller with [PinsParser.isUuid]).
+     * A thread holds up to 201 texts of 5,000 characters: its answer may be up to [MAX_THREAD_RESPONSE_BYTES].
+     */
+    fun thread(c: Credentials, id: String): HttpRequest =
+        HttpRequest("GET", feedbackUrl(id, "thread"), sdkHeaders(c), maxResponseBytes = MAX_THREAD_RESPONSE_BYTES)
+
+    /** `POST /v1/sdk/feedback/{id}/replies` with `{"text": ...}` (checked by the caller with [PinsParser.isValidReply]). */
+    fun reply(c: Credentials, id: String, text: String): HttpRequest = HttpRequest(
+        "POST", feedbackUrl(id, "replies"), sdkHeaders(c),
+        JSONObject().put("text", text).toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8",
+    )
+
+    /** `PUT` (add) or `DELETE` (remove) `/v1/sdk/feedback/{id}/upvote`, with no body. */
+    fun upvote(c: Credentials, id: String, upvoted: Boolean): HttpRequest =
+        HttpRequest(if (upvoted) "PUT" else "DELETE", feedbackUrl(id, "upvote"), sdkHeaders(c))
+
+    /** `POST /v1/sdk/similar` with `{screen, text}`; null when either is empty. The body is never logged. */
+    fun similar(c: Credentials, screen: String?, text: String?): HttpRequest? {
+        val body = FeedbackParser.similarBody(screen, text) ?: return null
+        return HttpRequest("POST", "$baseUrl/v1/sdk/similar", sdkHeaders(c), body.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8")
+    }
+
+    /** `GET /v1/sdk/me/feedback`: up to 100 items (with thumbnail links), up to [MAX_MY_FEEDBACK_RESPONSE_BYTES]. */
+    fun myFeedback(c: Credentials): HttpRequest =
+        HttpRequest("GET", "$baseUrl/v1/sdk/me/feedback", sdkHeaders(c), maxResponseBytes = MAX_MY_FEEDBACK_RESPONSE_BYTES)
+
+    /** `POST /v1/sdk/me/feedback/{id}/seen`, no body. */
+    fun seen(c: Credentials, id: String): HttpRequest {
+        require(PinsParser.isUuid(id)) { "not a feedback ID" }
+        return HttpRequest("POST", "$baseUrl/v1/sdk/me/feedback/${id.lowercase(java.util.Locale.ROOT)}/seen", sdkHeaders(c))
+    }
+
+    /**
+     * A My feedback thumbnail: `GET` [url], which must be on this API's own server (checked here too); no redirects
+     * (the transport never follows one), at most [MAX_THUMBNAIL_BYTES].
+     */
+    fun thumbnail(c: Credentials, url: String): HttpRequest? {
+        if (!FeedbackParser.isApiUrl(url, baseUrl)) return null
+        val headers = sdkHeaders(c).toMutableMap()
+        headers["Accept"] = "image/jpeg, image/png, image/webp"
+        return HttpRequest("GET", url, headers, maxResponseBytes = MAX_THUMBNAIL_BYTES)
+    }
+
+    val apiBase: String get() = baseUrl
+
+    private fun feedbackUrl(id: String, route: String): String {
+        require(PinsParser.isUuid(id)) { "not a feedback ID" }
+        return "$baseUrl/v1/sdk/feedback/${id.lowercase(java.util.Locale.ROOT)}/$route"
+    }
+
+    /** The SDK routes' headers: the common ones, JSON, and the identity token and session when there are. */
+    private fun sdkHeaders(c: Credentials): Map<String, String> {
+        val headers = common(c).toMutableMap()
+        headers["Accept"] = JSON
+        c.identityToken?.let { headers["Authorization"] = "Bearer $it" }
+        c.sessionToken?.let { headers["X-Pintiv-Session"] = it }
+        return headers
+    }
+
     private fun jsonPost(c: Credentials, path: String, body: JSONObject): HttpRequest = HttpRequest(
         "POST", "$baseUrl$path", common(c) + ("Accept" to JSON), body.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8",
     )
@@ -103,6 +174,8 @@ internal class ApiClient(private val baseUrl: String) {
         // On every request (the server reads it as the platform and version when the config's own headers are
         // missing). This replaces the platform's default User-Agent, which names the device.
         "User-Agent" to "pintiv-android/$SDK_VERSION",
+        // What kind of build is calling (debug, internal or store): the server's tester check, on every request.
+        HEADER_BUILD to build.wireName,
     )
 
     companion object {
@@ -112,7 +185,7 @@ internal class ApiClient(private val baseUrl: String) {
          * The SDK's version, sent as `meta.sdkVersion`, in the User-Agent and as the config's `X-Pintiv-Sdk-Version`.
          * Matches `pintiv.version` in gradle.properties: the version every module is published at.
          */
-        const val SDK_VERSION: String = "0.2.0"
+        const val SDK_VERSION: String = "0.3.0"
 
         /** This SDK, as `meta.platform` and the config's `X-Pintiv-Platform` name it. */
         const val PLATFORM: String = "android"
@@ -120,6 +193,22 @@ internal class ApiClient(private val baseUrl: String) {
         const val HEADER_PLATFORM: String = "X-Pintiv-Platform"
         const val HEADER_SDK_VERSION: String = "X-Pintiv-Sdk-Version"
         const val HEADER_APP_ID: String = "X-Pintiv-App-Id"
+        const val HEADER_BUILD: String = "X-Pintiv-Build"
+
+        /** The pins answer's cap: 50 pins of a 140-character preview, with room for escapes. */
+        const val MAX_PINS_RESPONSE_BYTES: Int = 256 * 1024
+
+        /** My feedback's cap, as iOS's: 100 items of a 140-character preview and a 2,048-character link, with room. */
+        const val MAX_MY_FEEDBACK_RESPONSE_BYTES: Int = 1024 * 1024
+
+        /** A My feedback thumbnail's cap (a JPEG at most 320 pixels wide). */
+        const val MAX_THUMBNAIL_BYTES: Int = 256 * 1024
+
+        /**
+         * The thread answer's cap: a comment and 200 replies of up to 5,000 code points each, at up to 4 bytes each in
+         * UTF-8 (about 4 MB), with room for the JSON around them.
+         */
+        const val MAX_THREAD_RESPONSE_BYTES: Int = 5 * 1024 * 1024
 
         /** The spec's `X-Pintiv-App-Id` format (`SdkAppId`). */
         private val APP_ID = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
@@ -173,7 +262,18 @@ internal class ApiClient(private val baseUrl: String) {
                         "annotation",
                         JSONObject().put("type", "pin").put("x", round4(x)).put("y", round4(y)),
                     )
+                    // The pin's anchor (M2q2): only with the pin, at most 1,024 bytes; one that can't be read is left out.
+                    content.anchorJson?.let { a ->
+                        if (a.toByteArray(Charsets.UTF_8).size <= MAX_ANCHOR_BYTES) {
+                            try {
+                                meta.put("anchor", JSONObject(a))
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
                 }
+                // The marks drawn on it (arrows, boxes, strokes); hidden areas are already in its pixels.
+                Annotations.json(content.annotations)?.let { meta.put("annotations", it) }
                 meta.put(
                     "capture",
                     JSONObject()
@@ -192,6 +292,9 @@ internal class ApiClient(private val baseUrl: String) {
             }
             return meta
         }
+
+        /** `PinAnchor`: at most 1,024 bytes as JSON. */
+        const val MAX_ANCHOR_BYTES: Int = 1024
 
         /** The spec's `signIn.callbackScheme` pattern. */
         private val CALLBACK_SCHEME = Regex("^[a-z][a-z0-9+.-]{1,62}$")
@@ -271,6 +374,13 @@ internal class ApiClient(private val baseUrl: String) {
                 // Tolerant on its own: a bad `entry` falls back to capture, never fails the whole config.
                 entry = EntryParser.fromConfig(o),
                 display = DisplayParser.fromConfig(o),
+                // Tolerant on their own too: a bad `features` is every feature off, bad statuses are skipped.
+                features = PinsParser.features(o),
+                statuses = PinsParser.statuses(o),
+                // "Powered by pintiv": shown unless the server says false (absent is true).
+                poweredBy = branding.opt("poweredBy") != false,
+                // The intro tour's switches: optional, tolerant on their own (a bad `tour` is the defaults).
+                tour = TourParser.fromConfig(o),
             )
         } catch (_: Throwable) {
             null

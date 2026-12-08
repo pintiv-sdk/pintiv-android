@@ -82,13 +82,18 @@ internal class DraftContent(
     var wantsUpdates: Boolean? = null,
     /** `meta.context`: the app's context when the draft was made (fixed, so every retry sends the same body). */
     var context: Map<String, String> = emptyMap(),
+    /** `meta.annotations`: the marks drawn on the screenshot (sent only with it). */
+    var annotations: List<AnnotationMark> = emptyList(),
+    /** `meta.anchor`: the pin's anchor as the API's JSON (at most 1,024 bytes), sent only with the pin. */
+    var anchorJson: String? = null,
 ) {
-    fun copy(): DraftContent = DraftContent(comment, type, screenId, contactEmail, pinX, pinY, screenshot, wantsUpdates, context)
+    fun copy(): DraftContent =
+        DraftContent(comment, type, screenId, contactEmail, pinX, pinY, screenshot, wantsUpdates, context, annotations, anchorJson)
 
     /** The same content (the screenshot by identity: it's never edited). */
     fun sameAs(o: DraftContent): Boolean = comment == o.comment && type == o.type && screenId == o.screenId &&
         contactEmail == o.contactEmail && pinX == o.pinX && pinY == o.pinY && screenshot === o.screenshot &&
-        wantsUpdates == o.wantsUpdates && context == o.context
+        wantsUpdates == o.wantsUpdates && context == o.context && annotations == o.annotations && anchorJson == o.anchorJson
 }
 
 /**

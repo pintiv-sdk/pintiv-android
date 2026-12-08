@@ -24,8 +24,10 @@ internal class NetCore(
     private val appId: () -> String? = { null },
     private val retry: RetryPolicy = RetryPolicy(),
     private val pkce: Pkce = Pkce(),
+    /** What kind of build is calling ([SdkBuild.of]): sent as `X-Pintiv-Build` on every request. */
+    val build: SdkBuild = SdkBuild.STORE,
 ) {
-    val api = ApiClient(baseUrl)
+    val api = ApiClient(baseUrl, build)
 
     fun matches(key: String, base: String): Boolean = projectKey == key && baseUrl == base
 
@@ -92,6 +94,12 @@ internal class NetCore(
     fun context(): Map<String, String> = context
 
     fun identityToken(): String? = identityToken
+
+    /**
+     * Whether this caller is a tester, as the server decides it: a debug or internal build, or an identity token whose
+     * payload has `tester: true` (read unverified; the server checks the signature). Never throws.
+     */
+    fun isTester(): Boolean = build.isTester || IdentityClaims.isTester(identityToken)
 
     /**
      * Clears identity, context, the session (also revoking it on the server, best effort) and the draft, and forgets
@@ -240,7 +248,7 @@ internal class NetCore(
     private var configInFlight = false
     private val configWaiters = ArrayList<PintivCallback<SdkConfig?>>()
 
-    /** Set by a `403 feedback_disabled` on any route, until a config says feedback is on. */
+    /** Set by a `403` on any route (but `feature_off`), until a config says feedback is on. */
     @Volatile
     private var disabledByServer = false
 
@@ -289,7 +297,7 @@ internal class NetCore(
                 if (fetched == null) NetLog.d("config: malformed answer (kept the last copy)")
             } else {
                 NetLog.d("config: ${r.status} ${ApiClient.errorCode(r.body) ?: ""}")
-                if (r.status == 403) disabledByServer = true
+                if (PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))) disabledByServer = true
             }
         } catch (_: IOException) {
             NetLog.d("config: network error (kept the last copy)")
@@ -373,6 +381,7 @@ internal class NetCore(
             content.screenshot = null
             content.pinX = null
             content.pinY = null
+            content.anchorJson = null
         }
         val problem = localProblem(content)
         if (problem != null) return finish(key, problem, null, cb)
@@ -429,7 +438,7 @@ internal class NetCore(
             error = PintivError.fromHttp(r.status, code)
             NetLog.d("submit: ${r.status} ${code ?: ""}")
             if (error.kind == PintivError.Kind.INVALID_SESSION) c.sessionToken?.let { dropSession(it) }
-            if (r.status == 403) disabledByServer = true
+            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
         } catch (_: IOException) {
             NetLog.d("submit: network error")
             error = PintivError.network()
@@ -588,8 +597,9 @@ internal class NetCore(
                 cb?.let { deliver(it, PintivResult.Success(SignedInCustomer(s.method, s.email))) }
                 return
             }
-            if (r.status == 403) disabledByServer = true
-            signInFailed(cb, PintivError.fromHttp(r.status, ApiClient.errorCode(r.body)))
+            val code = ApiClient.errorCode(r.body)
+            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+            signInFailed(cb, PintivError.fromHttp(r.status, code))
         } catch (_: IOException) {
             signInFailed(cb, PintivError.network())
         } catch (t: Throwable) {
@@ -606,8 +616,9 @@ internal class NetCore(
                 cb?.let { deliver(it, PintivResult.Success(parse(r.body))) }
                 return
             }
-            if (r.status == 403) disabledByServer = true
-            signInFailed(cb, PintivError.fromHttp(r.status, ApiClient.errorCode(r.body)))
+            val code = ApiClient.errorCode(r.body)
+            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+            signInFailed(cb, PintivError.fromHttp(r.status, code))
         } catch (_: IOException) {
             signInFailed(cb, PintivError.network())
         } catch (t: Throwable) {
@@ -620,6 +631,109 @@ internal class NetCore(
         NetLog.d("sign-in failed: ${error.kind} ${error.httpStatus ?: ""}")
         emit(NetEvent.SIGN_IN_FAILED)
         cb?.let { deliver(it, PintivResult.Failure(error)) }
+    }
+
+    // --- Pins, threads, replies, upvotes ---
+
+    /**
+     * `GET /v1/sdk/pins`: the pins on [query]'s screen. One attempt, no retries. [cb] gets the [PinList], or the
+     * failure: [PintivError.Kind.INVALID_REQUEST] for an empty screen (nothing sent), [PintivError.Kind.FEATURE_OFF],
+     * [PintivError.Kind.NETWORK] (no connection, or an unreadable answer) and the rest of [PintivError.fromHttp].
+     */
+    fun fetchPins(query: PinsQuery, cb: PintivCallback<PinList>) {
+        sdkCall("pins", cb, PinsParser::pinList) { c -> api.pins(c, query) }
+    }
+
+    /** `GET /v1/sdk/feedback/{id}/thread`. An [id] that isn't a UUID fails [PintivError.Kind.NOT_FOUND], with nothing sent. */
+    fun fetchThread(id: String, cb: PintivCallback<SdkThread>) {
+        if (!PinsParser.isUuid(id)) return failLocally("thread", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("thread", cb, PinsParser::thread) { c -> api.thread(c, id) }
+    }
+
+    /**
+     * `POST /v1/sdk/feedback/{id}/replies`. Text that isn't 1 to 2,000 characters, is only white space or holds a NUL
+     * fails [PintivError.Kind.INVALID_REQUEST], and an [id] that isn't a UUID [PintivError.Kind.NOT_FOUND], with
+     * nothing sent. [cb] gets the reply as the thread lists it.
+     */
+    fun sendReply(id: String, text: String, cb: PintivCallback<SdkThreadReply>) {
+        if (!PinsParser.isUuid(id)) return failLocally("reply", cb, PintivError.Kind.NOT_FOUND)
+        if (!PinsParser.isValidReply(text)) return failLocally("reply", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("reply", cb, PinsParser::reply) { c -> api.reply(c, id, text) }
+    }
+
+    /** `PUT` ([upvoted]) or `DELETE` `/v1/sdk/feedback/{id}/upvote`. [cb] gets the upvotes now. */
+    fun setUpvote(id: String, upvoted: Boolean, cb: PintivCallback<UpvoteState>) {
+        if (!PinsParser.isUuid(id)) return failLocally("upvote", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("upvote", cb, PinsParser::upvote) { c -> api.upvote(c, id, upvoted) }
+    }
+
+    /**
+     * `POST /v1/sdk/similar`: up to 3 items like [text] on [screen]. An empty screen or text fails
+     * [PintivError.Kind.INVALID_REQUEST] with nothing sent. The text is never logged.
+     */
+    fun findSimilar(screen: String?, text: String?, cb: PintivCallback<List<SimilarItem>>) {
+        sdkCall("similar", cb, FeedbackParser::similar) { c -> api.similar(c, screen, text) }
+    }
+
+    /** `GET /v1/sdk/me/feedback`: the caller's own feedback, newest first. */
+    fun fetchMyFeedback(cb: PintivCallback<List<MyFeedbackItem>>) {
+        sdkCall("my feedback", cb, { body -> FeedbackParser.myFeedback(body, baseUrl) }) { c -> api.myFeedback(c) }
+    }
+
+    /** `POST /v1/sdk/me/feedback/{id}/seen`. */
+    fun markSeen(id: String, cb: PintivCallback<Unit>) {
+        if (!PinsParser.isUuid(id)) return failLocally("seen", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("seen", cb, { Unit }) { c -> api.seen(c, id) }
+    }
+
+    /** A My feedback thumbnail's bytes (the API's own server only, no redirects, capped). */
+    fun fetchThumbnail(url: String, cb: PintivCallback<ByteArray>) {
+        sdkCall("thumbnail", cb, { body -> body.takeIf { it.isNotEmpty() } }) { c -> api.thumbnail(c, url) }
+    }
+
+    private fun <T> failLocally(route: String, cb: PintivCallback<T>, kind: PintivError.Kind) {
+        NetLog.d("$route: not sent ($kind)")
+        deliver(cb, PintivResult.Failure(PintivError(kind)))
+    }
+
+    /**
+     * Runs one SDK route on the executor, with the identity token and session as they are then: one attempt. A `404`
+     * is [PintivError.Kind.NOT_FOUND] whatever its code; a `403` other than `feature_off` turns the remote off switch
+     * on, as on every route; a `401 invalid_session` clears the session it was sent with.
+     */
+    private fun <T> sdkCall(route: String, cb: PintivCallback<T>, parse: (ByteArray) -> T?, request: (Credentials) -> HttpRequest?) {
+        if (isRemotelyDisabled) return failLocally(route, cb, PintivError.Kind.DISABLED)
+        scheduler.execute {
+            val result: PintivResult<T> = try {
+                val c = credentials(withSession = true, withIdentity = true)
+                val req = request(c)
+                if (req == null) {
+                    NetLog.d("$route: not sent (invalid request)")
+                    PintivResult.Failure(PintivError(PintivError.Kind.INVALID_REQUEST))
+                } else {
+                    val r = transport.execute(req)
+                    if (r.isSuccess) {
+                        val value = parse(r.body)
+                        NetLog.d("$route: ${r.status}${if (value == null) " (malformed answer)" else ""}")
+                        if (value == null) PintivResult.Failure(PintivError(PintivError.Kind.NETWORK, httpStatus = r.status)) else PintivResult.Success(value)
+                    } else {
+                        val code = ApiClient.errorCode(r.body)
+                        NetLog.d("$route: ${r.status} ${code ?: ""}")
+                        val error = if (r.status == 404) PintivError(PintivError.Kind.NOT_FOUND, code, 404) else PintivError.fromHttp(r.status, code)
+                        if (error.kind == PintivError.Kind.INVALID_SESSION) c.sessionToken?.let { dropSession(it) }
+                        if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                        PintivResult.Failure(error)
+                    }
+                }
+            } catch (_: IOException) {
+                NetLog.d("$route: network error")
+                PintivResult.Failure(PintivError.network())
+            } catch (t: Throwable) {
+                NetLog.d("$route: failed (${t.javaClass.simpleName})")
+                PintivResult.Failure(PintivError(PintivError.Kind.UNKNOWN))
+            }
+            deliver(cb, result)
+        }
     }
 
     // --- Delivery ---

@@ -237,3 +237,42 @@ internal class KeystoreStore(context: Context, private val slot: StoreSlot = Sto
         private val INSTALL_ID = Regex("^[A-Za-z0-9._-]{1,128}$")
     }
 }
+
+/**
+ * The feedback UI's settings for the install (M2q2: the pintiv pin's side and height), in the SDK's one file
+ * (`pintiv_sdk.xml`), under `ui_` names: short values, never personal data. Call off the main thread only (the file is
+ * read and written here); never throws.
+ */
+@PintivInternalApi
+public object PintivUiSettings {
+    private const val PREFIX = "ui_"
+
+    /** The value of [key], or null. Off the main thread. */
+    @JvmStatic
+    public fun read(context: Context, key: String): String? = try {
+        (context.applicationContext ?: context).getSharedPreferences(KeystoreStore.FILE, Context.MODE_PRIVATE)
+            .getString(PREFIX + key, null)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Saves [value] (at most 64 characters) under [key]; null removes it. Off the main thread. */
+    @JvmStatic
+    public fun write(context: Context, key: String, value: String?): Boolean = write(context, key, value, 64)
+
+    /** The most characters [write] keeps for one value (the intro tour's state, a few hundred in practice). */
+    public const val MAX_VALUE_CHARS: Int = 4096
+
+    /**
+     * Saves [value] under [key] when it's at most [maxChars] characters (at most [MAX_VALUE_CHARS]); a longer one is
+     * cut to [maxChars]. Null removes it. Off the main thread.
+     */
+    @JvmStatic
+    public fun write(context: Context, key: String, value: String?, maxChars: Int): Boolean = try {
+        val edit = (context.applicationContext ?: context).getSharedPreferences(KeystoreStore.FILE, Context.MODE_PRIVATE).edit()
+        if (value == null) edit.remove(PREFIX + key) else edit.putString(PREFIX + key, value.take(maxChars.coerceIn(0, MAX_VALUE_CHARS)))
+        edit.commit()
+    } catch (_: Throwable) {
+        false
+    }
+}

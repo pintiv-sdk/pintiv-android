@@ -46,6 +46,10 @@ internal class Submission(
     val imageHeight: Int = 0,
     /** The draft's scope (project key and API server, [draftScope]): it's only ever sent to that server. */
     val scope: String? = null,
+    /** The drawing's marks (`meta.annotations`), only with a screenshot. */
+    val annotations: List<DrawnMark> = emptyList(),
+    /** The pin's anchor (`meta.anchor`) as JSON, sent only with the pin. */
+    val anchorJson: String? = null,
 )
 
 /** Runs code later on the main thread (Handler in the app, a fake in tests). */

@@ -18,7 +18,12 @@ import dev.pintiv.feedback.PintivTheme
 
 /** The success sheet (frame 5:699): a check in a tonal circle, the thanks and a line under it. */
 @SuppressLint("ViewConstructor")
-internal class SuccessView(context: Context, theme: PintivTheme) : LinearLayout(context) {
+internal class SuccessView(
+    context: Context,
+    theme: PintivTheme,
+    titleRes: Int = dev.pintiv.feedback.ui.R.string.pintiv_success_title,
+    bodyRes: Int = dev.pintiv.feedback.ui.R.string.pintiv_success_body,
+) : LinearLayout(context) {
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_HORIZONTAL
@@ -33,13 +38,13 @@ internal class SuccessView(context: Context, theme: PintivTheme) : LinearLayout(
         )
         addView(badge, LayoutParams(dp(72), dp(72)).apply { bottomMargin = dp(24) })
         addView(TextView(context).apply {
-            setText(dev.pintiv.feedback.ui.R.string.pintiv_success_title)
+            setText(titleRes)
             style(Type.HEADLINE_SMALL, theme.onSurface)
             gravity = Gravity.CENTER
             if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) })
         addView(TextView(context).apply {
-            setText(dev.pintiv.feedback.ui.R.string.pintiv_success_body)
+            setText(bodyRes)
             style(Type.BODY_MEDIUM, theme.onSurfaceVariant)
             gravity = Gravity.CENTER
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(24) })

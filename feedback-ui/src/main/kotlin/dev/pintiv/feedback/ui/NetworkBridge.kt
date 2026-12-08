@@ -57,7 +57,9 @@ internal object NetworkSender : FeedbackSender {
             PintivNetwork.setType(submission.type?.let { networkType(it) })
             val pin = submission.pin
             PintivNetwork.setPin(pin?.x, pin?.y)
+            PintivNetwork.setAnchor(if (pin != null) submission.anchorJson else null)
             PintivNetwork.setWantsUpdates(if (submission.wantsUpdates) true else null)
+            PintivNetwork.setAnnotations(if (shot != null) submission.annotations.map { it.toNet() } else emptyList())
             inFlight[key] = mutableListOf(done)
             PintivNetwork.submit(scope) { result ->
                 val o = outcome(result)

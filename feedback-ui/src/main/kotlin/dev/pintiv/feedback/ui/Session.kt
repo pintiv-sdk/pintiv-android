@@ -70,6 +70,51 @@ internal class Session(activity: Activity) {
     var sheetUp: Boolean = false
 
     var dialog: OverlayDialog? = null
+
+    /** The app's version name (read off the main thread at open), for the pins' version filter. */
+    @Volatile
+    var appVersion: String? = null
+
+    /** Pins on for this pin mode, decided once at open (config, level and any `feature_off`). */
+    var pinsSetup: PinsSetup? = null
+
+    /** This task's features (drawing, similar, the footer), decided once at open. */
+    var features: FeaturesSetup = FeaturesSetup.NONE
+
+    /** The drawing tools' marks and choices (kept across a recreation). */
+    val drawing: DrawingModel = DrawingModel()
+
+    /** Whether the drawing tools are open (frame 1b). */
+    var toolboxOpen: Boolean = false
+
+    /** Similar feedback's debounce, while the comment sheet can show it. */
+    var similar: SimilarController? = null
+
+    /** A similar item's upvote is on its way: Send and the other upvotes wait for its answer. */
+    var upvoting: Boolean = false
+
+    /** The flow ends with an upvote instead of a send ("Upvoted. Thanks!"). */
+    var upvotedInstead: Boolean = false
+    /** How feedback was opened (part E): `open`, `point_out` or `pin_here`. */
+    var entry: OpenEntry = OpenEntry.OPEN
+
+    /** `pinHere(from)`: the app's button on screen; pin mode spreads from it and the prompt points at it. */
+    var spreadFrom: android.graphics.Rect? = null
+
+    /** The comment sheet is lowered to a bar so the pin can move (part C, frame 8). */
+    var lowered: Boolean = false
+
+    /** The pin moved while the sheet was lowered (`pinMovedBeforeSend`, once per lowering). */
+    var movedWhileLowered: Boolean = false
+
+    /**
+     * The view tree's identities and frames when the screen was captured (M2q2): pins are anchored and placed against
+     * the layout the frozen screenshot shows. Dropped with the session.
+     */
+    var anchors: dev.pintiv.feedback.core.AnchorSnapshot? = null
+
+    /** pinHere's spread has run (it runs once, when the frozen screen first shows). */
+    var spreadDone: Boolean = false
     var closed: Boolean = false
 
     /** The open-to-visible time was recorded. */

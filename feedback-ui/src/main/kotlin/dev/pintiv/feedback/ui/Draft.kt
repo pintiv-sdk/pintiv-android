@@ -83,6 +83,16 @@ internal class Draft(
         set(value) {
             if (field != value) {
                 field = value
+                if (value == null) anchorJson = null
+                changed()
+            }
+        }
+
+    /** The pin's anchor as the API's JSON (`meta.anchor`, M2q2), read from the view tree when the pin was placed. */
+    var anchorJson: String? = null
+        set(value) {
+            if (field != value) {
+                field = value
                 changed()
             }
         }
@@ -95,6 +105,21 @@ internal class Draft(
             }
         }
     private val masks = ArrayList<NormalizedRect>()
+
+    /**
+     * The drawing tools' marks (arrows, boxes, strokes), sent as `meta.annotations` with the screenshot, and their
+     * hidden areas, painted black into its pixels with the person's masks before upload.
+     */
+    var drawing: DrawingOutput = DrawingOutput.EMPTY
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+
+    /** Every area painted black before upload: review's masks, then the drawing's hidden areas. */
+    val paintedMasks: List<NormalizedRect> get() = masks + drawing.hides
 
     /** The person's masks, oldest first. */
     val customerMasks: List<NormalizedRect> get() = masks
@@ -136,6 +161,7 @@ internal class Draft(
         screenshotJpeg = null
         finalJpeg = null
         masks.clear()
+        drawing = DrawingOutput.EMPTY
         pin = null
         changed()
     }

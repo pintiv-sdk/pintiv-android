@@ -1,8 +1,9 @@
 # pintiv Android SDK
 
 pintiv lets the people who use your app send visual feedback: they tap "Send feedback", drop a pin
-on a screenshot of the app (with private views masked) and write a comment. pintiv delivers it to
-your team.
+on a screenshot of the app (with private views masked), draw on it if they like, and write a
+comment. pintiv delivers it to your team. They can also see the pins others left on a screen, upvote
+and reply, and follow their own feedback in the app.
 
 - Android 7 (API 24) or later. Kotlin and Java apps, with Android Views or Jetpack Compose.
 - On Maven Central as `com.pintiv:pintiv`. No third-party runtime dependency: the Android framework
@@ -29,13 +30,13 @@ Then add pintiv to your app module:
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.pintiv:pintiv:0.2.0")
+    implementation("com.pintiv:pintiv:0.3.0")
     // Jetpack Compose apps, also:
-    implementation("com.pintiv:pintiv-compose:0.2.0")
+    implementation("com.pintiv:pintiv-compose:0.3.0")
 }
 ```
 
-Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.2.0'`.
+Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.3.0'`.
 
 Your app's `minSdk` must be 24 or more.
 
@@ -55,8 +56,8 @@ build is minified.
 
 ### Versions
 
-Releases follow [Semantic Versioning](https://semver.org) (`0.2.0`, `0.2.1`, …). Before 1.0.0 a
-minor release (`0.3.0`) may change the public API; patch releases never do. Each release's changes
+Releases follow [Semantic Versioning](https://semver.org) (`0.3.0`, `0.3.1`, …). Before 1.0.0 a
+minor release (`0.4.0`) may change the public API; patch releases never do. Each release's changes
 are in [CHANGELOG.md](CHANGELOG.md). A version on Maven Central never changes.
 
 ## Quick start
@@ -99,9 +100,16 @@ failure is dropped (debug builds log it).
 
 ## Configure
 
-`configure` stores the project key and the server, and registers activity lifecycle callbacks.
-Nothing else runs until feedback opens: no network, no file, no thread. Calling it again replaces the
-key and the server.
+`configure` stores the project key and the server, and registers activity lifecycle callbacks:
+no network, no file and no thread in the call. On the main thread's next turn, pintiv reads its small
+settings file off the main thread (the intro tour's state). Until feedback opens, the only other
+work is what the project's features ask for (see "In-app features"): the intro tour's tips, the
+screenshot prompt's callback (Android 14 and later) and the shake listener while an activity is
+resumed. Calling it again replaces the key and the server.
+
+`configure` also takes `haptics` (on by default): `Pintiv.configure(this, key, haptics = false)`
+turns off pintiv's few haptic moments (a pin dropping, feedback sent, …). The phone's own
+touch-feedback setting turns them off too.
 
 A new pintiv project gets a sandbox key (`pk_test_...`) at once. Use it while you integrate;
 screenshots sent with a sandbox key are deleted after 7 days.
@@ -170,14 +178,54 @@ project's settings, with no app update and no code:
 
 - **Point at the screen** (the default): feedback mode opens right away on the current screen.
 - **Let them choose**: a bottom sheet asks first. "Point out something" either starts feedback mode
-  on this screen, or shows pintiv's pin with a hint: the person goes to the screen they mean (the
-  app stays usable) and taps the pin, which opens feedback mode there. The pin's ✕, `open()` again,
-  or 10 minutes without a tap removes it. "Explore ideas" opens the project's ideas board (an
-  `https` link) in a Custom Tab, or the browser, with nothing added to the link. A tap outside,
-  swiping down, Close and back close the sheet.
+  on this screen, or shows pintiv's pin with a hint ("Go to the screen"): the person goes to the
+  screen they mean (the app stays usable) and taps the pin, which opens feedback mode there. The pin
+  can be dragged to either side and stays until its ✕: it comes back after each send, and while it
+  waits, `open()` is a tap on it. Turning pintiv off, `reset()` or another key also ends it. "My feedback" (when the project turns it on) lists the person's
+  own feedback. "Explore ideas" opens the project's ideas board (an `https` link) in a Custom Tab,
+  or the browser, with nothing added to the link. A tap outside, swiping down, Close and back close
+  the sheet.
 
 The sheets follow the system's font size, and the system's dark theme (the comment sheet only while
 the app keeps pintiv's default colors).
+
+### Three ways to open feedback
+
+pintiv draws nothing for your buttons; each picks how feedback opens with one call. All three make
+the same checks as `open()`.
+
+| Call | What your button opens |
+| --- | --- |
+| `Pintiv.open()` | Feedback, as the "Send feedback button" setting says. |
+| `Pintiv.pointOut(from = view)` | "Go to the screen" straight away, with no sheet: pintiv's pin flies from `view` (or fades in). |
+| `Pintiv.pinHere(from = view)` | Pin mode on this screen straight away, spreading from `view`. |
+
+```kotlin
+pinThisScreen.setOnClickListener { Pintiv.pinHere(it) }
+pointOutSomething.setOnClickListener { Pintiv.pointOut(it) }
+```
+
+From Java: `Pintiv.pointOut(view)`, `Pintiv.pinHere()`. When the project has pins off, both do what
+`open()` does; so does `pinHere` on an excluded screen.
+
+### In pin mode
+
+- **The comment sheet** lowers to a bar (drag its handle down) to show the whole screen and move the
+  pin. × asks before discarding a typed comment.
+- **Drag to scroll:** a drag before the pin drops hands the screen back, so the person can scroll
+  first and then tap pintiv's pin.
+- **Pins** (when the project turns them on): the pins already left on this screen show, numbered,
+  with a ‹ n of N › stepper. Tapping one opens its thread: the comment, its status, upvotes and
+  replies. Edge markers ("↑ 2 above", "↓ 1 below") lead to pins scrolled off screen, and Filters
+  narrows them: Show (All or Mine), app version, when, status and type.
+- **Drawing** (when the project turns it on): arrow, box, pen, highlight and hide, in four colors,
+  with undo. Hide is painted black into the screenshot on the device.
+- **Similar feedback** (when the project turns it on): from 12 characters, the comment sheet shows
+  up to 3 similar items from the same screen, which the person can upvote instead of sending.
+
+A dropped pin remembers the view it points at, so everyone's pins stay on the same views as the
+layout or the scroll changes. Give the views people comment on (rows, buttons, cards) resource IDs,
+or Compose test tags with `pintiv-compose`, for the best results.
 
 ### The floating button, turning pintiv off, and the theme
 
@@ -191,6 +239,41 @@ From Java: `Pintiv.setFloatingButtonEnabled(true)` and `Pintiv.setEnabled(false)
 button hides on excluded screens, while feedback is open and when the project turns feedback off.
 The feedback UI uses its own colors and never reads your app's theme; every `PintivTheme` color has
 a default.
+
+## In-app features
+
+Each project turns these on in pintiv's dashboard (In-app features), for everyone, for testers
+only, or not at all, with no app update. New projects start with drawing, My feedback and the
+screenshot prompt on, and similar feedback, pins and shake off. Testers are a debug build of the
+app, a build configured with `PintivApiHost.STAGING`, or a user whose identity token says
+`"tester": true`. Until the settings are read, a feature is off; the screenshot prompt and shake
+read them when they fire.
+
+| Setting | What it turns on |
+| --- | --- |
+| Drawing | The drawing tools in pin mode. |
+| Similar feedback | Similar items under the comment, from the same screen. |
+| Pins | Everyone's pins in pin mode, their threads, upvotes, replies and filters. |
+| My feedback | "My feedback" in the chooser: the person's own feedback, its status, the team's replies (a badge for new ones) and "Fixed in" a version. |
+| Screenshot prompt | Android 14 and later: after a system screenshot, a banner offers to send feedback for 6 seconds, with pintiv's own masked capture. The screenshot file is never read. |
+| Shake | Shaking the device opens feedback, while an activity is resumed (no permission needed). Before this launch has read the settings, pintiv listens unless an earlier launch's settings said off. |
+
+The project's settings can also turn off the intro tour and "Powered by pintiv" (a line under the
+chooser, the comment sheet and My feedback).
+
+## The intro tour
+
+A few tips, once per install: from the third visit (a launch, or a return after 30 minutes away),
+where to find Send feedback in your app; then, the first times, how pin mode works. Point the first
+tip at your own Send feedback button:
+
+```kotlin
+Pintiv.tour.anchor(sendFeedbackButton)       // Views; held weakly, null clears it
+Button(onClick = { Pintiv.open() }, modifier = Modifier.pintivTourAnchor()) { Text("Send feedback") } // Compose
+```
+
+Without an anchor, the tip shows the words the project's settings give (for example "Profile › Send
+feedback"), if any. `Pintiv.tour.show()` shows the pin mode tips again.
 
 ## Masking
 
@@ -276,9 +359,10 @@ values at most 100 characters, anything beyond dropped. Kept in memory only. Put
 personal data in it.
 
 Call `Pintiv.reset()` when the user signs out of your app. It clears the identity token, the
-context, the feedback sign-in session (also revoked on the server) and any unsent draft, closes an
-open feedback flow, and makes a new installation ID, so nothing sent afterwards links back to the
-user before.
+context, the feedback sign-in session (also revoked on the server), any unsent draft and the pins'
+filters, closes an open feedback flow (and the chooser, "Go to the screen", My feedback and the
+screenshot prompt), starts the intro tour over, and makes a new installation ID, so nothing sent
+afterwards links back to the user before.
 
 ## Sign-in for updates
 
@@ -353,18 +437,27 @@ or the comment. New events may be added, so give a `when` an `else` branch.
 
 ```kotlin
 Pintiv.onEvent { event -> Log.i("ExampleApp", "pintiv event ${event.eventName}") }
+Pintiv.onEventWithProperties { event, properties -> Log.i("ExampleApp", "${event.eventName} ${properties.entry}") }
 ```
+
+`onEventWithProperties` gets the same events with their `PintivEventProperties`: counts and short
+labels only, such as `entry` (how feedback opened: `open`, `point_out` or `pin_here`), `tool` or the
+tour's `tip`. Never text.
 
 ## Privacy
 
 ### What is sent
 
-All requests go over HTTPS to the server picked with `apiHost`, with no cookies and no HTTP cache.
-Every request carries the project key, the installation's random install ID and a `User-Agent` of
-`pintiv-android/<version>` (instead of the platform's, which names the device).
+All the SDK's own requests go over HTTPS to the server picked with `apiHost`, with no cookies and no
+HTTP cache. Each carries the project key, the installation's random install ID, a `User-Agent` of
+`pintiv-android/<version>` (instead of the platform's, which names the device) and an
+`X-Pintiv-Build` header: `debug` (a debuggable app), `internal` (`STAGING`) or `store`.
 
-- **Project settings**, when feedback opens: the platform (`android`), the SDK version and the app's
-  package name. Nothing about the device, the OS version or the user.
+- **Project settings**: when feedback opens (kept 10 minutes); for the intro tour's words, at most
+  once a launch from the second visit, when no anchor is set and none were read in the last day;
+  and on a system screenshot or a shake when none are in memory. They send the platform
+  (`android`), the SDK version and the app's package name. Nothing about the device, the OS version
+  or the user.
 - **A submission**, when the user sends:
   - the comment, and the feedback type when the user picked one;
   - whether the person asked for updates on it, when they signed in for them;
@@ -373,10 +466,25 @@ Every request carries the project key, the installation's random install ID and 
     manufacturer and model (for example `Google Pixel 8`), the SDK version and the locale;
   - the context from `setContext`, when set;
   - with a screenshot only: the masked JPEG, the pin's position, and the capture's size,
-    orientation, scale, insets and whether the keyboard was up;
+    orientation, scale, insets and whether the keyboard was up; the pin's anchor (the view's
+    resource ID name, Compose test tag or view-tree path of class names and positions, its
+    scrolling container's path and offset: never text or values, at most 1 KB); and the marks
+    drawn (each tool, color and points). Hidden areas are painted into the JPEG, not sent apart;
   - the identity token from `identify` and the sign-in session, when there are any.
+- **Similar feedback**, when the project turns it on: once the comment has 12 characters, after a
+  short pause, the comment typed so far and the screen name, to find similar items, even if the
+  feedback is never sent. Not stored by the SDK.
+- **Pins and My feedback**, when the project turns them on: the screen name and the filters chosen,
+  to list the screen's pins; opening a thread, an upvote, a reply's text; the list of the person's
+  own feedback, its screenshots' thumbnails (from the API's own server only) and "seen" for an
+  item.
+- The similar-feedback, pins and My feedback requests also carry the identity token and the
+  sign-in session, when there are any: the server finds "Mine" and My feedback by them and the
+  install ID.
 - **Sign-in**, only when the user signs in: the email address and the code they type; for Google,
-  the provider gives pintiv the email address and, when it has one, the person's name.
+  the provider gives pintiv the email address and, when it has one, the person's name. Google's
+  sign-in opens pintiv's server in a Custom Tab, with the project key and the install ID in the
+  link: that page load is the browser's, with its own `User-Agent` and cookies.
 
 The user can hide more areas of the screenshot before sending, or remove it and send text only.
 
@@ -385,8 +493,9 @@ The user can hide more areas of the screenshot before sending, or remove it and 
 - Unmasked pixels: masks are painted in memory before the screenshot is shown, kept or sent. If
   drawing or masking fails, there is no screenshot.
 - `FLAG_SECURE` windows, pintiv's own UI, and excluded screens.
+- The system screenshot the screenshot prompt follows: pintiv learns only that one was taken.
 - Files, photos, contacts, location, the clipboard, the advertising ID or `ANDROID_ID`: the SDK
-  uses none of these APIs.
+  uses none of these APIs. Shake reads the accelerometer, on the device only.
 - Anything in `onEvent` beyond the event's kind. pintiv has no tracking or advertising code.
 - Anything to the ideas board: its link opens in a Custom Tab exactly as set in the dashboard.
   pintiv adds no parameters, cookies or data. Like any web page, the board's site sees what a
@@ -394,13 +503,21 @@ The user can hide more areas of the screenshot before sending, or remove it and 
 
 ### What the SDK keeps on the device
 
-- **`shared_prefs/pintiv_sdk.xml`**: the sign-in session token, encrypted, only after the user signs
-  in, and the random install ID (one per server; not a device or advertising identifier). `reset()`
-  deletes the session and replaces the ID.
+- **`shared_prefs/pintiv_sdk.xml`**, the only file pintiv writes:
+  - the sign-in session (its token, the sign-in method and the signed-in email address),
+    encrypted, only after the user signs in, and the random install ID (one per server; not a
+    device or advertising identifier);
+  - the intro tour's state: the visits counted, the tips seen, and the project's tour settings
+    (with the project key and server they belong to);
+  - the pintiv pin's side and height, and whether the project's settings last said shake is off.
+  `reset()` deletes the session, replaces the ID and starts the tour over; the pin's place and the
+  shake answer stay.
 - **In memory only**: the screenshot, the unsent draft (until it is sent, discarded or 24 hours
-  old), the identity token, the context and the cached project settings.
+  old), the identity token, the context, the cached project settings and the pins' filters (also in
+  the activity's saved state, so they survive the app being stopped in the background).
 
-The SDK's manifest adds the `INTERNET` permission, and nothing else your app must declare.
+The SDK's manifest adds the `INTERNET` permission and `DETECT_SCREEN_CAPTURE` (a normal permission,
+granted at install, for the screenshot prompt), and nothing else your app must declare.
 
 ## Support
 

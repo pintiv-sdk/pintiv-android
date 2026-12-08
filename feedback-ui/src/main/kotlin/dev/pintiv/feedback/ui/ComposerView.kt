@@ -41,18 +41,32 @@ internal class ComposerView(
         fun onCommentChanged(text: String)
         fun onTypeChosen(type: FeedbackType?)
         fun onReview()
+
+        /** "Remove" under the thumbnail (frame 6b): the screenshot goes, and the feedback sends without it. */
+        fun onRemoveShot()
         fun onUpdates()
         fun onSend()
         fun onTryAgain()
         fun onClose()
+
+        /** Similar feedback: an item's upvote button. */
+        fun onSimilarUpvote(item: SimilarEntry) = Unit
+
+        /** "Powered by pintiv" was tapped. */
+        fun onPoweredBy() = Unit
     }
 
     private val banner = LinearLayout(context)
     private val bannerText = TextView(context)
     private val title = TextView(context)
+
+    /** The heading ("What could we improve here?"), shown by the sheet above its scrolling page. */
+    val header: View get() = title
     private val thumbColumn = LinearLayout(context)
     val thumbnail = ThumbnailView(context, theme)
     private val reviewLabel = TextView(context)
+    private val shotColumn = LinearLayout(context)
+    val removeShot = TextView(context)
     val comment = EditText(context)
     private val chips = WrapRow(context)
     val ideaChip = ChipView(context, theme, dev.pintiv.feedback.ui.R.string.pintiv_type_idea)
@@ -69,6 +83,15 @@ internal class ComposerView(
     private val footer = TextView(context)
     private var binding = false
 
+    /** "Similar on this screen" (frame 2), under the comment while it's written. */
+    val similar = SimilarSection(context, theme) { item -> callbacks.onSimilarUpvote(item) }
+
+    /** "Powered by pintiv" (§11), at the very bottom, when the config keeps it on. */
+    val poweredBy = PoweredByFooter(context, theme) { callbacks.onPoweredBy() }
+    private var similarItems: List<SimilarEntry> = emptyList()
+    private var similarStatuses: List<PinStatus> = emptyList()
+    var poweredByShown: Boolean = true
+
     init {
         orientation = VERTICAL
         setPadding(dp(24), 0, dp(24), 0)
@@ -79,8 +102,11 @@ internal class ComposerView(
             isFocusable = true
             accessibilityHeading()
         }
-        addView(title, lp().apply { bottomMargin = dp(16) })
+        // The heading isn't part of the scrolling page: the sheet pins it above, so it stays on screen while typing
+        // (round 4), with the keyboard up and large text.
+        title.setPadding(dp(24), 0, dp(24), dp(16))
         buildCommentRow()
+        addView(similar, lp().apply { topMargin = dp(16) })
         buildChips()
         buildUpdatesRow()
         buildSend()
@@ -90,6 +116,29 @@ internal class ComposerView(
             setText(dev.pintiv.feedback.ui.R.string.pintiv_footer)
         }
         addView(footer, lp().apply { topMargin = dp(12) })
+        addView(poweredBy, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(4)
+        })
+    }
+
+    /** A similar item's upvote is on its way: Send waits for it. */
+    private var upvoting = false
+    private var expandedNow = false
+
+    fun setUpvoting(on: Boolean) {
+        upvoting = on
+        val enable = !on && comment.text.isNotBlank()
+        send.isEnabled = enable
+        tryAgain.isEnabled = enable
+    }
+
+    /** Shows similar feedback (empty hides it). */
+    fun setSimilar(items: List<SimilarEntry>, statuses: List<PinStatus>) {
+        similarItems = items
+        similarStatuses = statuses
+        similar.bind(items, statuses)
+        if (!expandedNow) similar.visibility = GONE
     }
 
     private fun lp() = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
@@ -142,7 +191,28 @@ internal class ComposerView(
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         thumbColumn.addView(reviewLabel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        row.addView(thumbColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(16) })
+        // "Remove" under the thumbnail (frame 6b): a text button in a 48 dp target, apart from the thumbnail's own tap.
+        shotColumn.apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        shotColumn.addView(thumbColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        removeShot.apply {
+            setText(dev.pintiv.feedback.ui.R.string.pintiv_remove)
+            // Frame 2: right under Review, smaller and gray; its 48 dp target reaches down, the text sits at its top.
+            style(Type.LABEL_MEDIUM, theme.onSurfaceVariant)
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            minHeight = dp(48)
+            minWidth = dp(72)
+            setPadding(dp(8), dp(2), dp(8), 0)
+            isClickable = true
+            isFocusable = true
+            contentDescription = context.getString(dev.pintiv.feedback.ui.R.string.pintiv_remove_description)
+            background = ripple(null, rounded(0xFF000000.toInt(), dpF(20f)), SheetTheme.ripple(theme))
+            setOnClickListener { safely("remove screenshot") { callbacks.onRemoveShot() } }
+        }
+        shotColumn.addView(removeShot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        row.addView(shotColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(16) })
 
         comment.apply {
             style(Type.BODY_LARGE, theme.onSurface)
@@ -299,10 +369,11 @@ internal class ComposerView(
         }
         val failed = state == SendState.FAILED
         val busy = state == SendState.SENDING || state == SendState.STILL_SENDING
+        expandedNow = expanded
         val withThumb = expanded && screenshot != null && draft.hasScreenshot
         banner.visibility = if (failed) VISIBLE else GONE
-        thumbColumn.visibility = if (withThumb) VISIBLE else GONE
-        thumbnail.set(if (withThumb) screenshot else null, draft.customerMasks, draft.pin)
+        shotColumn.visibility = if (withThumb) VISIBLE else GONE
+        thumbnail.set(if (withThumb) screenshot else null, draft.paintedMasks, draft.pin)
         comment.minHeight = dp(if (withThumb) 192 else 112)
         comment.isEnabled = !busy
         comment.setTextColor(theme.onSurface)
@@ -318,16 +389,20 @@ internal class ComposerView(
             if (signedIn) dev.pintiv.feedback.ui.R.string.pintiv_updates_on_subtitle else dev.pintiv.feedback.ui.R.string.pintiv_updates_subtitle,
         )
         thumbColumn.isEnabled = !busy
+        removeShot.isEnabled = !busy
         sendFrame.visibility = if (failed) GONE else VISIBLE
         send.visibility = if (busy) INVISIBLE else VISIBLE
         sending.visibility = if (busy) VISIBLE else GONE
         sendingText.setText(
             if (state == SendState.STILL_SENDING) dev.pintiv.feedback.ui.R.string.pintiv_still_sending else dev.pintiv.feedback.ui.R.string.pintiv_sending,
         )
-        send.isEnabled = draft.comment.isNotBlank()
+        send.isEnabled = draft.comment.isNotBlank() && !upvoting
         failureButtons.visibility = if (failed) VISIBLE else GONE
         tryAgain.isEnabled = draft.comment.isNotBlank()
         footer.visibility = if (expanded && !failed && !busy) VISIBLE else GONE
+        poweredBy.visibility = if (expanded && poweredByShown) VISIBLE else GONE
+        // Only on the full comment sheet (frame 2), where an upvote is taken.
+        similar.visibility = if (similarItems.isNotEmpty() && expanded && !failed && !busy) VISIBLE else GONE
         footer.setText(if (draft.hasScreenshot) dev.pintiv.feedback.ui.R.string.pintiv_footer else dev.pintiv.feedback.ui.R.string.pintiv_footer_text_only)
     }
 
@@ -337,8 +412,9 @@ internal class ComposerView(
 
 /** A Material 3 filter chip, 32 dp drawn in a 48 dp touch target, with a check when selected. */
 @SuppressLint("ViewConstructor")
-internal class ChipView(context: Context, private val theme: PintivTheme, textRes: Int) : TextView(context) {
-    private val label = context.getString(textRes)
+internal class ChipView(context: Context, private val theme: PintivTheme, private val label: String) : TextView(context) {
+    constructor(context: Context, theme: PintivTheme, textRes: Int) : this(context, theme, context.getString(textRes))
+
     var isChecked: Boolean = false
         set(value) {
             field = value

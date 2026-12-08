@@ -124,3 +124,88 @@ internal object MagnifierGeometry {
         return x.coerceIn(minX, maxX) to tipY.coerceIn(minY, maxY)
     }
 }
+
+/** pinHere's spread (part E): from the button's centre to the farthest corner. Pure, for the JVM tests. */
+internal object SpreadGeometry {
+    const val SPREAD_MILLIS: Long = 300
+
+    /** The radius that covers the whole [w] × [h] window from ([cx], [cy]). */
+    fun endRadius(cx: Float, cy: Float, w: Float, h: Float): Float {
+        val dx = maxOf(cx, w - cx)
+        val dy = maxOf(cy, h - cy)
+        return Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+    }
+}
+
+/**
+ * Where pinHere(from)'s prompt goes (part E, frames 112:4506 and 112:4517): under the button when its centre is in the
+ * window's top half, above it in the bottom half, aligned to the button's side (its start edge at the button's left in
+ * the left half, its end edge at the button's right in the right half), inside the insets and 8 dp clear of the strip;
+ * its pointer at the button's centre. Pure, for the JVM tests. All in view pixels.
+ */
+internal object PromptPlacement {
+    class Result(val left: Float, val top: Float, val pointerX: Float, val pointerUp: Boolean)
+
+    fun place(
+        buttonCx: Float,
+        buttonTop: Float,
+        buttonBottom: Float,
+        promptW: Float,
+        promptH: Float,
+        width: Float,
+        height: Float,
+        safeLeft: Float,
+        safeTop: Float,
+        safeRight: Float,
+        safeBottom: Float,
+        stripBottom: Float,
+        density: Float,
+    ): Result {
+        val margin = 16f * density
+        val gap = 8f * density + 8f * density // the pointer's 8 dp and 8 dp of air
+        val buttonCy = (buttonTop + buttonBottom) / 2f
+        val below = buttonCy < height / 2f
+        val minLeft = safeLeft + margin
+        val maxLeft = (width - safeRight - margin - promptW).coerceAtLeast(minLeft)
+        val left = if (buttonCx < width / 2f) {
+            (buttonCx - 24f * density).coerceIn(minLeft, maxLeft)
+        } else {
+            (buttonCx + 24f * density - promptW).coerceIn(minLeft, maxLeft)
+        }
+        val minTop = maxOf(safeTop + 8f * density, stripBottom + 8f * density)
+        val maxTop = (height - safeBottom - margin - promptH).coerceAtLeast(minTop)
+        val top = if (below) (buttonBottom + gap).coerceIn(minTop, maxTop) else (buttonTop - gap - promptH).coerceIn(minTop, maxTop)
+        val pointerX = buttonCx.coerceIn(left + 12f * density, (left + promptW - 12f * density).coerceAtLeast(left + 12f * density))
+        return Result(left, top, pointerX, pointerUp = below)
+    }
+}
+
+/** pinHere(from)'s prompt pointer: a triangle pointing up at the button (prompt below it) or down (prompt above). */
+@android.annotation.SuppressLint("ViewConstructor")
+internal class PromptPointerView(context: android.content.Context, color: Int) : android.view.View(context) {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+    private val path = android.graphics.Path()
+
+    var up: Boolean = true
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    init {
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        path.reset()
+        if (up) {
+            path.moveTo(0f, h); path.lineTo(w, h); path.lineTo(w / 2f, 0f)
+        } else {
+            path.moveTo(0f, 0f); path.lineTo(w, 0f); path.lineTo(w / 2f, h)
+        }
+        path.close()
+        canvas.drawPath(path, paint)
+    }
+}

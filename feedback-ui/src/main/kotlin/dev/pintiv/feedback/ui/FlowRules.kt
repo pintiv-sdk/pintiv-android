@@ -66,8 +66,10 @@ internal object SubmissionBuilder {
         val wantsUpdates = d.wantsUpdates
         val source = d.screenshotJpeg
         val cached = d.finalJpeg
-        val masks = ArrayList(d.customerMasks)
+        val masks = ArrayList(d.paintedMasks)
+        val annotations = d.drawing.marks
         val scope = d.scope
+        val anchor = d.anchorJson
         d.markSent()
         fun build(jpeg: ByteArray?) = Submission(
             key, comment, type, screenId, if (jpeg != null) pin else null, jpeg, wantsUpdates,
@@ -75,6 +77,8 @@ internal object SubmissionBuilder {
             imageWidth = if (jpeg != null) d.imageWidth else 0,
             imageHeight = if (jpeg != null) d.imageHeight else 0,
             scope = scope,
+            annotations = if (jpeg != null) annotations else emptyList(),
+            anchorJson = if (jpeg != null && pin != null) anchor else null,
         )
         if (source == null || cached != null) {
             done(build(cached))
@@ -100,6 +104,9 @@ internal object SubmissionBuilder {
  */
 internal class FirstConfigGate(private val scheduler: Scheduler, private val timeoutMillis: Long = TIMEOUT_MILLIS) {
     private var waiting = false
+
+    /** An open is waiting for the first config (the intro tour shows no tip meanwhile). */
+    val isWaiting: Boolean get() = waiting
 
     /**
      * Runs [proceed] once: at once when [hasConfig], else when [fetch] calls back or the timeout passes, whichever

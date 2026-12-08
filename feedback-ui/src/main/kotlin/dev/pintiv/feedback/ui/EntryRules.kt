@@ -6,72 +6,6 @@ import dev.pintiv.feedback.PintivEvent
 import dev.pintiv.feedback.net.EntryOption
 import dev.pintiv.feedback.net.SdkEntry
 
-/**
- * The pick-a-screen pin's states: shown after the chooser's "pick a screen" option, until
- * the person taps it (feedback mode on whatever is showing), closes it (✕), calls `open()` again, or leaves it for
- * [timeoutMillis] (10 minutes) without a tap. Every [start] ends in exactly one [Effect.CAPTURE] or [Effect.CANCELLED],
- * so `pick_screen_shown` is always followed by a capture or one `pick_screen_cancelled`. Pure (the clock is given), for
- * the JVM tests. Main thread.
- */
-internal class PickScreenState(private val timeoutMillis: Long = TIMEOUT_MILLIS) {
-    enum class Effect {
-        /** Nothing changes (the pin wasn't showing). */
-        NONE,
-
-        /** The pin goes, and feedback mode opens on the current screen. */
-        CAPTURE,
-
-        /** The pin goes, with `pick_screen_cancelled`. */
-        CANCELLED,
-    }
-
-    /** When the pin goes by itself (the clock's milliseconds), or null when it isn't showing. */
-    var deadline: Long? = null
-        private set
-
-    val isActive: Boolean get() = deadline != null
-
-    /**
-     * Shows the pin at [now]. True when it was shown (`pick_screen_shown`); false when it already was (nothing changes,
-     * not even the deadline, so a second start can't extend it).
-     */
-    fun start(now: Long): Boolean {
-        if (deadline != null) return false
-        deadline = now + timeoutMillis
-        return true
-    }
-
-    /** The pin was tapped at [now]: feedback mode, unless its 10 minutes ran out first (the device slept). */
-    fun tap(now: Long): Effect = when {
-        deadline == null -> Effect.NONE
-        expired(now) -> end(Effect.CANCELLED)
-        else -> end(Effect.CAPTURE)
-    }
-
-    /** ✕, `open()` again, a reset, another key or host, or pintiv turned off. */
-    fun cancel(): Effect = if (deadline == null) Effect.NONE else end(Effect.CANCELLED)
-
-    /** The timer fired, or an activity resumed at [now]: the pin goes once its 10 minutes are up. */
-    fun expireIfDue(now: Long): Effect = if (deadline != null && expired(now)) end(Effect.CANCELLED) else Effect.NONE
-
-    /** Milliseconds left at [now] (0 when it's due), or null when not showing. */
-    fun remaining(now: Long): Long? = deadline?.let { (it - now).coerceAtLeast(0) }
-
-    private fun expired(now: Long): Boolean = deadline?.let { now >= it } ?: false
-
-    private fun end(effect: Effect): Effect {
-        deadline = null
-        return effect
-    }
-
-    companion object {
-        const val TIMEOUT_MILLIS: Long = 10 * 60 * 1000L
-
-        /** The event an end counts: `pick_screen_cancelled` for a cancel; none for a capture (feedback mode counts `opened`). */
-        fun eventFor(effect: Effect): PintivEvent? = if (effect == Effect.CANCELLED) PintivEvent.PICK_SCREEN_CANCELLED else null
-    }
-}
-
 /** What a tap on a chooser option does. */
 internal enum class ChooserAction { CAPTURE_NOW, PICK_SCREEN, OPEN_LINK }
 
@@ -107,6 +41,9 @@ internal object ChooserRules {
      */
     fun chooserStays(chooserActivity: Any?, resumed: Any?): Boolean = chooserActivity != null && chooserActivity === resumed
 
+    /** Where My feedback goes among [options]: before the first link, else last (frame 6). */
+    fun myFeedbackIndex(options: List<EntryOption>): Int = options.indexOfFirst { it is EntryOption.Link }.let { if (it < 0) options.size else it }
+
     /** The option the chooser highlights: the first capture option, or -1 when there's none. */
     fun highlightedIndex(options: List<EntryOption>): Int = options.indexOfFirst { it is EntryOption.Capture }
 
@@ -136,4 +73,37 @@ internal object ChooserRules {
     /** What TalkBack reads for an option: its title and subtitle, and for a link that it opens in the browser. */
     fun accessibilityLabel(title: String, subtitle: String, isLink: Boolean, opensInBrowser: String): String =
         if (isLink) "$title. $subtitle. $opensInBrowser" else "$title. $subtitle"
+}
+
+/** How feedback was opened (M2q2, part E): the `opened` event's `entry` property. */
+internal enum class OpenEntry(val wire: String) {
+    OPEN("open"),
+    POINT_OUT("point_out"),
+    PIN_HERE("pin_here"),
+}
+
+/** What a call does, once the checks `open()` makes have passed. */
+internal enum class EntryAction {
+    /** What `open()` does: the chooser when the config asks for it, else feedback mode at once. */
+    AS_OPEN,
+
+    /** "Go to the screen" at once: the pintiv pin and its hint, no sheet. */
+    POINT_OUT,
+
+    /** Pin mode on this screen at once, with "Tap anywhere to leave feedback": no sheet, no pintiv pin. */
+    PIN_HERE,
+}
+
+/** `Pintiv.open()`, `pointOut()` and `pinHere()`'s rules (part E). Pure, for the JVM tests. */
+internal object EntryCalls {
+    /**
+     * With pins off (the project's `pins` level), `pointOut` and `pinHere` do what `open()` does; `pinHere` on a screen
+     * excluded from screenshots does too. `pointOut` on an excluded screen still shows the pin (today's rules apply
+     * when it's tapped).
+     */
+    fun action(entry: OpenEntry, pinsOff: Boolean, excluded: Boolean): EntryAction = when (entry) {
+        OpenEntry.OPEN -> EntryAction.AS_OPEN
+        OpenEntry.POINT_OUT -> if (pinsOff) EntryAction.AS_OPEN else EntryAction.POINT_OUT
+        OpenEntry.PIN_HERE -> if (pinsOff || excluded) EntryAction.AS_OPEN else EntryAction.PIN_HERE
+    }
 }

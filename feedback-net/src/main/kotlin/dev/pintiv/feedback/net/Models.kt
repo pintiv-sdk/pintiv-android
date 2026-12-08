@@ -16,6 +16,15 @@ public class PintivError internal constructor(
         /** Feedback is off for the project (the remote off switch, or `403`). */
         DISABLED,
 
+        /**
+         * The in-app feature the route needs (pins, threads, replies, upvotes) is off for this caller (`403`
+         * `feature_off`). Unlike [DISABLED], it never turns the remote off switch on.
+         */
+        FEATURE_OFF,
+
+        /** No such feedback for this caller (`404` on the pins, thread, reply and upvote routes), or an ID that isn't one. */
+        NOT_FOUND,
+
         /** The request failed validation (`400`, `415`), or the draft isn't ready to send. */
         INVALID_REQUEST,
 
@@ -59,7 +68,13 @@ public class PintivError internal constructor(
     override fun toString(): String = "PintivError($kind, code=$code, status=$httpStatus)"
 
     internal companion object {
+        /** The `403` code of a feature that is off for this caller: never the remote off switch. */
+        const val FEATURE_OFF_CODE: String = "feature_off"
+
         fun network(): PintivError = PintivError(Kind.NETWORK)
+
+        /** Whether a refused request turns the remote off switch on: a `403`, except `feature_off`. */
+        fun turnsFeedbackOff(status: Int, code: String?): Boolean = status == 403 && code != FEATURE_OFF_CODE
 
         /** Maps an HTTP error status and the API's error code. */
         fun fromHttp(status: Int, code: String?): PintivError {
@@ -68,8 +83,10 @@ public class PintivError internal constructor(
                 status == 400 || status == 415 -> Kind.INVALID_REQUEST
                 status == 401 && code == "invalid_session" -> Kind.INVALID_SESSION
                 status == 401 -> Kind.UNAUTHORIZED
+                status == 403 && code == FEATURE_OFF_CODE -> Kind.FEATURE_OFF
                 status == 403 -> Kind.DISABLED
                 status == 404 && code == "signin_method_unavailable" -> Kind.METHOD_UNAVAILABLE
+                status == 404 && code == "not_found" -> Kind.NOT_FOUND
                 status == 409 -> Kind.CONFLICT
                 status == 413 -> Kind.TOO_LARGE
                 status == 429 -> Kind.RATE_LIMITED
@@ -143,6 +160,14 @@ public class SdkConfig internal constructor(
     public val entry: SdkEntry = SdkEntry.CAPTURE,
     /** How feedback mode looks (`display`): [SdkDisplay.DEFAULTS] when the server sent none, or nothing usable. */
     public val display: SdkDisplay = SdkDisplay.DEFAULTS,
+    /** Each in-app feature's level (`features`): [SdkFeatures.ALL_OFF] when the server sent none, or nothing usable. */
+    public val features: SdkFeatures = SdkFeatures.ALL_OFF,
+    /** The statuses the app's users may see (`statuses`), in order: at most 12, empty when the server sent none. */
+    public val statuses: List<SdkStatus> = emptyList(),
+    /** `branding.poweredBy`: whether the feedback UI shows "Powered by pintiv" (true when absent). */
+    public val poweredBy: Boolean = true,
+    /** The intro tour's switches (`tour`, optional): [SdkTourConfig.DEFAULTS] when absent. */
+    public val tour: SdkTourConfig = SdkTourConfig.DEFAULTS,
 )
 
 /** The kind of feedback the user picked. */

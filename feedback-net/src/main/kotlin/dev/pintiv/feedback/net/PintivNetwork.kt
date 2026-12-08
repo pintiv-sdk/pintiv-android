@@ -92,6 +92,8 @@ public object PintivNetwork {
             store = KeystoreStore(app, slot),
             device = deviceInfo(app),
             appId = appId(app),
+            // Debug when the app is debuggable (a debug base URL included), internal on staging, else store.
+            build = SdkBuild.of(NetLog.debuggable, base),
         ).also {
             it.events = { e -> events?.invoke(e) }
             it.draftListener = DraftListener { d -> draftListener?.onDraftChanged(d) }
@@ -134,6 +136,102 @@ public object PintivNetwork {
         configListener = listener
     }
 
+    // --- In-app features ---
+
+    /**
+     * Whether this caller is a tester, as the server decides it: a debug or internal (staging) build, or an identity
+     * token ([identify]) whose payload has `tester: true` (read unverified). False before [configure].
+     */
+    @JvmStatic
+    public fun isTester(): Boolean = try {
+        core?.isTester() ?: false
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Whether pins are on for this caller under [config] (the one in memory by default): feedback on, and its
+     * `features.pins` on for everyone, or for testers and this caller is one ([isTester]). False with no config.
+     */
+    @JvmStatic
+    @JvmOverloads
+    public fun pinsEnabled(config: SdkConfig? = this.config): Boolean =
+        config != null && config.enabled && FeatureGate.isOn(config.features.pins, isTester())
+
+    /**
+     * The pins on a screen (`GET /v1/sdk/pins`), one attempt. [callback] gets the [PinList] or the failure on the main
+     * thread: [PintivError.Kind.FEATURE_OFF] when pins are off for this caller, [PintivError.Kind.INVALID_REQUEST] for an
+     * empty screen (nothing sent).
+     */
+    @JvmStatic
+    public fun fetchPins(query: PinsQuery, callback: PintivCallback<PinList>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.fetchPins(query, callback)
+    }
+
+    /** A piece of feedback and its thread (`GET /v1/sdk/feedback/{id}/thread`). [PintivError.Kind.NOT_FOUND] when it's gone. */
+    @JvmStatic
+    public fun fetchThread(id: String, callback: PintivCallback<SdkThread>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.fetchThread(id, callback)
+    }
+
+    /**
+     * Replies to a thread (`POST /v1/sdk/feedback/{id}/replies`). [text] must be 1 to 2,000 characters, not only white
+     * space, with no NUL: otherwise [PintivError.Kind.INVALID_REQUEST] and nothing is sent. Never logged.
+     */
+    @JvmStatic
+    public fun sendReply(id: String, text: String, callback: PintivCallback<SdkThreadReply>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.sendReply(id, text, callback)
+    }
+
+    /** Adds ([upvoted]) or removes the caller's upvote (`PUT`/`DELETE /v1/sdk/feedback/{id}/upvote`). */
+    @JvmStatic
+    public fun setUpvote(id: String, upvoted: Boolean, callback: PintivCallback<UpvoteState>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.setUpvote(id, upvoted, callback)
+    }
+
+    /**
+     * Feedback like [text] on [screen] (`POST /v1/sdk/similar`), at most 3, most alike first. One attempt; the text is
+     * used for this request only, never logged or kept.
+     */
+    @JvmStatic
+    public fun findSimilar(screen: String?, text: String?, callback: PintivCallback<List<SimilarItem>>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.findSimilar(screen, text, callback)
+    }
+
+    /** The caller's own feedback (`GET /v1/sdk/me/feedback`), newest first. */
+    @JvmStatic
+    public fun fetchMyFeedback(callback: PintivCallback<List<MyFeedbackItem>>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.fetchMyFeedback(callback)
+    }
+
+    /** Marks the caller's feedback [id] as seen (`POST /v1/sdk/me/feedback/{id}/seen`). */
+    @JvmStatic
+    public fun markSeen(id: String, callback: PintivCallback<Unit>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.markSeen(id, callback)
+    }
+
+    /** A My feedback thumbnail's bytes: only from the API's own server, never through a redirect, at most 256 KB. */
+    @JvmStatic
+    public fun fetchThumbnail(url: String, callback: PintivCallback<ByteArray>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.fetchThumbnail(url, callback)
+    }
+
+    /** [marks] as `meta.annotations` sends them (capped and clamped), or `[]` (debug fake and tests). */
+    @JvmStatic
+    public fun annotationsJson(marks: List<AnnotationMark>): String = Annotations.json(marks)?.toString() ?: "[]"
+
+    /** The marks drawn on the screenshot (`meta.annotations`), replacing any earlier ones. */
+    @JvmStatic
+    public fun setAnnotations(marks: List<AnnotationMark>): PintivDraft? = core?.updateDraft { it.annotations = marks.toList() }
+
     // --- Draft ---
 
     /**
@@ -164,6 +262,16 @@ public object PintivNetwork {
         val ok = x != null && y != null && x.isFinite() && y.isFinite()
         it.pinX = if (ok) x?.coerceIn(0.0, 1.0) else null
         it.pinY = if (ok) y?.coerceIn(0.0, 1.0) else null
+        if (!ok) it.anchorJson = null
+    }
+
+    /**
+     * The pin's anchor (`meta.anchor`), as the API's JSON; null removes it. One over 1,024 bytes is dropped. Sent only
+     * with the pin.
+     */
+    @JvmStatic
+    public fun setAnchor(json: String?): PintivDraft? = core?.updateDraft {
+        it.anchorJson = json?.takeIf { j -> j.toByteArray(Charsets.UTF_8).size <= ApiClient.MAX_ANCHOR_BYTES }
     }
 
     /** The person asked for update emails (signed in for them), or null for no choice: `meta.updates`. */

@@ -14,6 +14,9 @@ internal object UiLog {
     @Volatile
     private var debuggable: Boolean? = null
 
+    /** Whether the app is a debuggable build (false before `configure`). */
+    val isDebuggable: Boolean get() = debuggable == true
+
     fun init(context: Context?) {
         if (debuggable != null || context == null) return
         debuggable = try {

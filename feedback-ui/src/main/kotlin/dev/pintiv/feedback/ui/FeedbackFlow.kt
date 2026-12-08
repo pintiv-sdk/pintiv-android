@@ -25,6 +25,9 @@ internal object FeedbackFlow {
     interface Host {
         val theme: PintivTheme
         fun emit(event: PintivEvent)
+
+        /** An event with its properties (counts only). */
+        fun emit(event: PintivEvent, properties: dev.pintiv.feedback.PintivEventProperties)
         fun onFlowClosed()
 
         /** The resumed activity, or null between activities. */
@@ -64,6 +67,7 @@ internal object FeedbackFlow {
     /** `Pintiv.reset()`: the kept draft goes, an open flow closes keeping nothing, and the network draft is forgotten. */
     fun onReset() {
         drafts.clear()
+        PinsEnvironment.reset()
         // At once: the next user never sees the previous one's screen, not even while the app settles.
         session?.let { close(it, immediate = true) }
         NetworkSender.forget()
@@ -81,8 +85,11 @@ internal object FeedbackFlow {
      */
     fun onScopeChanged(newScope: String?) {
         if (newScope == scope) return
+        val previous = scope
         scope = newScope
         drafts.clear()
+        // Another project or server (not the first configure): pins are asked for again, the filters start over.
+        if (previous != null) PinsEnvironment.reset()
         // An open flow belongs to the old project or server: it closes at once, and nothing of it is kept.
         session?.let { close(it, immediate = true) }
         // Nor are the sends the old server answered (a key it accepted is sent afresh to the new one).
@@ -102,17 +109,43 @@ internal object FeedbackFlow {
 
     val isOpen: Boolean get() = session != null
 
+    /** Runs [r] on the SDK's background thread (decoding, the pins' filters on disk), never the main thread. */
+    fun offMain(r: Runnable) {
+        try {
+            decoder().post { safely("background") { r.run() } }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** [offMain], saying whether the work was handed to the background thread. */
+    fun offMainPosted(r: Runnable): Boolean = try {
+        decoder().post { safely("background") { r.run() } }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Runs [r] on the main thread. */
+    fun onMain(r: Runnable) {
+        main.post { safely("main") { r.run() } }
+    }
+
     /** Closed flows whose overlay is still waiting for the host to settle before it goes (HostSettle). */
     var exiting: Int = 0
         private set
 
-    fun open(activity: Activity, excluded: Boolean, screenId: String?) {
+    /**
+     * Feedback mode over [activity]. [entry]: the call that opened it (the `opened` event's `entry`). [from]: for
+     * `pinHere(from)`, the app's button on screen (pin mode spreads from it, and the prompt points at it).
+     */
+    fun open(activity: Activity, excluded: Boolean, screenId: String?, entry: OpenEntry = OpenEntry.OPEN, from: android.graphics.Rect? = null) {
         if (session != null) {
             UiLog.d("open ignored: feedback is already open")
             return
         }
         if (activity.isFinishing || activity.isDestroyed) return
         val s = Session(activity)
+        s.entry = entry
+        s.spreadFrom = if (entry == OpenEntry.PIN_HERE) from else null
         session = s
         s.send = SendController(mainScheduler, object : SendController.Listener {
             override fun onSendState(state: SendState) = safely("send state") { onSendState(s, state) }
@@ -138,7 +171,12 @@ internal object FeedbackFlow {
                 }
             }
         }
-        host?.emit(PintivEvent.OPENED)
+        host?.emit(PintivEvent.OPENED, dev.pintiv.feedback.PintivEventProperties(entry = entry.wire, haptics = Haptics.enabled))
+        // Pins: decided once per open, from the config and the install's level. The app's version is
+        // read on the background thread, before anything pins does there.
+        s.pinsSetup = PinsEnvironment.setup()
+        s.features = FeaturesEnvironment.setup()
+        if (s.pinsSetup != null) readAppVersion(s, activity.applicationContext)
         val kept = drafts.take(scope)
         if (kept != null) {
             restore(s, kept)
@@ -153,7 +191,22 @@ internal object FeedbackFlow {
         s.canvasOnScreen = activityBox(activity)
         s.captureFacts = captureFacts(activity)
         s.captureOrientation = activity.resources.configuration.orientation
+        // The view tree's identities and frames in the same frame as the capture (M2q2): one bounded walk.
+        s.anchors = dev.pintiv.feedback.core.AnchorCapture.snapshot(activity)
         PintivCapture.capture(activity) { result -> safely("capture result") { onCaptured(s, result, screenId) } }
+    }
+
+    private fun readAppVersion(s: Session, app: android.content.Context?) {
+        val ctx = app ?: return
+        offMain(Runnable {
+            val v = try {
+                @Suppress("DEPRECATION")
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0)?.versionName?.takeIf { it.isNotEmpty() && it.length <= 64 }
+            } catch (_: Throwable) {
+                null
+            }
+            s.appVersion = v
+        })
     }
 
     /** The capture's orientation, scale and safe area, for `meta.capture`. Cheap reads on the main thread. */
@@ -311,7 +364,9 @@ internal object FeedbackFlow {
             } catch (_: Throwable) {
                 true
             }
+            startSimilar(s)
             val root = OverlayRootView(themed, s, sheetTheme, RootCallbacks(s), screenTheme = theme, hostShowsStatusBar = hostShowsBar)
+            root.composerView.setSimilar(s.similar?.items.orEmpty(), s.features.statuses)
             val dialog = OverlayDialog(activity, root) { safely("back") { onBack(s) } }
             s.dialog = dialog
             dialog.show()
@@ -338,6 +393,78 @@ internal object FeedbackFlow {
 
     private fun root(s: Session): OverlayRootView? = s.dialog?.root
 
+    /**
+     * Drag to scroll: pin mode leaves the frozen screen for "Go to the screen" (the app is live again, with the pin and
+     * the scroll hint). The overlay fades out first; nothing of the flow is kept (no comment was written yet).
+     */
+    private fun leaveToScroll(s: Session, at: android.graphics.PointF? = null): Boolean {
+        if (s.closed || s.stage != Stage.PLACING || s.mode != OverlayMode.SCREENSHOT) return false
+        if (!EntryFlow.leaveToScroll(at)) return false
+        host?.emit(PintivEvent.PIN_MODE_LEFT_TO_SCROLL)
+        val r = root(s)
+        Haptics.leftToScroll(r)
+        if (r == null || !animationsEnabled(r.context)) {
+            close(s, immediate = true)
+        } else {
+            r.isEnabled = false
+            r.animate().alpha(0f).setDuration(180).withEndAction { safely("leave to scroll") { if (!s.closed) close(s, immediate = true) } }.start()
+        }
+        return true
+    }
+
+    /** Similar feedback (§5), when `features.similar` is on for this install and the screen has a name. */
+    private fun startSimilar(s: Session) {
+        if (s.similar != null || !s.features.isOn(Feature.SIMILAR)) return
+        s.similar = SimilarController(mainScheduler, { FeaturesEnvironment.client }, { s.draft?.screenId }) { items ->
+            if (s.closed) return@SimilarController
+            root(s)?.composerView?.setSimilar(items, s.features.statuses)
+            if (items.isNotEmpty()) host?.emit(PintivEvent.SIMILAR_SHOWN, dev.pintiv.feedback.PintivEventProperties(count = items.size))
+        }
+    }
+
+    /** An upvote on a similar item: it's added, the sheet says so and the flow closes (nothing is kept or sent). */
+    private fun upvoteSimilar(s: Session, item: SimilarEntry) {
+        if (s.closed || !M2sRules.canUpvote(s.stage, s.send?.state ?: SendState.IDLE, s.upvoting)) {
+            // Turned down: the buttons work again.
+            root(s)?.composerView?.similar?.unlock()
+            return
+        }
+        s.upvoting = true
+        root(s)?.composerView?.setUpvoting(true)
+        try {
+            FeaturesEnvironment.upvoter().upvote(item.id, true) { answer ->
+                safely("similar upvote answer") {
+                    s.upvoting = false
+                    root(s)?.composerView?.setUpvoting(false)
+                    if (s.closed || session !== s) return@safely
+                    // Only from the comment sheet with no send under way (iOS's rule): else the answer changes nothing.
+                    if (!M2sRules.upvoteAnswerCloses(answer is PinsAnswer.Ok, s.stage, s.send?.state ?: SendState.IDLE)) {
+                        root(s)?.composerView?.send?.isEnabled = s.draft?.comment?.isNotBlank() == true
+                        // Failures stay quiet: the person can still send.
+                        root(s)?.composerView?.similar?.unlock()
+                        return@safely
+                    }
+                    host?.emit(PintivEvent.SIMILAR_UPVOTED)
+                    s.similar?.close()
+                    s.upvotedInstead = true
+                    s.draft?.comment = ""
+                    drafts.clear()
+                    root(s)?.hideKeyboard()
+                    setStage(s, Stage.SUCCESS)
+                    announce(s, root(s)?.context?.getString(R.string.pintiv_similar_upvoted))
+                    val closeLater = Runnable { safely("upvote close") { if (!s.closed) close(s) } }
+                    s.successClose = closeLater
+                    main.postDelayed(closeLater, SendController.SUCCESS_CLOSE_MILLIS)
+                }
+            }
+        } catch (_: Throwable) {
+            s.upvoting = false
+            root(s)?.composerView?.setUpvoting(false)
+            root(s)?.composerView?.similar?.unlock()
+            root(s)?.composerView?.send?.isEnabled = s.draft?.comment?.isNotBlank() == true
+        }
+    }
+
     private fun setStage(s: Session, stage: Stage) {
         if (s.closed) return
         s.stage = stage
@@ -355,7 +482,10 @@ internal object FeedbackFlow {
     /** The back gesture: it steps back one screen, and cancels from the first. Ignored while sending. */
     private fun onBack(s: Session) {
         if (s.closed) return
-        if (s.closed) return
+        // "Discard this feedback?" open: back keeps editing.
+        if (root(s)?.closeDiscard() == true) return
+        // Lowered (part C): back brings the full sheet back first.
+        if (s.lowered && s.stage == Stage.PINNED) return restore(s)
         perform(s, FlowRules.onBack(s.stage, s.send?.state ?: SendState.IDLE, s.mode == OverlayMode.SCREENSHOT))
     }
 
@@ -375,22 +505,56 @@ internal object FeedbackFlow {
         }
     }
 
+    /** Part C: the comment sheet lowers to its bar; the keyboard closes; the pin can move. */
+    private fun lower(s: Session) {
+        if (s.closed || s.lowered || s.mode != OverlayMode.SCREENSHOT || s.pins?.hasPin != true) return
+        if (s.send?.isBusy == true || s.send?.state == SendState.FAILED) return
+        if (s.stage != Stage.COMPOSING && s.stage != Stage.PINNED) return
+        s.lowered = true
+        s.movedWhileLowered = false
+        host?.emit(PintivEvent.COMPOSER_LOWERED)
+        root(s)?.hideKeyboard()
+        if (s.stage == Stage.PINNED) root(s)?.applyStage() else setStage(s, Stage.PINNED)
+    }
+
+    /** Debug API: [lower], as TalkBack's "Lower". */
+    fun lowerForDebug(s: Session) = lower(s)
+
+    /** Part C: the full sheet comes back with everything kept (text, type, screenshot and updates choices). */
+    private fun restore(s: Session) {
+        if (s.closed || !s.lowered) return
+        s.lowered = false
+        host?.emit(PintivEvent.COMPOSER_RESTORED)
+        setStage(s, Stage.COMPOSING)
+    }
+
+    /**
+     * The strip's × (part C): with something typed it asks "Discard this feedback?" first (Discard drops it: nothing is
+     * kept); with nothing typed it cancels as before.
+     */
+    private fun onCancelButton(s: Session) {
+        val action = FlowRules.onCancelButton(s.stage)
+        val typed = s.draft?.comment?.isNotBlank() == true
+        // The question is already showing: nothing more (and nothing counted twice).
+        if (root(s)?.isDiscardAsking == true) return
+        if (action == FlowAction.CANCEL && typed && s.send?.isBusy != true) {
+            val root = root(s) ?: return perform(s, action)
+            host?.emit(PintivEvent.FEEDBACK_DISCARD_ASKED)
+            root.askDiscard {
+                if (s.closed || session !== s) return@askDiscard
+                host?.emit(PintivEvent.FEEDBACK_DISCARDED)
+                close(s)
+            }
+            return
+        }
+        perform(s, action)
+    }
+
     /** Cancels: the flow closes, and a draft with a comment is kept for 24 hours (the owner's decision, Dec 5). */
     fun cancel(s: Session) {
         if (s.closed) return
         host?.emit(PintivEvent.CANCELLED)
         keepAndClose(s)
-    }
-
-    /** The user chose "No screenshot": drop the screenshot and go on text-only in the same window. */
-    private fun noScreenshot(s: Session) {
-        if (s.closed) return
-        dropScreenshot(s)
-        s.textOnlyReason = TextOnlyReason.USER_CHOSE
-        s.stage = Stage.COMPOSING
-        root(s)?.render()
-        countComposer(s)
-        announce(s, root(s)?.context?.getString(R.string.pintiv_text_only_chosen))
     }
 
     private fun dropScreenshot(s: Session) {
@@ -404,7 +568,11 @@ internal object FeedbackFlow {
     // ---- Sending ----
 
     private fun send(s: Session, retry: Boolean) {
+        // Not while "Discard this feedback?" asks.
+        if (root(s)?.isDiscardAsking == true) return
         val d = s.draft ?: return
+        // An upvote instead is on its way: its answer decides first.
+        if (s.upvoting) return
         val controller = s.send ?: return
         if (controller.canSend(d.comment)) {
             val stage = FlowRules.stageForSend(s.stage)
@@ -438,6 +606,9 @@ internal object FeedbackFlow {
                 // The real network counts "submitted" itself (even for a send that ends after the flow closed).
                 if (!s.sendCountsItself) host?.emit(PintivEvent.SUBMITTED)
                 drafts.clear()
+                // "Go to the screen": the hint hides after the first send in it.
+                EntryFlow.onFeedbackSent()
+                Haptics.sent(root)
                 s.stage = Stage.SUCCESS
                 announce(s, root?.context?.getString(R.string.pintiv_sent_announcement))
                 val closeLater = Runnable { safely("success close") { if (!s.closed) close(s) } }
@@ -447,6 +618,7 @@ internal object FeedbackFlow {
             SendState.FAILED -> {
                 // The real network counts its own failures; one that never reached it is counted here.
                 if (!s.sendCountsItself || s.send?.lastOutcome == SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
+                Haptics.failed(root)
             }
             SendState.IDLE -> Unit
         }
@@ -522,8 +694,15 @@ internal object FeedbackFlow {
 
     private class RootCallbacks(private val s: Session) : OverlayRootView.Callbacks {
         override fun onCancel() = perform(s, FlowRules.onScrimTap(s.stage, s.send?.state ?: SendState.IDLE))
-        override fun onCancelButton() = perform(s, FlowRules.onCancelButton(s.stage))
-        override fun onNoScreenshot() = noScreenshot(s)
+        override fun onCancelButton() = onCancelButton(s)
+        override fun onLower() = lower(s)
+        override fun onRestore() = restore(s)
+        override fun onPinMovedWhileLowered() {
+            if (s.lowered && !s.movedWhileLowered) {
+                s.movedWhileLowered = true
+                host?.emit(PintivEvent.PIN_MOVED_BEFORE_SEND)
+            }
+        }
 
         override fun onPinPlaced() {
             host?.emit(PintivEvent.PIN_PLACED)
@@ -531,6 +710,7 @@ internal object FeedbackFlow {
         }
 
         override fun onPinRemoved() {
+            s.lowered = false
             if (s.stage == Stage.PINNED) setStage(s, Stage.PLACING)
         }
 
@@ -551,19 +731,29 @@ internal object FeedbackFlow {
         }
 
         override fun signInMethods(): List<SignInMethod> = methods()
+        override fun pinsSetup(): PinsSetup? = s.pinsSetup
+        override fun pinsScreen(): String? = s.draft?.screenId
+        override fun runningVersion(): String? = s.appVersion
+        override fun emit(event: PintivEvent, properties: dev.pintiv.feedback.PintivEventProperties) {
+            host?.emit(event, properties)
+        }
         override fun showUpdatesRow(): Boolean = methods().isNotEmpty()
 
         // Composer
         override fun onCommentFocused() {
+            if (s.lowered) return restore(s)
             if (s.stage == Stage.PINNED) setStage(s, Stage.COMPOSING)
         }
 
         override fun onCommentChanged(text: String) {
             val d = s.draft ?: return
             d.comment = text.take(Draft.MAX_COMMENT_CHARS)
+            // The tour's T3: typing is its step.
+            root(s)?.onCommentTyped(text)
+            s.similar?.onTextChanged(d.comment)
             val composer = root(s)?.composerView ?: return
-            composer.send.isEnabled = d.comment.isNotBlank()
-            composer.tryAgain.isEnabled = d.comment.isNotBlank()
+            composer.send.isEnabled = d.comment.isNotBlank() && !s.upvoting
+            composer.tryAgain.isEnabled = d.comment.isNotBlank() && !s.upvoting
         }
 
         override fun onTypeChosen(type: FeedbackType?) {
@@ -582,6 +772,19 @@ internal object FeedbackFlow {
         }
 
         override fun onUpdates() = openSignIn(s)
+        override fun onSimilarUpvote(item: SimilarEntry) = upvoteSimilar(s, item)
+        override fun drawingOn(): Boolean = s.mode == OverlayMode.SCREENSHOT && s.features.isOn(Feature.DRAWING)
+
+        override fun onDrawingNext() {
+            if (s.stage != Stage.PLACING || s.send?.isBusy == true) return
+            setStage(s, Stage.PINNED)
+        }
+
+        override fun onDragToScroll(at: android.graphics.PointF?): Boolean = leaveToScroll(s, at)
+        override fun onPoweredBy() {
+            val r = root(s) ?: return
+            PoweredBy.open(r) { host?.emit(it) }
+        }
         override fun onSend() = send(s, retry = false)
         override fun onTryAgain() = send(s, retry = true)
         override fun onClose() = keepAndClose(s)
@@ -602,6 +805,11 @@ internal object FeedbackFlow {
 
         override fun onAreaHidden() {
             host?.emit(PintivEvent.AREA_HIDDEN)
+        }
+
+        override fun onRemoveShot() {
+            if (s.send?.isBusy == true || s.draft?.hasScreenshot != true) return
+            onRemoveScreenshot()
         }
 
         override fun onRemoveScreenshot() {
@@ -691,6 +899,8 @@ internal object FeedbackFlow {
             safely("cancel sign-in") { signInClient.cancel() }
         }
         s.send?.abandon()
+        s.similar?.close()
+        s.similar = null
         s.successClose?.let { main.removeCallbacks(it) }
         s.successClose = null
         val d = s.dialog
@@ -720,6 +930,7 @@ internal object FeedbackFlow {
         }
         s.pins = null
         s.draft = null
+        s.anchors = null
         host?.onFlowClosed()
     }
 

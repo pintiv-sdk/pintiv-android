@@ -120,16 +120,48 @@ internal class ChooserDialog(
     private val entry: SdkEntry,
     private val palette: ChooserPalette,
     private val listener: Listener,
+    /** The My feedback option (frame 6) and the "Powered by pintiv" footer. */
+    private val extras: Extras = Extras(),
 ) : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
     interface Listener {
         fun onChosen(option: EntryOption)
         fun onDismissed()
+
+        /** My feedback was chosen (the chooser closes first). */
+        fun onMyFeedback() = Unit
+
+        /** "Powered by pintiv" was tapped. */
+        fun onPoweredBy() = Unit
+    }
+
+    class Extras(val myFeedback: Boolean = false, val poweredBy: Boolean = false)
+
+    private var myFeedbackPill: TextView? = null
+
+    fun myFeedbackPillText(): String? = myFeedbackPill?.takeIf { it.visibility == View.VISIBLE }?.text?.toString()
+
+    /** The My feedback row's new-reply pill ("1 reply", "N replies"); null hides it. */
+    fun setMyFeedbackPill(text: String?) {
+        val p = myFeedbackPill ?: return
+        p.text = text ?: ""
+        p.visibility = if (text == null) View.GONE else View.VISIBLE
+        (p.parent as? View)?.let { row ->
+            val base = row.getTag(R.id.pintiv_tag_label) as? String ?: return@let
+            row.contentDescription = if (text == null) base else "$base. $text"
+        }
     }
 
     private val hostAppearance = HostBars.read(activity)
     private var finished = false
     val root: ChooserRoot = ChooserRoot(activity, palette, ::cancelByUser)
     private val optionViews = ArrayList<View>()
+
+    /** The chosen option's icon on screen, when it was tapped (the pintiv pin's flight starts there, part F). */
+    private var chosenIcon: android.graphics.RectF? = null
+    private val iconViews = HashMap<View, View>()
+
+    /** The tapped option's icon on screen, or null. */
+    fun pickIconOnScreen(): android.graphics.RectF? = chosenIcon
     private var cancelView: View? = null
 
     init {
@@ -197,6 +229,7 @@ internal class ChooserDialog(
     fun controlCenterOnScreen(name: String): IntArray? {
         val v = when {
             name == "close" || name == "cancel" -> cancelView
+            name == "poweredBy" -> poweredByView
             name.startsWith("option") -> name.removePrefix("option").toIntOrNull()?.let { optionViews.getOrNull(it) }
             else -> null
         } ?: return null
@@ -220,11 +253,30 @@ internal class ChooserDialog(
             style(Type.BODY_MEDIUM, palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(20) })
         val highlighted = ChooserRules.highlightedIndex(entry.options)
+        // My feedback goes before the first link (frame 6: Point out something, My feedback, Explore ideas).
+        val myAt = if (extras.myFeedback) ChooserRules.myFeedbackIndex(entry.options) else -1
+        var shown = 0
         entry.options.forEachIndexed { i, option ->
+            if (i == myAt) {
+                val my = myFeedbackRow(ctx)
+                optionViews.add(my)
+                sheet.addView(my, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (shown > 0) topMargin = ctx.dp(12)
+                })
+                shown++
+            }
             val row = optionRow(ctx, option, i == highlighted)
             optionViews.add(row)
             sheet.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (i > 0) topMargin = ctx.dp(12)
+                if (shown > 0) topMargin = ctx.dp(12)
+            })
+            shown++
+        }
+        if (myAt == entry.options.size) {
+            val my = myFeedbackRow(ctx)
+            optionViews.add(my)
+            sheet.addView(my, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (shown > 0) topMargin = ctx.dp(12)
             })
         }
         // "ⓘ {link title} opens the community feedback board.", when there's a link option.
@@ -254,6 +306,69 @@ internal class ChooserDialog(
             gravity = Gravity.CENTER_HORIZONTAL
             topMargin = ctx.dp(8)
         })
+        if (extras.poweredBy) {
+            val footer = PoweredByFooter(ctx, palette.onSurfaceVariant, palette.onSurface, palette.surface != Color.WHITE && Color.luminance(palette.surface) < 0.5f, palette.ripple) {
+                listener.onPoweredBy()
+            }
+            poweredByView = footer
+            sheet.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            })
+        }
+    }
+
+    private var poweredByView: View? = null
+
+    /** The My feedback row (frame 6): the person icon, title and subtitle, the new-reply pill and ›. */
+    private fun myFeedbackRow(ctx: Context): View {
+        val title = ctx.getString(R.string.pintiv_my_feedback_title)
+        val subtitle = ctx.getString(R.string.pintiv_my_feedback_subtitle)
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dp(16), ctx.dp(16), ctx.dp(16), ctx.dp(16))
+            minimumHeight = ctx.dp(48)
+            background = ripple(rounded(palette.row, ctx.dpF(16f), palette.rowBorder, Math.max(1, ctx.dp(1))), rounded(Color.BLACK, ctx.dpF(16f)), palette.ripple)
+            isClickable = true
+            isFocusable = true
+            val label = ChooserRules.accessibilityLabel(title, subtitle, false, "")
+            contentDescription = label
+            setTag(R.id.pintiv_tag_label, label)
+            setAccessibilityDelegate(ButtonRole)
+            setOnClickListener { safely("chooser my feedback") { chooseMyFeedback() } }
+        }
+        val icon = FrameLayout(ctx).apply {
+            background = rounded(palette.iconContainer, ctx.dpF(12f))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        icon.addView(ImageView(ctx).apply { setImageDrawable(IconDrawable(ctx, Icon.CHAT, 20f, palette.accent)) }, FrameLayout.LayoutParams(ctx.dp(24), ctx.dp(24), Gravity.CENTER))
+        row.addView(icon, LinearLayout.LayoutParams(ctx.dp(44), ctx.dp(44)).apply { marginEnd = ctx.dp(16) })
+        val texts = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        texts.addView(TextView(ctx).apply { text = title; style(Type.BODY_LARGE, palette.onSurface); typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL) })
+        texts.addView(TextView(ctx).apply { text = subtitle; style(Type.BODY_MEDIUM, palette.onSurfaceVariant) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(2) })
+        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // Frame 6 (node 57:2452): a light lavender pill with pintiv-blue text (dark: the dark tones); no chevron.
+        val pill = TextView(ctx).apply {
+            style(Type.LABEL_MEDIUM, palette.accent)
+            background = rounded(palette.iconContainer, ctx.dpF(12f))
+            setPadding(ctx.dp(10), ctx.dp(3), ctx.dp(10), ctx.dp(3))
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        myFeedbackPill = pill
+        row.addView(pill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = ctx.dp(8) })
+        return row
+    }
+
+    private fun chooseMyFeedback() {
+        if (finished) return
+        finished = true
+        closeWindow()
+        safely("chooser") { listener.onMyFeedback() }
     }
 
     /**
@@ -281,7 +396,17 @@ internal class ChooserDialog(
             isFocusable = true
             contentDescription = ChooserRules.accessibilityLabel(title, subtitle, isLink, ctx.getString(R.string.pintiv_chooser_opens_browser))
             setAccessibilityDelegate(ButtonRole)
-            setOnClickListener { safely("chooser option") { choose(option) } }
+            setOnClickListener { v ->
+                safely("chooser option") {
+                    chosenIcon = iconViews[v]?.let { ic ->
+                        if (!ic.isAttachedToWindow || ic.width == 0) return@let null
+                        val loc = IntArray(2)
+                        ic.getLocationOnScreen(loc)
+                        android.graphics.RectF(loc[0].toFloat(), loc[1].toFloat(), (loc[0] + ic.width).toFloat(), (loc[1] + ic.height).toFloat())
+                    }
+                    choose(option)
+                }
+            }
         }
         val icon = FrameLayout(ctx).apply {
             background = rounded(if (highlighted) palette.highlightIcon else palette.iconContainer, ctx.dpF(12f))
@@ -292,7 +417,9 @@ internal class ChooserDialog(
             is EntryOption.Capture -> PinMarkDrawable(ctx, glyphColor)
             is EntryOption.Link -> LightbulbDrawable(ctx, glyphColor)
         }
-        icon.addView(ImageView(ctx).apply { setImageDrawable(glyph) }, FrameLayout.LayoutParams(ctx.dp(24), ctx.dp(24), Gravity.CENTER))
+        val glyphView = ImageView(ctx).apply { setImageDrawable(glyph) }
+        icon.addView(glyphView, FrameLayout.LayoutParams(ctx.dp(24), ctx.dp(24), Gravity.CENTER))
+        iconViews[row] = glyphView
         row.addView(icon, LinearLayout.LayoutParams(ctx.dp(44), ctx.dp(44)).apply { marginEnd = ctx.dp(16) })
         val texts = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL

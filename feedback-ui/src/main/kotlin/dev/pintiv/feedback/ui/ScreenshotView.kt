@@ -103,7 +103,10 @@ internal class ScreenshotView(
         override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (handedBack) return false
             if (draggingPin || panning || scaling || downOnPin || longPressed) return false
+            // Pins on: a tap with a thread open only closes it (PinsLayer decides).
+            if (tapInterceptor?.invoke(e.x, e.y) == true) return true
             val t = transform ?: return false
             val p = OverlayGeometry.viewToImage(e.x, e.y, t, shift, imageW, imageH) ?: return false
             placePin(p, viaAccessibility = false)
@@ -165,6 +168,26 @@ internal class ScreenshotView(
     }
 
     /** The color over the screenshot (the tint, or the app's dim), as [DisplayLook] gives it for the stage. */
+    /** Whether the last pin change ended a drag (its haptic came when the drag started), not a tap. */
+    var lastChangeByDrag: Boolean = false
+        private set
+
+    /** pinHere's spread: the tint shows only inside this circle (view pixels) while it grows; null when settled. */
+    private var spreadRadius: Float? = null
+    private var spreadX = 0f
+    private var spreadY = 0f
+    private val spreadPath = android.graphics.Path()
+
+    /** Whether pinHere's spread is growing now (debug API and tests). */
+    val isSpreading: Boolean get() = spreadRadius != null
+
+    fun setSpread(x: Float, y: Float, radius: Float?) {
+        spreadX = x
+        spreadY = y
+        spreadRadius = radius
+        invalidate()
+    }
+
     fun setOverlay(c: Int) {
         if (c != dimColor) {
             dimColor = c
@@ -225,7 +248,18 @@ internal class ScreenshotView(
             matrix.postTranslate(t.tx, t.ty + shift)
             canvas.drawBitmap(bmp, matrix, bitmapPaint)
         }
-        canvas.drawColor(dimColor)
+        val r = spreadRadius
+        if (r == null) {
+            canvas.drawColor(dimColor)
+        } else if (r > 0f) {
+            // pinHere's spread (part E): the tint grows out of the app's button as a circle.
+            spreadPath.reset()
+            spreadPath.addCircle(spreadX, spreadY, r, android.graphics.Path.Direction.CW)
+            canvas.save()
+            canvas.clipPath(spreadPath)
+            canvas.drawColor(dimColor)
+            canvas.restore()
+        }
         val tip = pinTip()
         if (tip != null) pin.draw(canvas, tip.first, tip.second, pinScale, pinAlpha)
         // The magnifier while the pin is dragged (frame 7).
@@ -249,6 +283,45 @@ internal class ScreenshotView(
         val loc = IntArray(2)
         getLocationOnScreen(loc)
         return intArrayOf(loc[0] + Math.round(cx), loc[1] + Math.round(cy))
+    }
+
+    /**
+     * Drag to scroll: asked once per gesture when one finger drags past the touch slop, off the pin
+     * and not zoomed in; true when it took the gesture (pin mode handed the screen back), and the rest is ignored.
+     */
+    var dragToScroll: ((android.graphics.PointF?) -> Boolean)? = null
+    private var handedBack = false
+
+    /**
+     * Writes where ([nx], [ny]) (0 to 1 of the screenshot) is now, in view pixels, into [out] (x, y): no allocation, for
+     * drawing many points per frame. False when there's no transform yet.
+     */
+    fun normalizedToViewInto(nx: Float, ny: Float, out: FloatArray): Boolean {
+        val t = transform ?: return false
+        out[0] = nx.coerceIn(0f, 1f) * imageW * t.scale + t.tx
+        out[1] = ny.coerceIn(0f, 1f) * imageH * t.scale + t.ty + shift
+        return true
+    }
+
+    /** A view point (pixels) as 0 to 1 across and down the screenshot (zoom, pan and shift included), or null. */
+    fun viewToNormalized(x: Float, y: Float): Pair<Float, Float>? {
+        val t = transform ?: return null
+        val s = t.shiftedY(shift)
+        val ix = s.toImageX(x)
+        val iy = s.toImageY(y)
+        if (!ix.isFinite() || !iy.isFinite()) return null
+        return (ix / imageW) to (iy / imageH)
+    }
+
+    /** Pins on: asked first on a tap that would place the pin; true when it took the tap. */
+    var tapInterceptor: ((Float, Float) -> Boolean)? = null
+
+    /** Where a point 0 to 1 across and down the screenshot is now, in view pixels (zoom, pan and shift included). */
+    fun normalizedToView(nx: Double, ny: Double): Pair<Float, Float>? {
+        val t = transform ?: return null
+        if (!nx.isFinite() || !ny.isFinite()) return null
+        val p = ImagePoint((nx.coerceIn(0.0, 1.0) * imageW).toFloat(), (ny.coerceIn(0.0, 1.0) * imageH).toFloat())
+        return OverlayGeometry.imageToView(p, t, shift)
     }
 
     /** The pin's tip in view pixels, or null when there's no pin. */
@@ -386,8 +459,13 @@ internal class ScreenshotView(
     }
 
     private fun handleTouch(e: MotionEvent) {
+        if (handedBack && e.actionMasked != MotionEvent.ACTION_DOWN) {
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) listener.onFingerUp()
+            return
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                handedBack = false
                 listener.onFingerDown()
                 downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                 draggingPin = false
@@ -419,7 +497,14 @@ internal class ScreenshotView(
                 val moved = hypot(e.x - downX, e.y - downY) > touchSlop
                 val t = transform ?: return
                 if (moved) removeCallbacks(longPress)
+                val zoomed = base?.let { t.scale > it.scale * 1.001f } == true
+                if (moved && !downOnPin && !panning && !zoomed && dragToScroll?.invoke(android.graphics.PointF(e.rawX, e.rawY)) == true) {
+                    handedBack = true
+                    return
+                }
                 if (downOnPin && (draggingPin || moved)) {
+                    // Once per drag, when it starts (never on its frames).
+                    if (!draggingPin) Haptics.dragStarted(this)
                     draggingPin = true
                     parent?.requestDisallowInterceptTouchEvent(true)
                     val s = t.shiftedY(shift)
@@ -438,6 +523,7 @@ internal class ScreenshotView(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 removeCallbacks(longPress)
                 listener.onFingerUp()
+                lastChangeByDrag = draggingPin
                 if (draggingPin) {
                     draggingPin = false
                     listener.onPinChanged(isNew = false, viaAccessibility = false)
@@ -459,6 +545,8 @@ internal class ScreenshotView(
     /** TalkBack's double-tap: place the pin in the middle (touches never call this; the gestures handle them). */
     override fun performClick(): Boolean {
         super.performClick()
+        // Pins on: with a thread open, the first double-tap only closes it, as a touch does.
+        if (tapInterceptor?.invoke(width / 2f, height / 2f) == true) return true
         placePinAtCenter()
         return true
     }
@@ -471,10 +559,23 @@ internal class ScreenshotView(
                 context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_place_pin),
             ),
         )
+        // Drag to scroll for TalkBack: "Scroll the app first" does the same switch as a drag.
+        if (dragToScroll != null && pins?.hasPin != true) {
+            info.addAction(
+                AccessibilityNodeInfo.AccessibilityAction(
+                    dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first,
+                    context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_scroll_first),
+                ),
+            )
+        }
     }
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+        if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first) {
+            return dragToScroll?.invoke(null) == true
+        }
         if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_place_pin) {
+            if (tapInterceptor?.invoke(width / 2f, height / 2f) == true) return true
             placePinAtCenter()
             return true
         }
@@ -499,22 +600,29 @@ internal class ScreenBorder(context: Context, color: Int) {
     }
     private val glowColor = color
     private val box = android.graphics.RectF()
+    private val path = android.graphics.Path()
 
-    fun draw(canvas: Canvas, w: Float, h: Float, radius: Float) {
+    /**
+     * Draws the border inside a [w] × [h] view, following the display's corners: [radii] is top left, top right,
+     * bottom right and bottom left, in pixels (0: square).
+     */
+    fun draw(canvas: Canvas, w: Float, h: Float, radii: FloatArray) {
         if (w <= 0f || h <= 0f) return
         val half = line.strokeWidth / 2f
-        box.set(half, half, w - half, h - half)
-        val r = (radius - half).coerceAtLeast(0f)
         // The glow: three wide rings inside the line, fading out over about 12 dp (few paths: cheap to draw).
         for (i in 1..GLOW_RINGS) {
             val inset = line.strokeWidth + (i - 0.5f) * glow.strokeWidth
             glow.color = withAlpha(glowColor, 0.14f * (1f - i / (GLOW_RINGS + 1f)))
-            box.set(inset, inset, w - inset, h - inset)
-            val ri = (radius - inset).coerceAtLeast(0f)
-            canvas.drawRoundRect(box, ri, ri, glow)
+            ring(canvas, w, h, inset, radii, glow)
         }
-        box.set(half, half, w - half, h - half)
-        canvas.drawRoundRect(box, r, r, line)
+        ring(canvas, w, h, half, radii, line)
+    }
+
+    private fun ring(canvas: Canvas, w: Float, h: Float, inset: Float, radii: FloatArray, paint: Paint) {
+        box.set(inset, inset, w - inset, h - inset)
+        path.reset()
+        path.addRoundRect(box, BorderCorners.pathRadii(radii, inset), android.graphics.Path.Direction.CW)
+        canvas.drawPath(path, paint)
     }
 
     private companion object {
@@ -575,10 +683,11 @@ internal class Magnifier(context: Context, color: Int) {
 internal class BorderView(context: Context, color: Int) : View(context) {
     private val border = ScreenBorder(context, color)
 
-    var cornerRadius: Float = 0f
+    /** The display's corner radii: top left, top right, bottom right, bottom left (pixels). */
+    var cornerRadii: FloatArray = FloatArray(4)
         set(value) {
-            if (field != value) {
-                field = value
+            if (!field.contentEquals(value)) {
+                field = value.copyOf()
                 invalidate()
             }
         }
@@ -604,6 +713,6 @@ internal class BorderView(context: Context, color: Int) : View(context) {
     override fun onTouchEvent(event: MotionEvent?): Boolean = false
 
     override fun onDraw(canvas: Canvas) {
-        safely("border draw") { border.draw(canvas, width.toFloat(), height.toFloat(), cornerRadius) }
+        safely("border draw") { border.draw(canvas, width.toFloat(), height.toFloat(), cornerRadii) }
     }
 }

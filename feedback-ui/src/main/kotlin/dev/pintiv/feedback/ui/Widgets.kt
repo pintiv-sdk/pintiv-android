@@ -25,8 +25,16 @@ import dev.pintiv.feedback.PintivTheme
 
 /** The design's icons (Material Symbols, from the frames' SVGs), as path data in their own units. */
 internal enum class Icon(val w: Float, val h: Float, val d: String) {
+    /** Material's filter_list: three lines, each shorter than the last. */
+    FILTER(18f, 12f, "M7 12H11V10H7V12ZM0 0V2H18V0H0ZM3 7H15V5H3V7Z"),
+    /** The upvote's triangle. */
+    TRIANGLE_UP(12f, 10f, "M6 0L12 10H0L6 0Z"),
+    /** Send (an arrow up). */
+    ARROW_UP(16f, 16f, "M7 16V3.8L1.4 9.4L0 8L8 0L16 8L14.6 9.4L9 3.8V16H7Z"),
     CLOSE(28f, 28f, "M2.8 28L0 25.2L11.2 14L0 2.8L2.8 0L14 11.2L25.2 0L28 2.8L16.8 14L28 25.2L25.2 28L14 16.8L2.8 28Z"),
     CHEVRON(15f, 24f, "M9.2 12L0 2.8L2.8 0L14.8 12L2.8 24L0 21.2L9.2 12Z"),
+    /** A speech bubble's outline (My feedback). */
+    CHAT(20f, 20f, "M18 0H2C0.9 0 0 0.9 0 2V20L4 16H18C19.1 16 20 15.1 20 14V2C20 0.9 19.1 0 18 0ZM18 14H3.2L2 15.2V2H18V14Z"),
     CHECK(24.45f, 18.04f, "M8.55 18.0375L0 9.4875L2.1375 7.35L8.55 13.7625L22.3125 0L24.45 2.1375L8.55 18.0375Z"),
     BELL(32f, 40f, "M0 34V30H4V16C4 13.2333 4.83333 10.7833 6.5 8.65C8.16667 6.48333 10.3333 5.06666 13 4.4V3C13 2.16667 " +
         "13.2833 1.46667 13.85 0.899998C14.45 0.299999 15.1667 0 16 0C16.8333 0 17.5333 0.299999 18.1 0.899998C18.7 1.46667 19 " +

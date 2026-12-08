@@ -37,6 +37,8 @@ kotlin {
     compilerOptions {
         apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
         languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+        // feedback-core's pintiv-only API (the pins' anchors, M2q2) is used throughout the feedback UI.
+        optIn.add("dev.pintiv.feedback.core.PintivDebugApi")
     }
 }
 

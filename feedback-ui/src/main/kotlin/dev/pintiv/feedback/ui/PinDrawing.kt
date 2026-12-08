@@ -113,11 +113,61 @@ internal object SvgPathParser {
     class Command(val op: Char, val args: FloatArray)
 
     private val ARITY = mapOf('M' to 2, 'L' to 2, 'H' to 1, 'V' to 1, 'C' to 6, 'Z' to 0)
-    private val TOKEN = Regex("[MLHVCZ]|-?[0-9]*\\.?[0-9]+(?:e-?[0-9]+)?")
+
+    /**
+     * The path's tokens: a command letter (M, L, H, V, C or Z), or a number (`-?[0-9]*\.?[0-9]+(e-?[0-9]+)?`); anything
+     * else (spaces, commas) separates them. A plain scan, not a regex: Kotlin's `Regex.findAll` makes a new native
+     * matcher, with its own copy of the whole string, for every token, and those copies stay in the native heap until a
+     * GC (the logo's 2,626-character path alone left 3 MB at every open).
+     */
+    fun tokens(d: String): List<String> {
+        val out = ArrayList<String>()
+        var i = 0
+        while (i < d.length) {
+            val c = d[i]
+            if (c == 'M' || c == 'L' || c == 'H' || c == 'V' || c == 'C' || c == 'Z') {
+                out.add(c.toString())
+                i++
+                continue
+            }
+            val end = numberEnd(d, i)
+            if (end > i) {
+                out.add(d.substring(i, end))
+                i = end
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    /** Where the number starting at [start] ends (as the pattern above), or [start] when none starts there. */
+    private fun numberEnd(d: String, start: Int): Int {
+        var i = start
+        if (i < d.length && d[i] == '-') i++
+        val intStart = i
+        while (i < d.length && d[i] in '0'..'9') i++
+        if (i + 1 < d.length && d[i] == '.' && d[i + 1] in '0'..'9') {
+            i += 2
+            while (i < d.length && d[i] in '0'..'9') i++
+        } else if (i == intStart) {
+            return start
+        }
+        // An exponent only when digits follow it.
+        if (i < d.length && d[i] == 'e') {
+            var j = i + 1
+            if (j < d.length && d[j] == '-') j++
+            if (j < d.length && d[j] in '0'..'9') {
+                while (j < d.length && d[j] in '0'..'9') j++
+                i = j
+            }
+        }
+        return i
+    }
 
     fun parse(d: String): List<Command> {
         val out = ArrayList<Command>()
-        val tokens = TOKEN.findAll(d).map { it.value }.toList()
+        val tokens = tokens(d)
         var i = 0
         var op = 'M'
         var x = 0f

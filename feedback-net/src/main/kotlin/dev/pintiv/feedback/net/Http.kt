@@ -15,6 +15,8 @@ internal class HttpRequest(
     val headers: Map<String, String>,
     val body: ByteArray? = null,
     val contentType: String? = null,
+    /** The largest answer body read (a larger one fails as a network error). */
+    val maxResponseBytes: Int = UrlConnectionTransport.MAX_RESPONSE_BYTES,
 )
 
 internal class HttpResponse(
@@ -35,7 +37,8 @@ internal fun interface HttpTransport {
 
 /**
  * The real transport: `HttpURLConnection` with no response cache, no redirects, 15-second connect and read timeouts
- * and response bodies capped at 64 KB. Always called on the SDK's executor.
+ * and response bodies capped at 64 KB (a thread's or the pins' larger cap, [HttpRequest.maxResponseBytes]). Always
+ * called on the SDK's executor.
  *
  * Cookies: pintiv sets none and reads none. `HttpURLConnection` only touches cookies when the host app installed a
  * process-wide `CookieHandler`; pintiv's API sets no cookies.
@@ -84,7 +87,7 @@ internal object UrlConnectionTransport : HttpTransport {
             }
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
             val bytes = try {
-                stream?.use { readCapped(it, MAX_RESPONSE_BYTES) } ?: ByteArray(0)
+                stream?.use { readCapped(it, request.maxResponseBytes) } ?: ByteArray(0)
             } catch (e: IOException) {
                 // An error answer whose body can't be read still has its status.
                 if (status >= 400) ByteArray(0) else throw e
