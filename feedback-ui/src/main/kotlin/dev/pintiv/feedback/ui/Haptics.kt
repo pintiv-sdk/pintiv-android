@@ -5,7 +5,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 
 /**
- * pintiv's haptics (M2q2, part G): a few deliberate moments, one function each, never on typing, scrolling, the
+ * pintiv's haptics: a few deliberate moments, one function each, never on typing, scrolling, the
  * magnifier's movement or animation frames, and at most one per action. Each calls `View.performHapticFeedback` on the
  * view being touched (or pintiv's overlay), without `FLAG_IGNORE_GLOBAL_SETTING`, so the phone's touch-feedback
  * setting turns them off; no `VIBRATE` permission. Below API 30, the listed fallback. The app turns them all off with
@@ -24,7 +24,7 @@ internal object Haptics {
     @Volatile
     var sdkInt: () -> Int = { Build.VERSION.SDK_INT }
 
-    /** The moments (part G's table). */
+    /** The moments that give a haptic. */
     enum class Moment {
         PIN_DROPPED, DRAG_STARTED, SNAPPED, LANDED, SPREAD_SETTLED, STEPPED, SENT, FAILED,
 

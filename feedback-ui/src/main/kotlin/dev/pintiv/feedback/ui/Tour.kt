@@ -3,10 +3,10 @@ package dev.pintiv.feedback.ui
 import org.json.JSONArray
 import org.json.JSONObject
 
-// The intro tour (section 99:3591, frames T1 99:3597, T1b 99:3637, T2 99:3702, T3 99:3760, T4 99:3832), built into the
-// SDK, as the iOS SDK's. Every tip uses the dark tip bubble, shows once per install (`Pintiv.reset()`
-// starts over) and is counted, never its text. The pure parts (the visit rule, each tip's gate, the state's encoding,
-// the events) are here, with no Android class, so the JVM tests run them; the bubbles are in TourViews.kt.
+// The intro tour, built into the SDK, as the iOS SDK's. Every tip uses the dark tip bubble, shows once per install
+// (`Pintiv.reset()` starts over) and is counted, never its text. The pure parts (the visit rule, each tip's gate, the
+// state's encoding, the events) are here, with no Android class, so the JVM tests run them; the bubbles are in
+// TourViews.kt.
 //
 // Nothing here touches the network at launch. At `configure` it reads and writes its small state (visits, tips seen)
 // in the SDK's one settings file, off the main thread; the where-to-find tips check the screen once a second, and only
@@ -14,26 +14,29 @@ import org.json.JSONObject
 
 /** The tour's tips, by the name their events carry (`tip`). */
 internal enum class TourTip(val wire: String) {
-    /** T1: a bubble pointing at the app's own Send feedback row (`Pintiv.tour.anchor(view)`), the app dimmed around it. */
+    /**
+     * The anchored where-to-find tip: a bubble pointing at the app's own Send feedback row
+     * (`Pintiv.tour.anchor(view)`), the app dimmed around it.
+     */
     WHERE_TO_FIND("where_to_find"),
 
-    /** T1b: no anchor, the config's `whereToFindText`: a bubble at the bottom. */
+    /** The unanchored where-to-find tip: no anchor, the config's `whereToFindText`: a bubble at the bottom. */
     WHERE_TO_FIND_TEXT("where_to_find_text"),
 
-    /** T2: pin mode's first opening ("Tap the spot your feedback is about…"). */
+    /** The pin-mode tip: pin mode's first opening ("Tap the spot your feedback is about…"). */
     TAP("tap"),
 
-    /** T3: the comment box's first opening ("Drag the pin to move it…"). */
+    /** The comment-box tip: the comment box's first opening ("Drag the pin to move it."). */
     ADJUST("adjust"),
 
-    /** T4: the pintiv pin back after the first send ("Sent! You're still giving feedback…"). */
+    /** The after-send tip: the pintiv pin back after the first send ("Sent! You're still giving feedback…"). */
     AFTER_SEND("after_send"),
     ;
 
-    /** T2 to T4: "Skip tips" ends them (not T1 or T1b). */
+    /** The pin-mode tips: "Skip tips" ends them (not the where-to-find tips). */
     val isPinModeTip: Boolean get() = this == TAP || this == ADJUST || this == AFTER_SEND
 
-    /** The step a pin mode tip is (1 to 3 of 3, its dots); null for T1 and T1b, which have none. */
+    /** The step a pin mode tip is (1 to 3 of 3, its dots); null for the where-to-find tips, which have none. */
     val step: Int?
         get() = when (this) {
             TAP -> 1
@@ -71,7 +74,7 @@ internal data class KeptTourConfig(
     /** False when the config turned feedback off (the remote off switch): no tips. */
     val enabled: Boolean = true,
     val settings: TourSettings = TourSettings.DEFAULTS,
-    /** When it was read (wall clock, milliseconds), or null: a day later T1b's fetch reads it again. */
+    /** When it was read (wall clock, milliseconds), or null: a day later the unanchored tip's fetch reads it again. */
     val fetchedAtMillis: Long? = null,
 )
 
@@ -81,11 +84,11 @@ internal data class TourState(
     val visits: Int = 0,
     /** The tips already shown. */
     val seen: Set<TourTip> = emptySet(),
-    /** "Skip tips" was tapped: T2 to T4 are over (until `Pintiv.tour.show()` or `reset()`). */
+    /** "Skip tips" was tapped: the pin-mode tips are over (until `Pintiv.tour.show()` or `reset()`). */
     val skipped: Boolean = false,
     /** The last config's `tour` (null until a config was read). */
     val config: KeptTourConfig? = null,
-    /** The last config's `features.shake` let this install shake to open feedback (T1b's second line). */
+    /** The last config's `features.shake` let this install shake to open feedback (the unanchored tip's 2nd line). */
     val shakeOn: Boolean = false,
 )
 
@@ -166,19 +169,19 @@ internal object TourRules {
     /** The where-to-find tips show from this visit on. */
     const val WHERE_TO_FIND_FROM_VISIT: Int = 3
 
-    /** T1b shows this long after the app comes to the foreground. */
+    /** The unanchored where-to-find tip shows this long after the app comes to the foreground. */
     const val TEXT_DELAY_MILLIS: Long = 5_000
 
-    /** The anchored view must be at least this much on screen for T1. */
+    /** The anchored view must be at least this much on screen for the anchored tip. */
     const val MIN_VISIBLE_FRACTION: Float = 0.5f
 
     /** The most visits counted (the count only needs to reach 3). */
     const val MAX_VISITS: Int = 1_000
 
-    /** How old a kept config may get before T1b's fetch reads it again. */
+    /** How old a kept config may get before the unanchored tip's fetch reads it again. */
     const val KEPT_CONFIG_LIFETIME_MILLIS: Long = 24L * 60 * 60 * 1000
 
-    /** The fetch for T1b starts from this visit. */
+    /** The fetch for the unanchored where-to-find tip starts from this visit. */
     const val CONFIG_FETCH_FROM_VISIT: Int = 2
 
     /**
@@ -213,8 +216,8 @@ internal object TourRules {
     fun addingVisit(state: TourState): TourState = state.copy(visits = (maxOf(0, state.visits) + 1).coerceAtMost(MAX_VISITS))
 
     /**
-     * The where-to-find tip due now, if any: T1 with an anchor, else T1b with the config's text. Neither an anchor nor
-     * text: none.
+     * The where-to-find tip due now, if any: the anchored one with an anchor, else the unanchored one with the config's
+     * text. Neither an anchor nor text: none.
      */
     fun whereToFindTip(state: TourState, settings: TourSettings, hasAnchor: Boolean): TourTip? {
         if (!settings.whereToFind || state.visits < WHERE_TO_FIND_FROM_VISIT) return null
@@ -224,8 +227,9 @@ internal object TourRules {
     }
 
     /**
-     * Whether to fetch the config for T1b: from the 2nd visit, no anchor, T1b not seen yet, and no config kept for this
-     * project and host ([kept]), or one a day old or more (or from a clock that went back).
+     * Whether to fetch the config for the unanchored where-to-find tip: from the 2nd visit, no anchor, that tip not
+     * seen yet, and no config kept for this project and host ([kept]), or one a day old or more (or from a clock that
+     * went back).
      */
     fun needsConfigFetch(state: TourState, kept: KeptTourConfig?, hasAnchor: Boolean, nowWallMillis: Long): Boolean {
         if (hasAnchor || state.visits < CONFIG_FETCH_FROM_VISIT || TourTip.WHERE_TO_FIND_TEXT in state.seen) return false
@@ -234,11 +238,11 @@ internal object TourRules {
         return age < 0 || age >= KEPT_CONFIG_LIFETIME_MILLIS
     }
 
-    /** Whether T2, T3 or T4 may show: `tips` on, not skipped, not seen. */
+    /** Whether a pin-mode tip may show: `tips` on, not skipped, not seen. */
     fun showsPinModeTip(tip: TourTip, state: TourState, settings: TourSettings): Boolean =
         tip.isPinModeTip && settings.tips && !state.skipped && tip !in state.seen
 
-    /** `Pintiv.tour.show()`: T2 to T4 show again (seen and skipped forgotten); T1 and T1b are kept. */
+    /** `Pintiv.tour.show()`: the pin-mode tips show again (seen and skipped forgotten); where-to-find tips are kept. */
     fun showingAgain(state: TourState): TourState =
         state.copy(seen = state.seen.filterTo(HashSet()) { !it.isPinModeTip }, skipped = false)
 
@@ -289,7 +293,7 @@ internal sealed class TourConfigReading {
     data class On(val settings: TourSettings, val shakeOn: Boolean) : TourConfigReading()
 }
 
-/** T1's spotlight: the anchored view's bounds on screen (pixels) and its corner radius (pixels). */
+/** The anchored tip's spotlight: the anchored view's bounds on screen (pixels) and its corner radius (pixels). */
 internal data class TourSpotlight(val left: Float, val top: Float, val right: Float, val bottom: Float, val cornerRadius: Float) {
     val width: Float get() = right - left
     val height: Float get() = bottom - top
@@ -315,12 +319,13 @@ internal interface TourStore {
     fun clear()
 }
 
-/** Shows T1 and T1b over the app. The live one is a pair of panel windows; tests give a fake. */
+/** Shows the where-to-find tips over the app. The live one is a pair of panel windows; tests give a fake. */
 internal interface TourPresenter {
     /**
-     * Shows [tip]'s bubble: for T1 under the spotlit anchor ([spotlight]) with the app dimmed around it; for T1b at the
-     * bottom. [onGotIt]: "Got it". [onAnchorTouched]: (T1) a touch on the anchor; [onTouchedOutside]: (T1) a touch
-     * anywhere else. Both touches go on to the app. False when it can't (no resumed activity with a window).
+     * Shows [tip]'s bubble: for the anchored tip under the spotlit anchor ([spotlight]) with the app dimmed around it;
+     * for the unanchored one at the bottom. [onGotIt]: "Got it". [onAnchorTouched]: (anchored tip) a touch on the
+     * anchor; [onTouchedOutside]: (anchored tip) a touch anywhere else. Both touches go on to the app. False when it
+     * can't (no resumed activity with a window).
      */
     fun show(
         tip: TourTip,
@@ -332,7 +337,7 @@ internal interface TourPresenter {
         onTouchedOutside: () -> Unit,
     ): Boolean
 
-    /** Moves T1's spotlight (and its tip) to the anchor's bounds now. */
+    /** Moves the anchored tip's spotlight (and its tip) to the anchor's bounds now. */
     fun retarget(spotlight: TourSpotlight)
     fun hide()
 }
@@ -359,17 +364,17 @@ internal interface TourEnvironment {
     /** The keyboard shows over the resumed activity. */
     fun keyboardShowing(): Boolean
 
-    /** Whether the fetch for T1b may run in this process (never in a unit-test process). */
+    /** Whether the unanchored tip's fetch may run in this process (never in a unit-test process). */
     fun canFetchConfig(): Boolean
 
     /** Fetches the config (the open's own request, off the main thread); [done] runs on the main thread after it. */
     fun fetchConfig(done: () -> Unit)
 
-    /** The words: T1, T1b (with the place) and the shake line. */
+    /** The words: the where-to-find tips (the unanchored one with the place) and the shake line. */
     fun text(id: TourText, arg: String? = null): String
 }
 
-/** The tour's words (frames 99:3597 to 99:3832), from the library's strings. */
+/** The tour's words, from the library's strings. */
 internal enum class TourText { WHERE_TO_FIND, WHERE_TO_FIND_TEXT, OR_SHAKE }
 
 /**
@@ -413,7 +418,7 @@ internal object Tour {
     private var check: TourCancellable? = null
     private var presenter: TourPresenter? = null
 
-    /** The where-to-find tip on show (T1 or T1b), if any. */
+    /** The where-to-find tip on show (anchored or not), if any. */
     var showingTip: TourTip? = null
         private set
 
@@ -601,7 +606,7 @@ internal object Tour {
         }
     }
 
-    // ---- T1b's config before the first open ----
+    // ---- The unanchored tip's config before the first open ----
 
     /** The fetch waits this long after the app comes to the foreground (launch has settled). */
     const val CONFIG_FETCH_DELAY_MILLIS: Long = 3_000
@@ -613,8 +618,8 @@ internal object Tour {
 
     /**
      * From the 2nd visit, with no anchor and no config kept for this project (or one a day old), the config is fetched
-     * once, in the background, 3 s after the app comes to the foreground, so the 3rd visit's T1b has the team's words.
-     * An app with an anchor never fetches.
+     * once, in the background, 3 s after the app comes to the foreground, so the 3rd visit's unanchored
+     * where-to-find tip has the team's words. An app with an anchor never fetches.
      */
     private fun scheduleConfigFetchIfNeeded() {
         if (configFetchStarted || configFetchTimer != null || !started || !foreground || !wantsConfigFetch()) return
@@ -655,7 +660,7 @@ internal object Tour {
         anchor = next
         checksThisActivation = 0
         if (showingTip == TourTip.WHERE_TO_FIND && next == null) hideWhereToFind()
-        // The tip due may change (T1 ⇄ T1b): the check starts again for it.
+        // The tip due may change (anchored ⇄ unanchored): the check starts again for it.
         if (showingTip == null) cancelCheck()
         evaluate()
     }
@@ -668,7 +673,7 @@ internal object Tour {
     /** The anchor now (tests and the debug API). */
     val currentAnchor: TourAnchor? get() = anchor
 
-    /** `Pintiv.tour.show()`: T2 to T4 show again the next time pin mode opens. */
+    /** `Pintiv.tour.show()`: the pin-mode tips show again the next time pin mode opens. */
     fun showAgain(): Unit = guard("tour show") {
         if (state != null) update(TourRules::showingAgain) else pendingShowAgain = true
     }
@@ -695,9 +700,9 @@ internal object Tour {
         evaluate()
     }
 
-    // ---- T1 and T1b ----
+    // ---- The where-to-find tips ----
 
-    /** A touch on T1's anchor counts as done when feedback opens within this long. */
+    /** A touch on the anchored tip's anchor counts as done when feedback opens within this long. */
     const val ANCHOR_TAP_WINDOW_MILLIS: Long = 1_000
     private var anchorTouchedAt: Long? = null
 
@@ -707,7 +712,7 @@ internal object Tour {
         anchorTouchedAt = null
         if (touched != null) {
             val since = elapsedNow() - touched
-            // T1's anchor was touched just before: the tap on it opened feedback, so T1 is done.
+            // The tip's anchor was touched just before: the tap on it opened feedback, so the tip is done.
             if (since in 0..ANCHOR_TAP_WINDOW_MILLIS) emit(TourEvent.Done(TourTip.WHERE_TO_FIND))
         }
         hideWhereToFind()
@@ -834,8 +839,8 @@ internal object Tour {
     }
 
     /**
-     * While T1 or T1b shows, it's checked once a second: it goes when pintiv's UI opens or the keyboard shows, and T1
-     * follows its anchor (and goes when it leaves the screen).
+     * While a where-to-find tip shows, it's checked once a second: it goes when pintiv's UI opens or the keyboard
+     * shows, and the anchored one follows its anchor (and goes when it leaves the screen).
      */
     private fun follow() {
         check = schedule(1_000) {
@@ -875,9 +880,9 @@ internal object Tour {
         cancelCheck()
     }
 
-    // ---- T2 to T4 (pin mode and the waiting pin) ----
+    // ---- The pin-mode tips (pin mode and the waiting pin) ----
 
-    /** Whether T2, T3 or T4 shows now. False until the saved state is read, and with pintiv off. */
+    /** Whether a pin-mode tip shows now. False until the saved state is read, and with pintiv off. */
     fun shouldShow(tip: TourTip): Boolean = try {
         val s = state
         val env = environment
@@ -895,7 +900,7 @@ internal object Tour {
     /** A tip's button, or the step it asks for: counted. */
     fun done(tip: TourTip): Unit = guard("tour done") { emit(TourEvent.Done(tip)) }
 
-    /** "Skip tips": T2 to T4 are over. */
+    /** "Skip tips": the pin-mode tips are over. */
     fun skip(from: TourTip): Unit = guard("tour skip") {
         update { it.copy(skipped = true) }
         emit(TourEvent.Skipped(from))
@@ -947,7 +952,10 @@ internal object Tour {
         emitter = null
     }
 
-    /** Debug API: replaces the state (saved), for the samples' device tests; [allowFetchAgain] lets T1b's fetch run again. */
+    /**
+     * Debug API: replaces the state (saved), for the samples' device tests; [allowFetchAgain] lets the unanchored tip's
+     * fetch run again.
+     */
     fun replaceStateForDebug(next: TourState, allowFetchAgain: Boolean): Unit = guard("tour debug") {
         generation++
         hideWhereToFind()

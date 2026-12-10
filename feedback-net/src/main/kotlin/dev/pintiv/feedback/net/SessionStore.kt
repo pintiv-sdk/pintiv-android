@@ -239,7 +239,7 @@ internal class KeystoreStore(context: Context, private val slot: StoreSlot = Sto
 }
 
 /**
- * The feedback UI's settings for the install (M2q2: the pintiv pin's side and height), in the SDK's one file
+ * The feedback UI's settings for the install (the pintiv pin's side and height), in the SDK's one file
  * (`pintiv_sdk.xml`), under `ui_` names: short values, never personal data. Call off the main thread only (the file is
  * read and written here); never throws.
  */

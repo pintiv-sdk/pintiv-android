@@ -3,6 +3,65 @@
 All notable changes to the pintiv Android SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.4.0] - 2026-12-10
+
+Commenting on the keyboard, images on a comment, threads with reactions, reports that wait for the
+connection, and anonymous usage counts. Still Android 7 (API 24) or later, with no third-party
+runtime dependency.
+
+- Commenting without the comment sheet: in pin mode, a dropped pin opens the comment field on the
+  keyboard: chips for the screenshot, images and updates above a rounded field and a round Send
+  (Enter adds a line). Up to 3 images from the system Photo Picker, an optional type, and Send. A
+  sent comment is held for 5 seconds (20 with a screen reader on) behind "Sent" with Undo, and pin
+  mode stays on until Done. Removing the screenshot asks first ("Send without the screenshot?").
+  The tour's tip now reads "Drag the pin to move it."
+- Threads: a new thread card with the author, text, images and replies; reactions (👍 👀 ❤️ 🎉 😂)
+  show once given, yours outlined, and 👍 is the upvote; Reply at the bottom.
+- Images: the system Photo Picker, through a non-exported, translucent activity the SDK's manifest
+  adds; no storage permission. Each image is shrunk to at most 1280 px and re-encoded as a JPEG
+  without its metadata, on the device.
+- Offline reports: with no connection, Send saves the report (its screenshot already masked, and its
+  images) on the device, in `no_backup/pintiv/outbox`, and it sends itself when the connection is
+  back (at most 10 reports or 50 MB, each kept 7 days at most). My feedback lists them under
+  "Waiting to send", with Discard.
+- Anonymous usage counts: the SDK sends pintiv counts of its own feedback flow (the events `onEvent`
+  gets, never text, screenshots, screen names or user IDs) to `POST /v1/sdk/events`, in memory only
+  and in batches. On by default; `Pintiv.configure(this, key, usageAnalytics = false)` sends none.
+  See "What pintiv counts" in the README.
+- `Pintiv.feedback(from, placement)` and, in `pintiv-compose`, `Modifier.pintivFeedbackButton(placement)`:
+  every Send feedback button makes one call, and the dashboard decides what it does.
+- A change made in the pintiv dashboard shows the next time feedback opens. Every `open()`,
+  `pinHere`, `pointOut`, shake and screenshot prompt asks for the project's settings again and
+  uses them when they come within 600 ms; otherwise it opens with the ones it has, and newer ones
+  are the next open's. The first open still waits up to 3 seconds. Coming back to the foreground
+  asks again for settings a minute old or more, in the background. The requests are bounded (none
+  within 5 seconds of the last, 60 an hour at most, one at a time, each dropped after 10 seconds),
+  and a failure keeps the settings in use.
+- Your pins and your avatar show pintiv's mark.
+- "Go to the screen"'s scroll hint now reads "1. Scroll or go to the part you want".
+- Fixed a crash on Android 7.0 and 7.1 when a screen reader read the comment or sign-in field.
+
+Upgrade notes:
+
+- `PintivEvent` has 16 new values: `REPORT_SAVED_OFFLINE`, `SAVED_REPORT_SENT`,
+  `SAVED_REPORT_DISCARDED`, `SAVED_REPORT_EXPIRED`, `COMMENT_FIELD_OPENED`, `COMMENT_SENT`,
+  `COMMENT_UNDONE`, `IMAGE_ATTACHED`, `IMAGE_REMOVED`, `IMAGE_LIMIT_REACHED`, `SCREENSHOT_REVIEWED`,
+  `SCREENSHOT_REMOVE_ASKED`, `SCREENSHOT_REMOVE_CANCELLED`, `THREAD_OPENED`, `REACTION_ADDED` and
+  `REACTION_REMOVED`. A `when` over `PintivEvent` with no `else` branch no longer compiles: give it a
+  branch for each, or an `else`. 👍 is reported as `PIN_UPVOTED` / `PIN_UNUPVOTED`, never as a
+  reaction. `PintivEventProperties` has new properties for them: `waitSeconds`, `reason`,
+  `placementNamed`, `charsBucket`, `screenshot`, `imagesCount`, `drew`, `updates`, `source`, `via`,
+  `emoji` and `from`. Nothing is deprecated or removed.
+- `opened`'s `entry` may now be `placement` (a named Send feedback button), with `placementNamed`
+  (`true` or `false`, never the name).
+- The SDK's manifest adds `ACCESS_NETWORK_STATE` (a normal permission, granted at install), for the
+  offline note above Send and for saved reports sending themselves when the network comes back. An
+  app may remove it with `tools:node="remove"`: the SDK copes without it (the offline note never
+  shows), and saved reports still send at `configure`, when the app comes to the foreground and
+  when feedback opens.
+- The SDK's manifest also adds `dev.pintiv.feedback.ui.PintivImagePickerActivity`, which holds the
+  Photo Picker: not exported, translucent, never shown. Nothing to declare in the app.
+
 ## [0.3.0] - 2026-12-08
 
 Pins on the screen, drawing, similar feedback, My feedback, new ways to open feedback, an intro

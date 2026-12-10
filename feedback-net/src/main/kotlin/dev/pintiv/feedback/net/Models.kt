@@ -63,6 +63,12 @@ public class PintivError internal constructor(
 
         /** Any other failure. */
         UNKNOWN,
+
+        /**
+         * Not a failure: the send found no connection (no answer, or `408`, `429` or `5xx` once the retries were spent)
+         * and the report was saved on the device, to send itself when the connection is back.
+         */
+        SAVED_OFFLINE,
     }
 
     override fun toString(): String = "PintivError($kind, code=$code, status=$httpStatus)"
@@ -168,6 +174,11 @@ public class SdkConfig internal constructor(
     public val poweredBy: Boolean = true,
     /** The intro tour's switches (`tour`, optional): [SdkTourConfig.DEFAULTS] when absent. */
     public val tour: SdkTourConfig = SdkTourConfig.DEFAULTS,
+    /**
+     * What the Send feedback buttons do (`buttons`): null when the server sent none, or nothing valid (an older server):
+     * [entry] decides then.
+     */
+    public val buttons: SdkButtons? = null,
 )
 
 /** The kind of feedback the user picked. */

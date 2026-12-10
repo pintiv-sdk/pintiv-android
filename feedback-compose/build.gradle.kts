@@ -38,4 +38,6 @@ dependencies {
     // The host needs Compose UI 1.8 or later (SemanticsProperties.ContentType).
     compileOnly(platform("androidx.compose:compose-bom:2026.06.01"))
     compileOnly("androidx.compose.ui:ui")
+    // `Modifier.pintivFeedbackButton` only (its `clickable`): Material apps have Foundation already; compileOnly as UI.
+    compileOnly("androidx.compose.foundation:foundation")
 }

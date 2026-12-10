@@ -68,6 +68,14 @@ public object PintivDebug {
     @JvmStatic
     public val isFloatingButtonShowing: Boolean get() = onMain { dev.pintiv.feedback.ui.FloatingButton.isShowing } ?: false
 
+    /** A tap on the floating button (as the person's). False when it isn't showing. */
+    @JvmStatic
+    public fun tapFloatingButton(): Boolean = onMain { dev.pintiv.feedback.ui.FloatingButton.performClickForDebug() } ?: false
+
+    /** Whether feedback mode opened with pinHere's flow (pin mode spreading from the button, or the middle). */
+    @JvmStatic
+    public val isPinHereFlow: Boolean get() = onMain { FeedbackFlow.session?.spread } ?: false
+
     /** Milliseconds from the last [Pintiv.open] to the overlay's first frame; -1 before any. */
     @JvmStatic
     public val lastOpenToVisibleMillis: Long get() = FlowStats.lastOpenToVisibleMillis
@@ -93,14 +101,66 @@ public object PintivDebug {
     /** The send's state: "idle", "sending", "stillSending", "sent" or "failed"; null when closed. */
     @JvmStatic
     public val sendState: String? get() = onMain {
-        when (FeedbackFlow.session?.send?.state ?: return@onMain null) {
+        val own = FeedbackFlow.session?.send?.state ?: return@onMain null
+        // While a pin-mode comment uploads behind the next one, its send is the one shown.
+        val state = if (own == SendState.IDLE) FeedbackFlow.uploadingState ?: own else own
+        when (state) {
             SendState.IDLE -> "idle"
             SendState.SENDING -> "sending"
             SendState.STILL_SENDING -> "stillSending"
             SendState.SENT -> "sent"
             SendState.FAILED -> "failed"
+            SendState.SAVED -> "saved"
         }
     }
+
+    // --- Offline ---
+
+    /** Whether the note above Send ("You're offline…") shows now. */
+    @JvmStatic
+    public val isOfflineNoteShowing: Boolean get() = onMain {
+        FeedbackFlow.session?.dialog?.root?.dock?.offlineNote?.let { it.isShown && it.visibility == android.view.View.VISIBLE }
+    } ?: false
+
+    /** The offline note's text while it shows, else null. */
+    @JvmStatic
+    public val offlineNoteText: String? get() = onMain {
+        FeedbackFlow.session?.dialog?.root?.dock?.offlineNote?.takeIf { it.isShown }?.text?.text?.toString()
+    }
+
+    /** The pill showing now ("saved" or "sent"), or null. */
+    @JvmStatic
+    public val outboxPill: String? get() = onMain {
+        when (dev.pintiv.feedback.ui.PillPresenter.showing) {
+            null -> null
+            is dev.pintiv.feedback.ui.OfflineOutbox.Pill.Sent -> "sent"
+            else -> "saved"
+        }
+    }
+
+    /** The pill's text while it shows ("Saved. Sends when you're back online.", "2 saved reports sent"), or null. */
+    @JvmStatic
+    public val outboxPillText: String? get() = onMain { dev.pintiv.feedback.ui.PillPresenter.showingText }
+
+    /** Whether a flush of the saved reports is running now. */
+    @JvmStatic
+    public val isOutboxFlushing: Boolean get() = onMain { dev.pintiv.feedback.ui.OfflineOutbox.isFlushing } ?: false
+
+    /** My feedback's "Waiting to send" cards shown now (0 when it's closed or none wait). */
+    @JvmStatic
+    public val myFeedbackSavedCards: Int get() = onMain { dev.pintiv.feedback.ui.EntryFlow.myFeedbackSavedCards } ?: 0
+
+    /** My feedback's "Waiting to send · N" header while it shows, else null. */
+    @JvmStatic
+    public val myFeedbackSavedHeader: String? get() = onMain { dev.pintiv.feedback.ui.EntryFlow.myFeedbackSavedHeader }
+
+    /** Whether "Discard this report?" asks now. */
+    @JvmStatic
+    public val isSavedDiscardAsking: Boolean get() = onMain { dev.pintiv.feedback.ui.EntryFlow.isMyFeedbackDiscardAsking } ?: false
+
+    /** Who watches the network now ("composer", "outbox"), sorted. */
+    @JvmStatic
+    public val networkWatchers: List<String> get() = onMain { dev.pintiv.feedback.ui.Connectivity.watchers.sorted() } ?: emptyList()
 
     /** Whether a closed draft is kept (and would be restored by the next open). */
     @JvmStatic
@@ -117,7 +177,8 @@ public object PintivDebug {
      * The on-screen center ([x, y], pixels) of one of the overlay's controls when it's shown, else null: "cancel",
      * "noScreenshot", "comment", "thumbnail", "send", "tryAgain", "close", "chipIdea", "chipProblem", "updates",
      * "reviewImage", "reviewDone", "hideArea", "removeScreenshot", "signInField", "signInPrimary", "notNow", "google"; the
-     * chooser's "chooserOption0" to "chooserOption3" and "chooserClose" ("chooserCancel" too); the pick-a-screen pin's "pickPin" and "pickClose".
+     * chooser's "chooserOption0" to "chooserOption3" and "chooserClose" ("chooserCancel" too); the pick-a-screen pin's "pickPin" and "pickClose";
+     * My feedback's "myFeedbackSavedDiscard0" (newest first), "myFeedbackDiscardConfirm" and "myFeedbackDiscardCancel".
      */
     @JvmStatic
     public fun controlCenterOnScreen(name: String): IntArray? = onMain {
@@ -125,7 +186,107 @@ public object PintivDebug {
             ?: FeedbackFlow.session?.dialog?.root?.controlCenterOnScreen(name)
     }
 
-    /** Whether the drawing tools are open (frame 1b). */
+    // --- The dock, Undo, the Done bar, the screenshot confirm, images ---
+
+    /** The open draft's text (tests only; never logged). Null when closed. */
+    @JvmStatic
+    public val draftComment: String? get() = onMain { if (dev.pintiv.feedback.ui.UiLog.isDebuggable) FeedbackFlow.session?.draft?.comment else null }
+
+    /** Whether the dock shows now. */
+    @JvmStatic
+    public val isDockShowing: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.dock?.isShown } ?: false
+
+    /** The comments sent in this pin-mode session that weren't undone. */
+    @JvmStatic
+    public val sentCommentCount: Int get() = onMain { FeedbackFlow.session?.sent?.count { !it.undone } } ?: 0
+
+    /** Whether the Sent toast shows now, and its text. */
+    @JvmStatic
+    public val toastText: String? get() = onMain {
+        val r = FeedbackFlow.session?.dialog?.root ?: return@onMain null
+        if (!r.isToastShown) null else r.toastMessage()
+    }
+
+    /** Whether "Send without the screenshot?" shows now. */
+    @JvmStatic
+    public val isScreenshotConfirmShowing: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.isScreenshotConfirmShown } ?: false
+
+    /**
+     * The hold behind the Sent toast, in milliseconds (device tests whose subject isn't the hold); null: the real one
+     * (5 s). Debuggable builds only.
+     */
+    @JvmStatic
+    public fun setHoldMillis(millis: Long?) {
+        onMain { if (dev.pintiv.feedback.ui.UiLog.isDebuggable) FeedbackFlow.holdForTests = millis?.coerceIn(0L, 60_000L) }
+    }
+
+    /** Ends the open flow as Done does (a held comment uploads; nothing typed is kept). Debuggable builds only. */
+    @JvmStatic
+    public fun closeFlow() {
+        onMain { if (dev.pintiv.feedback.ui.UiLog.isDebuggable) FeedbackFlow.session?.let { FeedbackFlow.close(it, immediate = true) } }
+    }
+
+    /**
+     * Adds images from their encoded bytes (JPEG or PNG) to the open draft through the picker's own path (read, shrunk
+     * and re-encoded on the SDK's background thread); [done] gets how many were added, on the main thread. Debuggable
+     * builds only (the memory test's images).
+     */
+    @JvmStatic
+    public fun addEncodedTestImages(images: List<ByteArray>, done: (Int) -> Unit) {
+        val ok = FeedbackFlow.offMainPosted(Runnable {
+            val picked = images.mapNotNull { dev.pintiv.feedback.ui.ImagePicker.shrinkBytes(it) }
+            FeedbackFlow.onMain(Runnable {
+                val d = if (dev.pintiv.feedback.ui.UiLog.isDebuggable) FeedbackFlow.session?.draft else null
+                val added = d?.addImages(picked) ?: 0
+                picked.drop(added).forEach { it.thumbnail?.recycle() }
+                FeedbackFlow.session?.dialog?.root?.applyStage(animate = false)
+                done(added)
+            })
+        })
+        if (!ok) done(0)
+    }
+
+    /** The open thread's reactions shown (chips), as "key:count:mine"; empty when none or no thread. */
+    @JvmStatic
+    public val pinThreadReactions: List<String> get() = onMain { FeedbackFlow.session?.dialog?.root?.pinsLayer?.threadReactions } ?: emptyList()
+
+    /** A reaction chip's TalkBack label in the open thread (it says its count), or null. */
+    @JvmStatic
+    public fun pinThreadChipDescription(key: String): String? = onMain { FeedbackFlow.session?.dialog?.root?.pinsLayer?.threadChipDescription(key) }
+
+    /** Comments held, queued or uploading now. */
+    @JvmStatic
+    public val pendingUploads: Int get() = onMain { FeedbackFlow.pendingUploads } ?: 0
+
+    /** How many images the open draft has. */
+    @JvmStatic
+    public val draftImageCount: Int get() = onMain { FeedbackFlow.session?.draft?.images?.size } ?: 0
+
+    /**
+     * Adds [count] small test images to the open draft, as the Photo Picker would (the system picker itself can't be
+     * driven from a test). Returns how many were added.
+     */
+    @JvmStatic
+    // All of it runs on the main thread (onMain): lint reads the bitmap work as a worker thread's.
+    @Suppress("ThreadConstraint")
+    public fun addTestImages(count: Int): Int = onMain {
+        // Debuggable builds only: a release build never gets images it didn't pick.
+        if (!dev.pintiv.feedback.ui.UiLog.isDebuggable) return@onMain 0
+        val s = FeedbackFlow.session ?: return@onMain 0
+        val d = s.draft ?: return@onMain 0
+        val list = (0 until count).map { i ->
+            val bmp = android.graphics.Bitmap.createBitmap(64, 48, android.graphics.Bitmap.Config.RGB_565)
+            bmp.eraseColor(if (i % 2 == 0) 0xFFFFB27A.toInt() else 0xFF8A8FF5.toInt())
+            val out = java.io.ByteArrayOutputStream()
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
+            dev.pintiv.feedback.ui.PickedImage(out.toByteArray(), bmp)
+        }
+        val added = d.addImages(list)
+        s.dialog?.root?.applyStage(animate = false)
+        added
+    } ?: 0
+
+    /** Whether the drawing tools are open. */
     @JvmStatic
     public val isToolboxOpen: Boolean get() = onMain { FeedbackFlow.session?.toolboxOpen } ?: false
 
@@ -221,7 +382,9 @@ public object PintivDebug {
         onMain {
             FeedbackFlow.sender = dev.pintiv.feedback.ui.NetworkSender
             FeedbackFlow.signInClient = dev.pintiv.feedback.ui.NetworkSignIn
+            dev.pintiv.feedback.ui.Connectivity.override = null
             dev.pintiv.feedback.ui.EntryFlow.entryOverride = null
+            dev.pintiv.feedback.ui.EntryFlow.buttonsOverride = null
             dev.pintiv.feedback.ui.EntryFlow.displayOverride = null
             dev.pintiv.feedback.ui.PinsEnvironment.override = null
             dev.pintiv.feedback.ui.FeaturesEnvironment.override = null
@@ -238,7 +401,8 @@ public object PintivDebug {
      * Debuggable apps only (the samples' device tests and screenshots): replaces the tour's saved state. [visits]: the
      * visits counted so far (the next counted one is `visits + 1`); [seenAll]: every tip seen (the older suites start so,
      * they predate the tour); [text] and [shake]: a config kept from an earlier open for this project, with
-     * `whereToFindText` and shake on (null: none kept). T1b's fetch may run again in this process. Main thread.
+     * `whereToFindText` and shake on (null: none kept). The unanchored where-to-find tip's fetch may run again in
+     * this process. Main thread.
      */
     @JvmStatic
     @JvmOverloads
@@ -285,7 +449,7 @@ public object PintivDebug {
     @JvmStatic
     public val tourSeen: List<String> get() = onMain { dev.pintiv.feedback.ui.Tour.state?.seen?.map { it.wire }?.sorted() } ?: emptyList()
 
-    /** Whether T1b's config fetch started in this process. */
+    /** Whether the unanchored where-to-find tip's config fetch started in this process. */
     @JvmStatic
     public val tourConfigFetchStarted: Boolean get() = onMain { dev.pintiv.feedback.ui.Tour.configFetchStarted } ?: false
 
@@ -307,7 +471,7 @@ public object PintivDebug {
     @JvmStatic
     public val tourTipText: String? get() = onMain { tourBubble()?.fullText }
 
-    /** The tip's dots (0 for T1 and T1b, 3 for T2 to T4). */
+    /** The tip's dots (0 for the where-to-find tips, 3 for the pin-mode tips). */
     @JvmStatic
     public val tourTipDots: Int get() = onMain { tourBubble()?.dots?.size } ?: 0
 
@@ -348,7 +512,7 @@ public object PintivDebug {
         intArrayOf(Math.round(s.left), Math.round(s.top), Math.round(s.right), Math.round(s.bottom))
     }
 
-    /** Whether T1's scrim (the app dimmed around the anchor) shows. */
+    /** Whether the anchored where-to-find tip's scrim (the app dimmed around the anchor) shows. */
     @JvmStatic
     public val isTourScrimShowing: Boolean get() = onMain { tourPresenter?.isScrimShowing } ?: false
 

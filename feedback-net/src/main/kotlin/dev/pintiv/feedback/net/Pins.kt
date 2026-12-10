@@ -1,5 +1,6 @@
 package dev.pintiv.feedback.net
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -204,6 +205,8 @@ public class SdkThreadReply internal constructor(
     public val author: Author,
     public val text: String,
     public val createdAt: String,
+    /** Its images' links (your own replies only), in order; at most 3. */
+    public val imageUrls: List<String> = emptyList(),
 ) {
     override fun toString(): String = "SdkThreadReply($author)"
 }
@@ -224,8 +227,49 @@ public class SdkThread internal constructor(
     public val upvotes: Int,
     public val upvoted: Boolean,
     public val replies: List<SdkThreadReply>,
+    /** All five reactions, always, in [ReactionKey] order (`thumbs_up` first: the same as [upvotes] and [upvoted]). */
+    public val reactions: List<SdkReaction>,
+    /** The comment's images' links (your own feedback only), in order; at most 3. */
+    public val imageUrls: List<String> = emptyList(),
 ) {
     override fun toString(): String = "SdkThread($author, ${replies.size} replies)"
+}
+
+/** An emoji reaction (`ReactionKey`), by its wire name. [THUMBS_UP] is the upvote. */
+@PintivInternalApi
+public enum class ReactionKey(public val wire: String) {
+    THUMBS_UP("thumbs_up"),
+    EYES("eyes"),
+    HEART("heart"),
+    TADA("tada"),
+    JOY("joy"),
+    ;
+
+    public companion object {
+        /** The key sent as [wire], or null for an unknown one. */
+        @JvmStatic
+        public fun fromWire(wire: Any?): ReactionKey? = entries.firstOrNull { it.wire == wire }
+    }
+}
+
+/** One reaction on a piece of feedback (`SdkReaction`): how many gave it ([count], never negative), and whether the caller did. */
+@PintivInternalApi
+public class SdkReaction internal constructor(
+    public val key: ReactionKey,
+    public val count: Int,
+    public val reacted: Boolean,
+) {
+    override fun toString(): String = "SdkReaction(${key.wire}, $count, $reacted)"
+}
+
+/** The feedback's reactions after a change (`SdkReactionState`): all five in [ReactionKey] order, with its upvotes. */
+@PintivInternalApi
+public class ReactionState internal constructor(
+    public val reactions: List<SdkReaction>,
+    public val upvotes: Int,
+    public val upvoted: Boolean,
+) {
+    override fun toString(): String = "ReactionState(${reactions.size} reactions, $upvotes, $upvoted)"
 }
 
 /** The feedback's upvotes after a change (`SdkUpvoteState`), and whether the caller's is among them. */
@@ -461,6 +505,8 @@ internal object PinsParser {
                 val from = (a.length() - MAX_REPLIES).coerceAtLeast(0)
                 for (i in from until a.length()) reply(a.optJSONObject(i))?.let { replies.add(it) }
             }
+            val upvotes = count(o.opt("upvotes"))
+            val upvoted = o.opt("upvoted") == true
             SdkThread(
                 id = id,
                 author = Author.fromWire(o.opt("author")),
@@ -469,9 +515,11 @@ internal object PinsParser {
                 type = type(o.opt("type")),
                 version = version(o.opt("version")),
                 createdAt = (o.opt("createdAt") as? String)?.let { ApiClient.clip(it, 64) } ?: "",
-                upvotes = count(o.opt("upvotes")),
-                upvoted = o.opt("upvoted") == true,
+                upvotes = upvotes,
+                upvoted = upvoted,
                 replies = replies,
+                reactions = reactions(o.optJSONArray("reactions"), upvotes, upvoted),
+                imageUrls = imageUrls(o.optJSONArray("images")),
             )
         }
     } catch (_: Throwable) {
@@ -488,7 +536,20 @@ internal object PinsParser {
             author = Author.fromWire(o.opt("author")),
             text = ApiClient.clip(text, MAX_TEXT_CHARS),
             createdAt = (o.opt("createdAt") as? String)?.let { ApiClient.clip(it, 64) } ?: "",
+            imageUrls = imageUrls(o.optJSONArray("images")),
         )
+    }
+
+    /** The `SdkImage` links of a comment or reply, at most 3, https only; malformed ones left out. */
+    fun imageUrls(a: org.json.JSONArray?): List<String> {
+        if (a == null) return emptyList()
+        val out = ArrayList<String>(3)
+        for (i in 0 until a.length()) {
+            if (out.size >= 3) break
+            val url = (a.optJSONObject(i)?.opt("url") as? String) ?: continue
+            if (url.length <= 2048 && (url.startsWith("https://") || url.startsWith("http://127.0.0.1") || url.startsWith("http://10.0.2.2"))) out.add(url)
+        }
+        return out
     }
 
     fun reply(body: ByteArray): SdkThreadReply? = try {
@@ -504,6 +565,41 @@ internal object PinsParser {
         if (upvoted == null) null else UpvoteState(count(o.opt("upvotes")), upvoted)
     } catch (_: Throwable) {
         null
+    }
+
+    /** Reads `SdkReactionState`; null when it isn't an object, `upvoted` is missing or `reactions` isn't an array. */
+    fun reactionState(body: ByteArray): ReactionState? = try {
+        val o = JSONObject(String(body, Charsets.UTF_8))
+        val upvoted = o.opt("upvoted") as? Boolean
+        val a = o.optJSONArray("reactions")
+        if (upvoted == null || a == null) {
+            null
+        } else {
+            val upvotes = count(o.opt("upvotes"))
+            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Reads `SdkReactions` as all five, in [ReactionKey] order: unknown keys and malformed entries are skipped (the
+     * first of each key kept), a missing one is 0 and not reacted, and a missing `thumbs_up` is [upvotes] and [upvoted].
+     */
+    fun reactions(a: JSONArray?, upvotes: Int, upvoted: Boolean): List<SdkReaction> {
+        val found = HashMap<ReactionKey, SdkReaction>()
+        if (a != null) {
+            for (i in 0 until a.length()) {
+                val r = a.optJSONObject(i) ?: continue
+                val key = ReactionKey.fromWire(r.opt("reaction")) ?: continue
+                if (key in found) continue
+                val n = int(r.opt("count")) ?: continue
+                found[key] = SdkReaction(key, n.coerceAtLeast(0), r.opt("reacted") == true)
+            }
+        }
+        return ReactionKey.entries.map { key ->
+            found[key] ?: if (key == ReactionKey.THUMBS_UP) SdkReaction(key, upvotes, upvoted) else SdkReaction(key, 0, false)
+        }
     }
 
     private fun statusId(v: Any?): String? = (v as? String)?.takeIf { isUuid(it) }
@@ -548,6 +644,51 @@ internal object IdentityClaims {
         }
     } catch (_: Throwable) {
         false
+    }
+
+    /** [token]'s `sub` (read unverified; the server checks the signature), or null when it has none. Never throws. */
+    fun subject(token: String?): String? = try {
+        val parts = token?.split('.')
+        if (parts == null || parts.size != 3 || parts[1].isEmpty() || token.length > NetCore.MAX_IDENTITY_TOKEN) {
+            null
+        } else {
+            base64Url(parts[1])?.let { (JSONObject(String(it, Charsets.UTF_8)).opt("sub") as? String)?.takeIf { s -> s.isNotEmpty() } }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Your initial for your pins, from [token]'s `name` (else `email`): the first letter or digit, upper-cased; null
+     * when there's no token or neither has one (then a person icon). As sdk-web's `initialFromToken`. Read
+     * unverified, for display only; never logged. Never throws.
+     */
+    fun initial(token: String?): String? = try {
+        val parts = token?.split('.')
+        if (parts == null || parts.size != 3 || parts[1].isEmpty() || token.length > NetCore.MAX_IDENTITY_TOKEN) {
+            null
+        } else {
+            base64Url(parts[1])?.let { bytes ->
+                val o = JSONObject(String(bytes, Charsets.UTF_8))
+                initialOf(o.opt("name") as? String, o.opt("email") as? String)
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** The first letter or digit of [name], else of [email], upper-cased; null when neither has one. */
+    fun initialOf(name: String?, email: String?): String? {
+        for (v in listOf(name, email)) {
+            val t = v?.trim() ?: continue
+            var i = 0
+            while (i < t.length) {
+                val cp = t.codePointAt(i)
+                if (Character.isLetterOrDigit(cp)) return String(Character.toChars(cp)).uppercase(java.util.Locale.ROOT)
+                i += Character.charCount(cp)
+            }
+        }
+        return null
     }
 
     /** Decodes unpadded (or padded) base64url; null when [s] isn't. */

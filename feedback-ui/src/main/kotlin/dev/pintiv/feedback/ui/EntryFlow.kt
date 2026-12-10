@@ -62,9 +62,19 @@ internal object EntryFlow {
 
     val isMyFeedbackShowing: Boolean get() = myFeedback?.isShowing == true
 
+    /** Offline: the window token of pintiv's sheet on top now (My feedback, else the chooser), for the pills; or null. */
+    val topSheetToken: android.os.IBinder?
+        get() = myFeedback?.takeIf { it.isShowing }?.window?.decorView?.windowToken
+            ?: chooser?.takeIf { it.isShowing }?.window?.decorView?.windowToken
+
+    /** Offline, for the debug API: My feedback's saved cards shown, and its "Waiting to send · N" header. */
+    val myFeedbackSavedCards: Int get() = myFeedback?.savedCardsShown ?: 0
+    val myFeedbackSavedHeader: String? get() = myFeedback?.savedHeaderText
+    val isMyFeedbackDiscardAsking: Boolean get() = myFeedback?.isSavedDiscardAsking == true
+
     fun myFeedbackPillText(): String? = chooser?.myFeedbackPillText()
 
-    /** My feedback (frame 5), while it shows. */
+    /** My feedback, while it shows. */
     private var myFeedback: MyFeedbackDialog? = null
 
     val isChooserShowing: Boolean get() = chooser?.isShowing == true
@@ -82,6 +92,18 @@ internal object EntryFlow {
         null
     }
 
+    /** The debug fake network's `buttons`, when it sets one; null uses the config's. */
+    @Volatile
+    var buttonsOverride: (() -> dev.pintiv.feedback.net.SdkButtons?)? = null
+
+    /** The Send feedback buttons to follow now: the debug fake's, else the cached config's, else null (`entry` decides). */
+    fun buttons(): dev.pintiv.feedback.net.SdkButtons? = try {
+        // The fake's `entry` alone: `entry` decides, as on a server without `buttons`.
+        buttonsOverride?.invoke() ?: if (entryOverride?.invoke() != null) null else PintivNetwork.config?.buttons
+    } catch (_: Throwable) {
+        null
+    }
+
     /** The entry to follow now: the debug fake's, else the cached config's, else capture. */
     fun entry(): SdkEntry = try {
         entryOverride?.invoke() ?: PintivNetwork.config?.entry ?: SdkEntry.CAPTURE
@@ -92,9 +114,10 @@ internal object EntryFlow {
     /**
      * `open()` on [activity], after its checks: shows the chooser and returns true, or returns false for the caller to
      * capture at once (today's behavior). A pin that was waiting goes first (`pick_screen_cancelled`): `open()` again
-     * shows the sheet again.
+     * shows the sheet again. [askFirst]: Ask first's chooser for a Send feedback button, shown whatever the
+     * config's `entry` says; null follows `entry`.
      */
-    fun onOpen(activity: Activity, entry: OpenEntry = OpenEntry.OPEN): Boolean {
+    fun onOpen(activity: Activity, entry: OpenEntry = OpenEntry.OPEN, askFirst: SdkEntry? = null): Boolean {
         if (FeedbackFlow.isOpen) return false
         chooserEntry = entry
         if (chooser != null) {
@@ -107,11 +130,12 @@ internal object EntryFlow {
             onPinTapped()
             return true
         }
-        if (!ChooserRules.showsChooser(entry())) return false
+        val sheet = askFirst ?: entry()
+        if (!ChooserRules.showsChooser(sheet)) return false
         val h = host ?: return false
         val features = FeaturesEnvironment.setup()
         val withMyFeedback = features.isOn(Feature.MY_FEEDBACK)
-        val dialog = ChooserDialog(activity, entry(), ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)), object : ChooserDialog.Listener {
+        val dialog = ChooserDialog(activity, sheet, ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)), object : ChooserDialog.Listener {
             override fun onChosen(option: EntryOption) = safely("chooser choice") { chosen(option) }
             override fun onDismissed() = safely("chooser dismissed") { chooserClosed(PintivEvent.CHOOSER_DISMISSED) }
             override fun onMyFeedback() = safely("chooser my feedback") {
@@ -134,9 +158,9 @@ internal object EntryFlow {
             chooserActivity = null
             return false
         }
-        h.emit(PintivEvent.CHOOSER_SHOWN)
+        h.emit(PintivEvent.CHOOSER_SHOWN, openProperties(entry))
         h.onStateChanged()
-        // The new-reply pill (frame 6): asked when the chooser opens; failures stay quiet (no pill).
+        // The new-reply pill: asked when the chooser opens; failures stay quiet (no pill).
         if (withMyFeedback) {
             try {
                 FeaturesEnvironment.client.myFeedback { answer ->
@@ -150,7 +174,7 @@ internal object EntryFlow {
         return true
     }
 
-    /** My feedback's sheet (frame 5), from the chooser. */
+    /** My feedback's sheet, from the chooser. */
     private fun openMyFeedback(activity: Activity?, features: FeaturesSetup) {
         val h = host ?: return
         if (activity == null || activity.isFinishing || activity.isDestroyed || myFeedback != null) return
@@ -201,7 +225,7 @@ internal object EntryFlow {
 
     private fun chosen(option: EntryOption) {
         val activity = chooserActivity?.get()
-        // The "Point out something" row's pin icon, before the sheet goes: the pin's flight starts there (part F).
+        // The "Point out something" row's pin icon, before the sheet goes: the pin's flight starts there.
         val icon = chooser?.pickIconOnScreen()
         chooserClosed(null)
         val h = host ?: return
@@ -226,21 +250,24 @@ internal object EntryFlow {
         }
     }
 
+    /** The open's events (`chooserShown`, `pickScreenShown`): whether a named button opened it, never the name. */
+    private fun openProperties(entry: OpenEntry) = dev.pintiv.feedback.PintivEventProperties(placementNamed = entry.placementNamed)
+
     // --- "Go to the screen": the pintiv pin, its × and the hint ---
 
     /**
-     * `Pintiv.pointOut()` (part E): "Go to the screen" at once, its pin flying from [from] (the app's button), or fading
+     * `Pintiv.pointOut()`: "Go to the screen" at once, its pin flying from [from] (the app's button), or fading
      * in. A chooser that's open closes first; a state already open stays as it is.
      */
-    fun pointOut(activity: Activity, from: android.graphics.Rect?) {
+    fun pointOut(activity: Activity, from: android.graphics.Rect?, entry: OpenEntry = OpenEntry.POINT_OUT) {
         if (FeedbackFlow.isOpen) return
         if (chooser != null) closeChooser()
         if (pick.isOpen) return
-        startPick(OpenEntry.POINT_OUT, from?.let { android.graphics.RectF(it) }, fadeWithoutFrom = true)
+        startPick(entry, from?.let { android.graphics.RectF(it) }, fadeWithoutFrom = true)
     }
 
     /**
-     * `Pintiv.pinHere()` (part E), before pin mode opens: a chooser that's open closes; with "Go to the screen" waiting,
+     * `Pintiv.pinHere()`, before pin mode opens: a chooser that's open closes; with "Go to the screen" waiting,
      * it's a tap on its pin (feedback mode here, with the pin back afterwards) and returns true.
      */
     fun onPinHere(activity: Activity): Boolean {
@@ -256,7 +283,7 @@ internal object EntryFlow {
         scrollHint = false
         pickEntry = entry
         // The hint shows whenever the state opens (it hides after the first send).
-        h.emit(PintivEvent.PICK_SCREEN_SHOWN)
+        h.emit(PintivEvent.PICK_SCREEN_SHOWN, openProperties(entry))
         h.onStateChanged()
         val arrival = when {
             flyFrom != null -> PickScreenPin.Arrival.Fly(flyFrom)
@@ -269,7 +296,7 @@ internal object EntryFlow {
     /** The pin's hint says to scroll first: "Go to the screen" opened by a drag in pin mode (drag to scroll). */
     private var scrollHint = false
 
-    /** Drag to scroll: the pin flies from where the finger lifted when pin mode's overlay is gone (M2q2's flight). */
+    /** Drag to scroll: the pin flies from where the finger lifted when pin mode's overlay is gone. */
     private var pendingArrival: PickScreenPin.Arrival? = null
 
     /**
@@ -296,14 +323,18 @@ internal object EntryFlow {
         return true
     }
 
-    /** A send in feedback mode opened from the pin just ended: the pin's next showing may carry the tour's T4. */
+    /**
+     * A send in feedback mode opened from the pin just ended: the pin's next showing may carry the tour's after-send
+     * tip.
+     */
     private var justSent = false
 
     private fun attachPin(activity: Activity?, announce: Boolean = false, arrival: PickScreenPin.Arrival = PickScreenPin.Arrival.None) {
         val h = host ?: return
         if (!pick.isOpen || activity == null || FeedbackFlow.isOpen) return
         val ctx = activity
-        // The tour's T4, once, after the first send: in the hint's place (after that, no hint, as approved).
+        // The tour's after-send tip, once, after the first send: in the hint's place (after that, no hint, as
+        // approved).
         val afterSendTip = justSent && !scrollHint && Tour.shouldShow(TourTip.AFTER_SEND)
         justSent = false
         PickScreenPin.show(
@@ -345,7 +376,8 @@ internal object EntryFlow {
     fun onFeedbackSent() {
         if (!captureFromPin) return
         justSent = true
-        // After a send the scroll hint is over too (as iOS clears leftToScroll): the pin shows T4, or no hint.
+        // After a send the scroll hint is over too (as iOS clears leftToScroll): the pin shows the after-send tip, or
+        // no hint.
         scrollHint = false
         pick.onSent()
         PickScreenPin.setHintVisible(pick.hintVisible)

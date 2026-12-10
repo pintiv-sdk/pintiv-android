@@ -31,7 +31,7 @@ import java.lang.ref.WeakReference
 import kotlin.math.sqrt
 
 /**
- * The screenshot prompt and shake (§7, frame 7).
+ * The screenshot prompt and shake.
  *
  * - **Screenshot prompt** (`screenshotPrompt`), Android 14 and later only: `Activity.ScreenCaptureCallback`, registered
  *   while each activity is started (the `DETECT_SCREEN_CAPTURE` permission is a normal one: no prompt). After a system
@@ -40,8 +40,9 @@ import kotlin.math.sqrt
  * - **Shake** (`shake`): the accelerometer listener is registered only while an activity is resumed (the app in the
  *   foreground) and only when the config in memory turns shake on for this install; a shake opens feedback.
  *
- * Neither starts any work at app launch: registering the callback stores it; the config is read when a screenshot is
- * taken (fetched once then, as `open()` would, when none is in memory). Main thread. Never throws.
+ * Neither starts any work at app launch: registering the callback stores it. When a screenshot is taken or the device
+ * shaken, the config decides as for an open: asked for again (600 ms at most, off the main thread, within the config
+ * requests' bounds), or fetched once, as `open()` would, when none is in memory. Main thread. Never throws.
  */
 internal object Triggers {
     interface Host {
@@ -57,13 +58,16 @@ internal object Triggers {
         /** Whether [activity]'s screen is excluded (no capture there). */
         fun excluded(activity: Activity): Boolean
 
-        /** `Pintiv.open()`. */
+        /** `Pintiv.open()`, with no second wait for the config ([ensureConfig] asked already). */
         fun open()
 
         /** Feedback mode on [activity] (pintiv's own masked capture). */
         fun capture(activity: Activity)
 
-        /** Fetches the config when none is in memory; [done] runs on the main thread either way. */
+        /**
+         * The config as an open asks for it: fetched when none is in memory, else asked for again (600 ms at most);
+         * [done] runs on the main thread once the newest config is in memory (not at all while an open is waiting).
+         */
         fun ensureConfig(done: () -> Unit)
     }
 
@@ -148,7 +152,7 @@ internal object Triggers {
         ).apply {
             token = decor.windowToken
             gravity = Gravity.BOTTOM
-            // Above the navigation bar and the app's own bottom bar (frame 7).
+            // Above the navigation bar and the app's own bottom bar.
             y = safe.bottom + activity.dp(APP_BAR_DP)
             title = "pintiv screenshot prompt"
         }
@@ -244,7 +248,7 @@ internal object Triggers {
         return intArrayOf(loc[0] + v.width / 2, loc[1] + v.height / 2)
     }
 
-    /** Frame 7: dark, a small thumbnail, the two lines, a pintiv-blue Send pill and ×. */
+    /** The banner: dark, a small thumbnail, the two lines, a pintiv-blue Send pill and ×. */
     @SuppressLint("ViewConstructor")
     private class BannerView(context: Context, onSend: () -> Unit, onClose: () -> Unit) : FrameLayout(context) {
         private val thumb = ImageView(context)
@@ -310,7 +314,7 @@ internal object Triggers {
 
     private const val INK: Int = 0xFF070A2B.toInt()
 
-    /** The app's bottom bar's usual height: the banner sits above it (frame 7). */
+    /** The app's bottom bar's usual height: the banner sits above it. */
     private const val APP_BAR_DP = 88
 
     // ---- Shake ----
@@ -442,7 +446,7 @@ internal object Triggers {
                 if (!canTrigger(a)) return@safely
                 h.open()
                 // Counted only when feedback actually opened (open() can do nothing: off, no activity, waiting).
-                // Shake is on, so a config is in memory: open() goes at once.
+                // Shake is on, so a config is in memory, and ensureConfig asked for it again: open() goes at once.
         val wait = 300L
                 main.postDelayed({ safely("shake opened") { if (h.busy()) h.emit(PintivEvent.SHAKE_OPENED) } }, wait)
             }

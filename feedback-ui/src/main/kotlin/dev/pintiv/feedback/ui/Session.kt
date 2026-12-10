@@ -53,6 +53,9 @@ internal class Session(activity: Activity) {
     /** The success sheet's timer, cancelled if the flow closes first. */
     var successClose: Runnable? = null
 
+    /** Offline: updates the note above Send when the network changes (removed when the flow closes). */
+    var connectivityListener: (() -> Unit)? = null
+
     /**
      * The decoded masked screenshot: shown full screen in screenshot mode, and in the composer's thumbnail and review.
      * Recycled when the flow closes or the screenshot is dropped.
@@ -78,13 +81,13 @@ internal class Session(activity: Activity) {
     /** Pins on for this pin mode, decided once at open (config, level and any `feature_off`). */
     var pinsSetup: PinsSetup? = null
 
-    /** This task's features (drawing, similar, the footer), decided once at open. */
+    /** The switchable features (drawing, similar, the footer), decided once at open. */
     var features: FeaturesSetup = FeaturesSetup.NONE
 
     /** The drawing tools' marks and choices (kept across a recreation). */
     val drawing: DrawingModel = DrawingModel()
 
-    /** Whether the drawing tools are open (frame 1b). */
+    /** Whether the drawing tools are open. */
     var toolboxOpen: Boolean = false
 
     /** Similar feedback's debounce, while the comment sheet can show it. */
@@ -95,20 +98,44 @@ internal class Session(activity: Activity) {
 
     /** The flow ends with an upvote instead of a send ("Upvoted. Thanks!"). */
     var upvotedInstead: Boolean = false
-    /** How feedback was opened (part E): `open`, `point_out` or `pin_here`. */
+    /** How feedback was opened: `open`, `point_out`, `pin_here` or `placement`. */
     var entry: OpenEntry = OpenEntry.OPEN
+
+    /**
+     * pinHere's flow: pin mode spreads from [spreadFrom] (or the middle): `pinHere()`, and a Send feedback
+     * button whose dashboard setting is "the screen they're on" without Ask first (the floating button and shake too).
+     */
+    var spread: Boolean = false
 
     /** `pinHere(from)`: the app's button on screen; pin mode spreads from it and the prompt points at it. */
     var spreadFrom: android.graphics.Rect? = null
 
-    /** The comment sheet is lowered to a bar so the pin can move (part C, frame 8). */
+    /** The comments sent in this pin-mode session (their pins stay on the frozen screen; Undo), newest last. */
+    val sent: MutableList<SentComment> = ArrayList()
+
+    /** The comment held behind the Sent toast (Undo puts it back); null once it's released. */
+    var held: SentComment? = null
+
+    /** Whether the comment was empty at its last change (the screen's taps move the pin while it is). */
+    var commentWasBlank: Boolean = true
+
+    /** The drawing tools were opened from the dock's Draw chip (with a pin down); Next goes back to the dock. */
+    var drawingFromDock: Boolean = false
+
+    /** The person removed the screenshot (`commentSent`'s `screenshot`: removed, not none). */
+    var screenshotRemovedByPerson: Boolean = false
+
+    /** Hides the Sent toast when its time is up. */
+    var toastHide: Runnable? = null
+
+    /** The comment sheet is lowered to a bar so the pin can move. */
     var lowered: Boolean = false
 
     /** The pin moved while the sheet was lowered (`pinMovedBeforeSend`, once per lowering). */
     var movedWhileLowered: Boolean = false
 
     /**
-     * The view tree's identities and frames when the screen was captured (M2q2): pins are anchored and placed against
+     * The view tree's identities and frames when the screen was captured: pins are anchored and placed against
      * the layout the frozen screenshot shows. Dropped with the session.
      */
     var anchors: dev.pintiv.feedback.core.AnchorSnapshot? = null
@@ -140,24 +167,24 @@ internal class Session(activity: Activity) {
     }
 }
 
-/** The flow's screens (core states 2 to 8 and 4b). */
+/** The flow's screens, from placing a pin to sent. */
 internal enum class Stage {
-    /** State 2: the frozen screenshot, waiting for a pin. */
+    /** The frozen screenshot, waiting for a pin. */
     PLACING,
 
-    /** State 3: a pin, and the compact comment sheet. */
+    /** A pin, and the compact comment sheet. */
     PINNED,
 
-    /** State 4 (and 6, 8): the full composer; sending and failure show inside it. */
+    /** The full composer; sending and failure show inside it. */
     COMPOSING,
 
-    /** State 5: screenshot review. */
+    /** Screenshot review. */
     REVIEW,
 
-    /** State 4b: sign-in for updates. */
+    /** Sign-in for updates. */
     SIGN_IN,
 
-    /** State 7: sent. */
+    /** Sent. */
     SUCCESS,
 }
 

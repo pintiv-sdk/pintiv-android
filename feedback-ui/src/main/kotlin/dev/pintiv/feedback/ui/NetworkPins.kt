@@ -44,11 +44,12 @@ internal object NetworkPins : PinsClient {
     }
 
     override fun thread(id: String, done: (PinsAnswer<PinThread>) -> Unit) {
-        // The thread's dates are parsed off the main thread (M2q2).
+        // The thread's dates are parsed off the main thread.
         call({ cb -> PintivNetwork.fetchThread(id, cb) }, done, mapOffMain = true) { t ->
             PinThread(
                 t.id, author(t.author), t.comment, t.statusId, t.type?.let { fromNet(it) }, t.version, parseIsoMillis(t.createdAt),
-                t.upvotes, t.upvoted, t.replies.map { PinReply(it.id, author(it.author), it.text, parseIsoMillis(it.createdAt)) },
+                t.upvotes, t.upvoted, t.replies.map { PinReply(it.id, author(it.author), it.text, parseIsoMillis(it.createdAt), it.imageUrls) },
+                reactions(t.reactions), t.imageUrls,
             )
         }
     }
@@ -61,8 +62,24 @@ internal object NetworkPins : PinsClient {
         call({ cb -> PintivNetwork.setUpvote(id, upvoted, cb) }, done) { s -> UpvoteState(s.upvotes, s.upvoted) }
     }
 
+    override fun react(id: String, key: String, on: Boolean, done: (PinsAnswer<ReactionsState>) -> Unit) {
+        val k = dev.pintiv.feedback.net.ReactionKey.fromWire(key) ?: return done(PinsAnswer.Failed(PinsFailure.FAILED))
+        call({ cb -> PintivNetwork.setReaction(id, k, on, cb) }, done) { s -> ReactionsState(reactions(s.reactions), s.upvotes, s.upvoted) }
+    }
+
+    override fun image(url: String, done: (ByteArray?) -> Unit) {
+        try {
+            PintivNetwork.fetchOwnImage(url) { r -> done((r as? dev.pintiv.feedback.net.PintivResult.Success)?.value) }
+        } catch (_: Throwable) {
+            done(null)
+        }
+    }
+
+    private fun reactions(list: List<dev.pintiv.feedback.net.SdkReaction>): List<PinReaction> =
+        list.map { PinReaction(it.key.wire, it.count, it.reacted) }
+
     /**
-     * Runs a network call and maps its answer. With [mapOffMain] (a thread's and a reply's dates, M2q2), the mapping
+     * Runs a network call and maps its answer. With [mapOffMain] (a thread's and a reply's dates), the mapping
      * runs on the SDK's background thread and [done] comes back on the main thread.
      */
     private fun <N, U> call(

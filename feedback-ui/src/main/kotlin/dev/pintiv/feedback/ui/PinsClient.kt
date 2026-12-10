@@ -1,7 +1,14 @@
 package dev.pintiv.feedback.ui
 
 /** One reply in a pin's thread. */
-internal data class PinReply(val id: String, val author: ThreadAuthor, val text: String, val createdAtMillis: Long?)
+internal data class PinReply(
+    val id: String,
+    val author: ThreadAuthor,
+    val text: String,
+    val createdAtMillis: Long?,
+    /** Its images' links (your own replies only), at most 3. */
+    val imageUrls: List<String> = emptyList(),
+)
 
 /** A pin's thread (`GET /v1/sdk/feedback/{id}/thread`): never a screenshot, never a name. */
 internal data class PinThread(
@@ -15,6 +22,10 @@ internal data class PinThread(
     val upvotes: Int,
     val upvoted: Boolean,
     val replies: List<PinReply>,
+    /** All five reactions on the feedback, in the API's order (👍 is the upvote). */
+    val reactions: List<PinReaction> = emptyList(),
+    /** The comment's images' links (your own feedback only), at most 3. */
+    val imageUrls: List<String> = emptyList(),
 )
 
 /** A status the app's users may see (`config.statuses`), with its color parsed. */
@@ -58,6 +69,12 @@ internal interface PinsClient {
     fun thread(id: String, done: (PinsAnswer<PinThread>) -> Unit)
     fun reply(id: String, text: String, done: (PinsAnswer<PinReply>) -> Unit)
     fun upvote(id: String, upvoted: Boolean, done: (PinsAnswer<UpvoteState>) -> Unit)
+
+    /** Adds ([on]) or takes back your reaction [key] (`PUT`/`DELETE .../reactions/{key}`) on the feedback [id]. */
+    fun react(id: String, key: String, on: Boolean, done: (PinsAnswer<ReactionsState>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
+
+    /** One of your images' bytes from its thread link; null when it can't be had (it then shows nothing). */
+    fun image(url: String, done: (ByteArray?) -> Unit) = done(null)
 }
 
 /** What pin mode needs to know to show pins: the level, whether this install is a tester, the statuses. */

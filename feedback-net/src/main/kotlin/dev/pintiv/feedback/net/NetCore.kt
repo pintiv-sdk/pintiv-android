@@ -26,6 +26,15 @@ internal class NetCore(
     private val pkce: Pkce = Pkce(),
     /** What kind of build is calling ([SdkBuild.of]): sent as `X-Pintiv-Build` on every request. */
     val build: SdkBuild = SdkBuild.STORE,
+    /** The config requests' bounds: `PintivNetwork` shares one across cores, so a project or host switch keeps them. */
+    private val configBounds: ConfigBounds = ConfigBounds(),
+    /**
+     * Runs the config request's timeout after a delay, off the network threads (the main thread's timer in the app), so
+     * the 10 s bound holds even while every network thread is busy with a blocking call.
+     */
+    private val configTimer: (delayMillis: Long, task: Runnable) -> Unit = { d, t -> scheduler.schedule(d, t) },
+    /** Offline: the reports saved with no connection (one for every core: it keeps each report's project and server). */
+    private val outbox: Outbox? = null,
 ) {
     val api = ApiClient(baseUrl, build)
 
@@ -42,6 +51,8 @@ internal class NetCore(
      * nothing of this project reaches the next one.
      */
     fun retire() {
+        // A send still running answers for the old project: its events are delivered as stale (never counted).
+        retired = true
         sessionEpoch.incrementAndGet()
         session = null
         sessionLoaded = true
@@ -52,7 +63,10 @@ internal class NetCore(
         synchronized(configLock) {
             config = null
             configAt = 0
+            // A request still running answers for the old project: its answer is dropped, its waiters told now.
+            if (configInFlight) configExpired = true
         }
+        releaseConfigWaiters()
         disabledByServer = false
     }
     val drafts = DraftStore(clock)
@@ -111,6 +125,8 @@ internal class NetCore(
         // A new installation ID: nothing sent after a reset links back to the user before it. In memory at once (every
         // request reads it from here), saved on the executor.
         val fresh = UUID.randomUUID().toString()
+        // A send begun before is the user before's: its late events are delivered as stale (never counted).
+        resetEpoch.incrementAndGet()
         synchronized(installIdLock) { installId = fresh }
         scheduler.execute {
             store.replaceInstallId(fresh)
@@ -120,6 +136,14 @@ internal class NetCore(
         cancelPendingSignIn(PintivError(PintivError.Kind.CANCELLED), emitFailed = false)
         discardDraft()
         clearSession(revoke = true)
+        // The reports saved offline go too (at once in memory, then on disk), and with them the hashing key.
+        dropOutbox(OutboxExpiry.SIGN_OUT, forgetKey = true)
+    }
+
+    private fun dropOutbox(reason: OutboxExpiry, forgetKey: Boolean) {
+        val o = outbox ?: return
+        val e = o.markDropped(forgetKey)
+        scheduler.execute { o.removeDropped(reason, e) }
     }
 
     // --- Session ---
@@ -245,7 +269,18 @@ internal class NetCore(
     private val configLock = Any()
     private var config: SdkConfig? = null
     private var configAt: Long = 0
+
+    /** A request's thread is running (one at a time, even past its timeout: the executor keeps a thread for the rest). */
     private var configInFlight = false
+
+    /** The running request has passed its timeout (or its core was retired): its waiters went on, its answer is dropped. */
+    private var configExpired = false
+
+    /** The running request's number: an answer or a timeout for another number is stale. */
+    private var configRequestId = 0L
+
+    /** The request [configRequestId] started with: its open's named button, or null. Under [configLock]. */
+    private var configHints: ConfigHints? = null
     private val configWaiters = ArrayList<PintivCallback<SdkConfig?>>()
 
     /** Set by a `403` on any route (but `feature_off`), until a config says feedback is on. */
@@ -258,46 +293,132 @@ internal class NetCore(
     val isRemotelyDisabled: Boolean
         get() = disabledByServer || synchronized(configLock) { config?.enabled == false }
 
+    /** How long ago the config in use was fetched, in milliseconds (null without one). */
+    fun configAgeMillis(): Long? = synchronized(configLock) { if (config == null) null else clock.nowMillis() - configAt }
+
     /**
-     * Fetches `GET /v1/sdk/config` unless a fresh copy is in memory (10 minutes, or `cacheSeconds` when shorter).
-     * On failure the last copy (even stale) is kept and reported. [cb] (optional) gets the config or null.
+     * The config for the first open, the tour and a trigger with none in memory: the copy in memory while it's fresh
+     * (10 minutes, or `cacheSeconds` when shorter), else the API's: the request already running, or a new one within
+     * [ConfigBounds]. Past the bounds, or when a request fails, the last copy (even stale) is kept and reported. [cb]
+     * (optional) gets the config or null, on the main thread. Every other open asks again through [requestConfig].
      */
-    fun refreshConfig(cb: PintivCallback<SdkConfig?>?) {
-        val fresh = synchronized(configLock) {
+    fun refreshConfig(cb: PintivCallback<SdkConfig?>?, hints: ConfigHints? = null) {
+        var asked = Ask.REFUSED
+        val inUse = synchronized(configLock) {
             val c = config
-            if (c != null && clock.nowMillis() - configAt < ttlMillis(c)) {
-                c
-            } else {
-                if (cb != null && configWaiters.size < MAX_CONFIG_WAITERS) configWaiters.add(cb)
-                if (configInFlight) return
-                configInFlight = true
-                null
-            }
+            if (c == null || clock.nowMillis() - configAt >= ttlMillis(c)) asked = askLocked(cb, joinRunning = true, hints)
+            c
         }
-        if (fresh != null) {
-            cb?.let { deliver(it, PintivResult.Success(fresh)) }
-            return
+        if (asked != Ask.REFUSED) return startIfNeeded(asked)
+        cb?.let { deliver(it, PintivResult.Success(inUse)) }
+    }
+
+    /**
+     * Asks the API for the config again, whatever the copy in memory's age, so a change made in the dashboard shows on
+     * the next open: the request already running (unless [joinRunning] is false: a capture that continues a flow whose
+     * open asked already), or a new one within [ConfigBounds]. True when it asked: [cb] (optional) then gets the config
+     * now in use (the fresh one, or the last copy after a failure, a `429` or the 10-second timeout), on the main
+     * thread. False when the bounds refuse (or a request is running and [joinRunning] is false): [cb] is never called
+     * and the copy in memory stays. Cheap on any thread: a lock and the bounds' check; the request runs on [scheduler].
+     */
+    fun requestConfig(cb: PintivCallback<SdkConfig?>?, joinRunning: Boolean = true, hints: ConfigHints? = null): Boolean {
+        val asked = synchronized(configLock) { askLocked(cb, joinRunning, hints) }
+        if (asked == Ask.REFUSED) return false
+        startIfNeeded(asked)
+        return true
+    }
+
+    /**
+     * The app came back to the foreground: a config in memory [FOREGROUND_REFRESH_MILLIS] old or more is asked for
+     * again, in the background, within the bounds. Nothing without a config. True when it asked.
+     */
+    fun refreshConfigOnForeground(): Boolean {
+        val asked = synchronized(configLock) {
+            if (config == null || clock.nowMillis() - configAt < FOREGROUND_REFRESH_MILLIS) return false
+            askLocked(null, joinRunning = true)
         }
-        scheduler.execute { fetchConfig() }
+        if (asked == Ask.REFUSED) return false
+        startIfNeeded(asked)
+        return true
+    }
+
+    private enum class Ask { REFUSED, JOINED, STARTED }
+
+    /**
+     * The lock held: joins the running request or starts one (recording it, with [hints]: an open's named button,
+     * sent on the request it starts only), or refuses.
+     */
+    private fun askLocked(cb: PintivCallback<SdkConfig?>?, joinRunning: Boolean, hints: ConfigHints? = null): Ask {
+        if (configInFlight) {
+            // A timed-out request's answer is dropped: waiting for it would be waiting for nothing.
+            if (!joinRunning || configExpired) return Ask.REFUSED
+            if (cb != null && configWaiters.size < MAX_CONFIG_WAITERS) configWaiters.add(cb)
+            return Ask.JOINED
+        }
+        val now = clock.nowMillis()
+        if (!configBounds.mayStart(now, config)) {
+            NetLog.d("config request skipped: within the bounds")
+            return Ask.REFUSED
+        }
+        configBounds.record(now)
+        configInFlight = true
+        configExpired = false
+        configRequestId++
+        configHints = hints
+        if (cb != null) configWaiters.add(cb)
+        return Ask.STARTED
+    }
+
+    /** Outside the lock: starts the request [askLocked] recorded, and its timeout. */
+    private fun startIfNeeded(asked: Ask) {
+        if (asked != Ask.STARTED) return
+        val (id, hints) = synchronized(configLock) { configRequestId to configHints }
+        scheduler.execute { fetchConfig(id, hints) }
+        configTimer(ConfigBounds.TIMEOUT_MILLIS, guarded(Runnable { expireConfigRequest(id) }))
+    }
+
+    /** The request [id] hasn't answered within the timeout: its waiters go on with the config in use. */
+    private fun expireConfigRequest(id: Long) {
+        val expired = synchronized(configLock) {
+            if (!configInFlight || configExpired || configRequestId != id) return
+            configExpired = true
+            true
+        }
+        if (expired) {
+            NetLog.d("config: timed out (kept the last copy)")
+            releaseConfigWaiters()
+        }
+    }
+
+    /** Tells every waiter the config in use now. */
+    private fun releaseConfigWaiters() {
+        val (result, waiters) = synchronized(configLock) {
+            val w = ArrayList(configWaiters)
+            configWaiters.clear()
+            config to w
+        }
+        for (w in waiters) deliver(w, PintivResult.Success(result))
     }
 
     private fun ttlMillis(c: SdkConfig): Long = minOf(CONFIG_TTL_MILLIS, c.cacheSeconds * 1000L)
 
-    private fun fetchConfig() {
+    private fun fetchConfig(id: Long, hints: ConfigHints? = null) {
         var fetched: SdkConfig? = null
+        var turnedOff = false
         try {
-            val id = try {
+            val appIdValue = try {
                 appId()
             } catch (_: Throwable) {
                 null
             }
-            val r = transport.execute(api.config(credentials(), id))
+            val r = transport.execute(api.config(credentials(), appIdValue, hints))
             if (r.isSuccess) {
                 fetched = ApiClient.parseConfig(r.body)
                 if (fetched == null) NetLog.d("config: malformed answer (kept the last copy)")
             } else {
+                // A 429 (the API's limit) or any other status: the config in use stays.
                 NetLog.d("config: ${r.status} ${ApiClient.errorCode(r.body) ?: ""}")
-                if (PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))) disabledByServer = true
+                turnedOff = PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))
             }
         } catch (_: IOException) {
             NetLog.d("config: network error (kept the last copy)")
@@ -305,18 +426,37 @@ internal class NetCore(
             NetLog.d("config: failed (${t.javaClass.simpleName})")
         }
         val (result, waiters) = synchronized(configLock) {
+            if (configRequestId != id) return
+            configInFlight = false
+            // Past its timeout (or retired): the answer comes too late and is dropped; its waiters were told.
+            if (configExpired) return
             if (fetched != null) {
                 config = fetched
                 configAt = clock.nowMillis()
                 disabledByServer = !fetched.enabled
+            } else if (turnedOff) {
+                disabledByServer = true
             }
-            configInFlight = false
             val w = ArrayList(configWaiters)
             configWaiters.clear()
             config to w
         }
         for (w in waiters) deliver(w, PintivResult.Success(result))
         configListener?.let { l -> main.post(guarded(Runnable { l(result) })) }
+    }
+
+    /**
+     * Worker only: `POST /v1/sdk/events` carrying [body], with this core's credentials as they are now, and the transport
+     * to send it with; null when the network is off (the batch is dropped).
+     */
+    fun usageRequest(body: ByteArray): UsageChannel.Prepared? {
+        if (baseUrl == BaseUrls.OFF) return null
+        val appIdValue = try {
+            appId()
+        } catch (_: Throwable) {
+            null
+        }
+        return UsageChannel.Prepared(api.sdkEvents(credentials(), body, appIdValue), transport)
     }
 
     /** Told (on the main thread) after each config fetch, with the config now in use. */
@@ -340,6 +480,17 @@ internal class NetCore(
         return d
     }
 
+    /**
+     * The draft's images: at most [ApiClient.MAX_IMAGES], each 1 byte to 2 MB, in order (others left out). The
+     * same bytes again change nothing, so the draft keeps its key (Try again resends the same body).
+     */
+    fun setImages(images: List<ByteArray>): PintivDraft? = updateDraft { d ->
+        val next = images.filter { it.size in 1..ApiClient.MAX_IMAGE_BYTES }.take(ApiClient.MAX_IMAGES)
+        val same = next.size == d.images.size && next.indices.all { next[it].contentEquals(d.images[it]) }
+        // Not copied (review finding, memory): the SDK's own UI hands over JPEGs it made and never changes them.
+        if (!same) d.images = next
+    }
+
     fun discardDraft() {
         notifyDraft(null, drafts.discard())
     }
@@ -361,7 +512,16 @@ internal class NetCore(
      * automatic retries ([RetryPolicy]) on network errors, `5xx` and `429`; any other `4xx` fails at once. Success only
      * on a `2xx`, which drops the draft. [cb] gets the submission's ID (null when the server's answer had none).
      */
-    fun submit(cb: PintivCallback<String?>?) {
+    fun submit(cb: PintivCallback<String?>?) = submit(saveOffline = false, cb = cb)
+
+    /**
+     * [submit]; with [saveOffline], a send that finds no connection (no answer at all, at once; `408`; `429` or
+     * `5xx` once the retries are spent) is saved in the outbox exactly as sent and [cb] gets
+     * [PintivError.Kind.SAVED_OFFLINE]. Any other refusal fails as before and is never saved.
+     */
+    fun submit(saveOffline: Boolean, cb: PintivCallback<String?>?) {
+        val saving = saveOffline && outbox != null
+        val outboxEpoch = outbox?.currentEpoch ?: 0
         val begun = drafts.beginSend()
         if (begun == null) {
             val error = if (drafts.current() == null) PintivError(PintivError.Kind.EXPIRED) else PintivError(PintivError.Kind.INVALID_REQUEST)
@@ -370,10 +530,29 @@ internal class NetCore(
         }
         drafts.current()?.let { notifyDraft(it, it.version) }
         val (key, content) = begun
-        scheduler.execute { firstAttempt(key, content, cb) }
+        // The reset epoch the send began in: its events are stale once a reset() came after.
+        if (sendEpochs.size < MAX_SEND_EPOCHS) sendEpochs[key] = resetEpoch.get()
+        // Offline, the report is saved with its screenshot and images, and sends itself later.
+        val save = if (saving) SaveOffline(outboxEpoch) else null
+        scheduler.execute { firstAttempt(key, content, cb, save) }
     }
 
-    private fun firstAttempt(key: String, content: DraftContent, cb: PintivCallback<String?>?) {
+    /** What a send that may be saved offline keeps: the outbox epoch it began in, and the bytes it sent. */
+    private class SaveOffline(val epoch: Int) {
+        @Volatile
+        var meta: ByteArray? = null
+
+        @Volatile
+        var jpeg: ByteArray? = null
+
+        @Volatile
+        var comment: String = ""
+
+        @Volatile
+        var images: List<ByteArray> = emptyList()
+    }
+
+    private fun firstAttempt(key: String, content: DraftContent, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
         val remote = cachedConfig()?.excludedScreenIds.orEmpty()
         if (content.screenshot != null && content.screenId != null && content.screenId in remote) {
             // A screen the project excludes (its config may have arrived after the capture): text only.
@@ -386,12 +565,17 @@ internal class NetCore(
         val problem = localProblem(content)
         if (problem != null) return finish(key, problem, null, cb)
         val request = try {
-            api.submission(credentials(), key, content, device())
+            val meta = api.submissionMeta(content, device())
+            save?.meta = meta
+            save?.jpeg = content.screenshot?.jpeg
+            save?.images = content.images
+            save?.comment = content.comment
+            api.submission(credentials(), key, meta, content.screenshot?.jpeg, images = content.images)
         } catch (t: Throwable) {
             NetLog.d("submit: couldn't build the request (${t.javaClass.simpleName})")
             return finish(key, PintivError(PintivError.Kind.UNKNOWN), null, cb)
         }
-        attempt(key, request, 0, cb)
+        attempt(key, request, 0, cb, save)
     }
 
     /** What makes a draft unsendable before any network call. */
@@ -409,7 +593,7 @@ internal class NetCore(
     }
 
     /** Worker only. [retries] is how many retries were made before this try. */
-    private fun attempt(key: String, base: HttpRequest, retries: Int, cb: PintivCallback<String?>?) {
+    private fun attempt(key: String, base: HttpRequest, retries: Int, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
         if (!drafts.isLive(key)) {
             NetLog.d("submit: draft gone (discarded or expired), stopped")
             return finish(key, PintivError(PintivError.Kind.EXPIRED), null, cb)
@@ -447,22 +631,134 @@ internal class NetCore(
             NetLog.d("submit: failed (${t.javaClass.simpleName})")
             return finish(key, PintivError(PintivError.Kind.UNKNOWN), null, cb)
         }
-        if (!retry.isRetriable(status)) return finish(key, error, null, cb)
-        val delay = retry.delayMillis(retries + 1, retryAfter) ?: return finish(key, error, null, cb)
-        emit(NetEvent.RETRIED)
-        scheduler.schedule(delay, Runnable { attempt(key, base, retries + 1, cb) })
+        // Saving offline: no answer at all is saved at once (the person isn't kept waiting through the retries).
+        if (!retry.isRetriable(status) || (save != null && status == null)) return finish(key, error, null, cb, save)
+        val delay = retry.delayMillis(retries + 1, retryAfter) ?: return finish(key, error, null, cb, save)
+        emit(NetEvent.RETRIED, key)
+        scheduler.schedule(delay, Runnable { attempt(key, base, retries + 1, cb, save) })
     }
 
-    private fun finish(key: String, error: PintivError?, submissionId: String?, cb: PintivCallback<String?>?) {
+    /** Worker: saves the send in the outbox when it found no connection. True when it was saved (the draft is gone). */
+    private fun savedOffline(key: String, error: PintivError, save: SaveOffline?): Boolean {
+        val o = outbox ?: return false
+        if (save == null || !isOffline(error)) return false
+        val meta = save.meta ?: return false
+        // Discarded, expired, or a reset or another project meanwhile: nothing is kept.
+        if (!drafts.isLive(key)) return false
+        val saved = o.save(outboxUser(), key, meta, save.jpeg, save.comment, save.epoch, save.images)
+        if (saved) NetLog.d("submit: saved offline")
+        return saved
+    }
+
+    /** Whether a failed send counts as "no connection": no answer, `408`, `429` or `5xx` (after the retries). */
+    private fun isOffline(error: PintivError): Boolean {
+        val status = error.httpStatus ?: return error.kind == PintivError.Kind.NETWORK
+        return status == 408 || status == 429 || status in 500..599
+    }
+
+    private fun finish(key: String, error: PintivError?, submissionId: String?, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
+        if (error != null && savedOffline(key, error, save)) {
+            // Saved: the draft goes (the outbox has it now), and the caller closes as sent.
+            drafts.endSend(key, error, null)
+            discardDraft()
+            cb?.let { deliver(it, PintivResult.Failure(PintivError(PintivError.Kind.SAVED_OFFLINE))) }
+            sendEpochs.remove(key)
+            return
+        }
         val snapshot = drafts.endSend(key, error, submissionId)
         // A sent draft's last change is its SENT snapshot; then there's no draft.
         if (snapshot != null) notifyDraft(snapshot, snapshot.version)
         if (error == null) {
-            emit(NetEvent.SUBMITTED)
+            emit(NetEvent.SUBMITTED, key)
             cb?.let { deliver(it, PintivResult.Success(submissionId)) }
         } else {
-            emit(NetEvent.SUBMIT_FAILED)
+            emit(NetEvent.SUBMIT_FAILED, key)
             cb?.let { deliver(it, PintivResult.Failure(error)) }
+        }
+        sendEpochs.remove(key)
+    }
+
+    // --- Outbox ---
+
+    /** Worker only: who is using the app now, as the outbox matches it. */
+    private fun outboxUser(): OutboxUser {
+        val c = credentials()
+        val s = currentSession()
+        return OutboxUser(
+            projectKey = projectKey,
+            scope = sessionScope,
+            installId = c.installId,
+            identityToken = identityToken,
+            // The person, not the session: a newer session of the same person sends their saved reports.
+            customerId = s?.let { it.email?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { e -> e.isNotEmpty() } ?: "session:${it.token}" },
+            sessionToken = s?.token,
+        )
+    }
+
+    /** Worker only: one resend, once, with the report's own key and install ID, and the credentials given. */
+    /** Sends saved reports for a flush begun in reset epoch [epoch] (its failures are stale after a reset). */
+    private fun outboxDeliverer(epoch: Int) = OutboxDeliverer { item, jpeg, images, identity, session ->
+        val request = try {
+            api.submission(Credentials(projectKey, item.installId, identity, session), item.idempotencyKey, item.meta, jpeg, images = images)
+        } catch (_: IllegalArgumentException) {
+            return@OutboxDeliverer Delivery.Invalid
+        } catch (_: Throwable) {
+            // Low memory building the body: this report waits a while, the others still go.
+            return@OutboxDeliverer Delivery.Later
+        }
+        try {
+            val r = transport.execute(request)
+            if (r.isSuccess || r.status == 409) {
+                NetLog.d("outbox: ${r.status}")
+                Delivery.Sent
+            } else {
+                val code = ApiClient.errorCode(r.body)
+                NetLog.d("outbox: ${r.status} ${code ?: ""}")
+                if (r.status == 401 && code == "invalid_session") session?.let { dropSession(it) }
+                if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                val transient = r.status == 408 || r.status == 429 || r.status == 401 || r.status in 500..599
+                if (!transient && !(r.status == 403 && code != PintivError.FEATURE_OFF_CODE)) emit(NetEvent.SUBMIT_FAILED, startEpoch = epoch)
+                Delivery.Status(r.status, code)
+            }
+        } catch (_: IOException) {
+            NetLog.d("outbox: network error")
+            Delivery.NoNetwork
+        } catch (t: Throwable) {
+            // Not a refusal (low memory, the platform's HTTP stack): kept, and it backs off; the others still go.
+            NetLog.d("outbox: failed (${t.javaClass.simpleName})")
+            Delivery.Later
+        }
+    }
+
+    /** Sends the saved reports this user made (see [Outbox.flush]); [cb] gets the number sent (-1: one is running). */
+    fun flushOutbox(cb: PintivCallback<Int>?) {
+        val o = outbox ?: return cb?.let { deliver(it, PintivResult.Success(0)) } ?: Unit
+        scheduler.execute {
+            // The flush's events are stale once a reset() or another key or host came after it began.
+            val epoch = resetEpoch.get()
+            val n = o.flush({ outboxUser() }, outboxDeliverer(epoch), { isRemotelyDisabled }, { retired || resetEpoch.get() != epoch })
+            cb?.let { deliver(it, PintivResult.Success(n)) }
+        }
+    }
+
+    /** The current user's saved reports, oldest first, read from the device. */
+    fun savedReports(cb: PintivCallback<List<SavedReport>>) {
+        val o = outbox ?: return deliver(cb, PintivResult.Success(emptyList()))
+        scheduler.execute { deliver(cb, PintivResult.Success(o.savedReports(outboxUser()))) }
+    }
+
+    /** A saved report's masked JPEG, for its thumbnail (in memory). */
+    fun savedScreenshot(id: String, cb: PintivCallback<ByteArray?>) {
+        val o = outbox ?: return deliver(cb, PintivResult.Success(null))
+        scheduler.execute { deliver(cb, PintivResult.Success(o.screenshot(outboxUser(), id))) }
+    }
+
+    /** Discards a saved report (false: not this user's, gone, or on its way now). */
+    fun discardSavedReport(id: String, cb: PintivCallback<Boolean>?) {
+        val o = outbox ?: return cb?.let { deliver(it, PintivResult.Success(false)) } ?: Unit
+        scheduler.execute {
+            val done = o.discard(outboxUser(), id)
+            cb?.let { deliver(it, PintivResult.Success(done)) }
         }
     }
 
@@ -484,8 +780,9 @@ internal class NetCore(
         if (!ApiClient.isPlausibleEmail(address)) return signInFailed(cb, PintivError(PintivError.Kind.INVALID_REQUEST))
         if (!offered(SignInMethod.EMAIL)) return signInFailed(cb, PintivError(PintivError.Kind.METHOD_UNAVAILABLE))
         emit(NetEvent.SIGN_IN_STARTED)
+        val started = resetEpoch.get()
         scheduler.execute {
-            call(api.emailStart(credentials(), address), cb) { ApiClient.parseEmailCodeSent(it) }
+            call(api.emailStart(credentials(), address), cb, started) { ApiClient.parseEmailCodeSent(it) }
         }
     }
 
@@ -496,7 +793,8 @@ internal class NetCore(
         if (!ApiClient.isPlausibleEmail(address)) return signInFailed(cb, PintivError(PintivError.Kind.INVALID_REQUEST))
         if (!Regex("^[0-9]{6}$").matches(digits)) return signInFailed(cb, PintivError(PintivError.Kind.INVALID_CODE))
         val epoch = sessionEpoch.get()
-        scheduler.execute { signInCall(api.emailVerify(credentials(), address, digits), epoch, cb) }
+        val started = resetEpoch.get()
+        scheduler.execute { signInCall(api.emailVerify(credentials(), address, digits), epoch, cb, started) }
     }
 
     /**
@@ -580,36 +878,37 @@ internal class NetCore(
 
     /** Signs out: forgets the session at once and revokes it on the server (best effort). */
     fun signOut(cb: PintivCallback<Unit>?) {
+        dropOutbox(OutboxExpiry.SIGN_OUT, forgetKey = false)
         clearSession(revoke = true) { cb?.onResult(PintivResult.Success(Unit)) }
     }
 
     /** Worker only. */
-    private fun signInCall(request: HttpRequest, epoch: Int, cb: PintivCallback<SignedInCustomer>?) {
+    private fun signInCall(request: HttpRequest, epoch: Int, cb: PintivCallback<SignedInCustomer>?, started: Int? = null) {
         try {
             val r = transport.execute(request)
             if (r.isSuccess) {
                 val s = ApiClient.parseSessionCreated(r.body)
-                    ?: return signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN, httpStatus = r.status))
+                    ?: return signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN, httpStatus = r.status), started)
                 if (!keepSession(s, epoch)) {
-                    return signInFailed(cb, PintivError(PintivError.Kind.CANCELLED))
+                    return signInFailed(cb, PintivError(PintivError.Kind.CANCELLED), started)
                 }
-                emit(NetEvent.SIGN_IN_COMPLETED)
+                emit(NetEvent.SIGN_IN_COMPLETED, startEpoch = started)
                 cb?.let { deliver(it, PintivResult.Success(SignedInCustomer(s.method, s.email))) }
                 return
             }
             val code = ApiClient.errorCode(r.body)
             if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
-            signInFailed(cb, PintivError.fromHttp(r.status, code))
+            signInFailed(cb, PintivError.fromHttp(r.status, code), started)
         } catch (_: IOException) {
-            signInFailed(cb, PintivError.network())
+            signInFailed(cb, PintivError.network(), started)
         } catch (t: Throwable) {
             NetLog.d("sign-in call failed (${t.javaClass.simpleName})")
-            signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN))
+            signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN), started)
         }
     }
 
     /** Worker only: a sign-in call that returns no session (the email start). */
-    private fun <T> call(request: HttpRequest, cb: PintivCallback<T>?, parse: (ByteArray) -> T) {
+    private fun <T> call(request: HttpRequest, cb: PintivCallback<T>?, started: Int?, parse: (ByteArray) -> T) {
         try {
             val r = transport.execute(request)
             if (r.isSuccess) {
@@ -618,18 +917,19 @@ internal class NetCore(
             }
             val code = ApiClient.errorCode(r.body)
             if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
-            signInFailed(cb, PintivError.fromHttp(r.status, code))
+            signInFailed(cb, PintivError.fromHttp(r.status, code), started)
         } catch (_: IOException) {
-            signInFailed(cb, PintivError.network())
+            signInFailed(cb, PintivError.network(), started)
         } catch (t: Throwable) {
             NetLog.d("sign-in call failed (${t.javaClass.simpleName})")
-            signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN))
+            signInFailed(cb, PintivError(PintivError.Kind.UNKNOWN), started)
         }
     }
 
-    private fun <T> signInFailed(cb: PintivCallback<T>?, error: PintivError) {
+    /** [started]: the reset epoch the call began in (its failure is stale after a reset), or null. */
+    private fun <T> signInFailed(cb: PintivCallback<T>?, error: PintivError, started: Int? = null) {
         NetLog.d("sign-in failed: ${error.kind} ${error.httpStatus ?: ""}")
-        emit(NetEvent.SIGN_IN_FAILED)
+        emit(NetEvent.SIGN_IN_FAILED, startEpoch = started)
         cb?.let { deliver(it, PintivResult.Failure(error)) }
     }
 
@@ -668,6 +968,15 @@ internal class NetCore(
     }
 
     /**
+     * `PUT` ([on]) or `DELETE` `/v1/sdk/feedback/{id}/reactions/{reaction}`. An [id] that isn't a UUID fails
+     * [PintivError.Kind.NOT_FOUND], with nothing sent. [cb] gets the reactions and upvotes now.
+     */
+    fun setReaction(id: String, key: ReactionKey, on: Boolean, cb: PintivCallback<ReactionState>) {
+        if (!PinsParser.isUuid(id)) return failLocally("reaction", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("reaction", cb, PinsParser::reactionState) { c -> api.reaction(c, id, key, on) }
+    }
+
+    /**
      * `POST /v1/sdk/similar`: up to 3 items like [text] on [screen]. An empty screen or text fails
      * [PintivError.Kind.INVALID_REQUEST] with nothing sent. The text is never logged.
      */
@@ -687,6 +996,11 @@ internal class NetCore(
     }
 
     /** A My feedback thumbnail's bytes (the API's own server only, no redirects, capped). */
+    /** An image on your own comment or reply, from the thread's link (the API's own server only, capped at 2 MB). */
+    fun fetchOwnImage(url: String, cb: PintivCallback<ByteArray>) {
+        sdkCall("image", cb, { body -> body.takeIf { it.isNotEmpty() } }) { c -> api.ownImage(c, url) }
+    }
+
     fun fetchThumbnail(url: String, cb: PintivCallback<ByteArray>) {
         sdkCall("thumbnail", cb, { body -> body.takeIf { it.isNotEmpty() } }) { c -> api.thumbnail(c, url) }
     }
@@ -738,9 +1052,27 @@ internal class NetCore(
 
     // --- Delivery ---
 
-    private fun emit(event: NetEvent) {
+    /** Set by [retire]: this core's late events are stale. */
+    @Volatile
+    private var retired = false
+
+    /** Bumped by [reset]: a send begun before it is the user before's. */
+    private val resetEpoch = AtomicInteger()
+
+    /** Each send under way: the reset epoch it began in. */
+    private val sendEpochs = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /**
+     * Posts [event] to the sink. It's delivered as stale ([NetEvents.deliveringStale], read by the usage counts) when
+     * this core was retired (another key or host), or when [sendKey]'s send (or the call begun in reset epoch
+     * [startEpoch]) began before a [reset]: the host app still
+     * gets it, pintiv's own counts don't.
+     */
+    private fun emit(event: NetEvent, sendKey: String? = null, startEpoch: Int? = null) {
         val sink = events ?: return
-        main.post(guarded(Runnable { sink(event) }))
+        val stale = retired || (sendKey != null && sendEpochs[sendKey].let { it != null && it != resetEpoch.get() }) ||
+            (startEpoch != null && startEpoch != resetEpoch.get())
+        main.post(guarded(Runnable { NetEvents.deliver(stale) { sink(event) } }))
     }
 
     private fun <T> deliver(cb: PintivCallback<T>, result: PintivResult<T>) {
@@ -749,12 +1081,18 @@ internal class NetCore(
 
     companion object {
         const val CONFIG_TTL_MILLIS: Long = 10 * 60 * 1000
+
+        /** The app coming back to the foreground asks for a config this old or older again. */
+        const val FOREGROUND_REFRESH_MILLIS: Long = 60_000
         const val PENDING_MAX_MILLIS: Long = 10 * 60 * 1000
         const val MAX_COMMENT: Int = 5000
         const val MAX_CONTEXT_KEYS: Int = 20
         const val MAX_CONTEXT_CHARS: Int = 100
         const val MAX_IDENTITY_TOKEN: Int = 8 * 1024
         private const val MAX_CONFIG_WAITERS = 16
+
+        /** Sends tracked for staleness at once (one draft sends at a time; a bound all the same). */
+        private const val MAX_SEND_EPOCHS = 64
 
         /** Visible ASCII only: what an HTTP header value may hold without the platform refusing it. */
         fun isHeaderToken(s: String): Boolean = s.all { it.code in 0x21..0x7E }

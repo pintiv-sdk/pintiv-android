@@ -8,7 +8,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 
 /**
- * The view tree's identities and geometry at the moment of capture (M2q2), so pins are anchored and placed against
+ * The view tree's identities and geometry at the moment of capture, so pins are anchored and placed against
  * the very layout the frozen screenshot shows (the app may lay itself out again behind pin mode, when the status bar
  * hides). One walk on the main thread, bounded ([AnchorCapture.MAX_VIEWS] views, 24 levels of path); it reads view
  * identities (resource entry names, Compose test tags, class names, sibling indexes, adapter positions) and frames,

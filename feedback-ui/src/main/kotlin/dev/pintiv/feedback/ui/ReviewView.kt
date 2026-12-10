@@ -27,7 +27,7 @@ import dev.pintiv.feedback.PintivTheme
 import kotlin.math.abs
 
 /**
- * Screenshot review (frame 5:498), full screen: the screenshot with the app's own masks as solid boxes ("Hidden by
+ * Screenshot review, full screen: the screenshot with the app's own masks as solid boxes ("Hidden by
  * the app") and the person's ("Hidden by you · tap to undo"). Dragging across the image hides an area; tapping one of
  * the person's boxes shows it again. Done keeps the changes, the close button drops them, "Remove screenshot" drops
  * the screenshot from the draft.

@@ -9,10 +9,10 @@ import dev.pintiv.feedback.net.PintivResult
 // The in-app features (drawing, similar, My feedback, the screenshot prompt, shake) and "Powered by
 // pintiv": each is on per the config's `features` level and whether this install is a tester.
 
-/** A switchable feature of this task. */
+/** A switchable in-app feature: drawing, similar, My feedback, the screenshot prompt or shake. */
 internal enum class Feature { DRAWING, SIMILAR, MY_FEEDBACK, SCREENSHOT_PROMPT, SHAKE }
 
-/** The config's levels for this task's features, whether this install is a tester, the statuses, and the footer. */
+/** The config's levels for the in-app features, whether this install is a tester, the statuses, and the footer. */
 internal class FeaturesSetup(
     val levels: Map<Feature, PinsLevel>,
     val tester: Boolean,
@@ -61,7 +61,7 @@ internal data class MyFeedbackEntry(
     val fixedAtMillis: Long? = null,
 )
 
-/** The routes this task's features call. Answers come on the main thread. */
+/** The routes the similar and My feedback features call. Answers come on the main thread. */
 internal interface FeaturesClient {
     fun similar(screen: String, text: String, done: (PinsAnswer<List<SimilarEntry>>) -> Unit)
     fun myFeedback(done: (PinsAnswer<List<MyFeedbackEntry>>) -> Unit)

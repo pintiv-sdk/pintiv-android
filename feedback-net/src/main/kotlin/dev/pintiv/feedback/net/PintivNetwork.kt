@@ -20,6 +20,9 @@ import java.util.Locale
 public object PintivNetwork {
     private val holder = CoreHolder()
 
+    /** The config requests' bounds, across every core: a project or host switch never resets them. */
+    private val configBounds = ConfigBounds()
+
     private val core: NetCore? get() = holder.core
 
     @Volatile
@@ -50,7 +53,16 @@ public object PintivNetwork {
             val app = context.applicationContext ?: context
             appContext = app
             NetLog.debuggable = isDebuggable(app)
-            holder.configure(projectKey, host, baseUrlOverride, NetLog.debuggable) { key, base, slot -> build(app, key, base, slot) }
+            holder.configure(
+                projectKey, host, baseUrlOverride, NetLog.debuggable,
+                build = { key, base, slot -> build(app, key, base, slot) },
+                // Another project or host: the usage events waiting were the old one's, and go before the switch.
+                beforeSwitch = {
+                    usageUploader?.reset()
+                    // The old one's saved reports stop sending after the one on its way.
+                    outboxInstance?.cancelFlush()
+                },
+            )
         } catch (t: Throwable) {
             NetLog.d("network configure failed: ${t.javaClass.simpleName}")
         }
@@ -81,6 +93,32 @@ public object PintivNetwork {
     @JvmStatic
     public val activeScope: String? get() = core?.scope
 
+    /**
+     * Offline: the reports saved with no connection, one outbox for every project and host (each report keeps its own):
+     * made with the first core, its folder and key only when it first saves or reads.
+     */
+    @Volatile
+    private var outboxInstance: Outbox? = null
+
+    private fun outbox(app: Context): Outbox = outboxInstance ?: synchronized(this) {
+        outboxInstance ?: Outbox(
+            OutboxStore({ outboxDir(app) }, System::currentTimeMillis),
+            KeystoreOutboxKey(),
+            System::currentTimeMillis,
+        ).also { o ->
+            o.events = { e ->
+                // A stale flush's events (a reset or another key or host came after it began) reach the app; pintiv's
+                // usage counts skip them.
+                val stale = o.isEmittingStale
+                outboxEvents?.let { sink -> AndroidMainThread.post(Runnable { try { NetEvents.deliver(stale) { sink(e) } } catch (_: Throwable) { } }) }
+            }
+            outboxInstance = o
+        }
+    }
+
+    @Volatile
+    private var outboxEvents: ((OutboxEvent) -> Unit)? = null
+
     private fun build(app: Context, projectKey: String, base: String, slot: StoreSlot): NetCore {
         return NetCore(
             projectKey = projectKey,
@@ -94,6 +132,10 @@ public object PintivNetwork {
             appId = appId(app),
             // Debug when the app is debuggable (a debug base URL included), internal on staging, else store.
             build = SdkBuild.of(NetLog.debuggable, base),
+            configBounds = configBounds,
+            // The timeout on the main thread's timer: it only takes a lock and posts the waiters.
+            configTimer = { delay, task -> AndroidMainThread.postDelayed(delay, task) },
+            outbox = outbox(app),
         ).also {
             it.events = { e -> events?.invoke(e) }
             it.draftListener = DraftListener { d -> draftListener?.onDraftChanged(d) }
@@ -121,13 +163,69 @@ public object PintivNetwork {
     public val isRemotelyDisabled: Boolean get() = core?.isRemotelyDisabled ?: false
 
     /**
-     * Fetches the config unless a fresh copy is in memory (10 minutes): call it when feedback opens, never at
-     * configure. [callback] gets the config (or the last copy, or null) on the main thread.
+     * The config for the first open (and the tour): the copy in memory while it's fresh (10 minutes, or `cacheSeconds`
+     * when shorter), else a request within the bounds (none within 5 seconds of the last, 60 an hour at most; always
+     * with no copy yet). Never at configure. [callback] gets the config (or the last copy, or null) on the main thread.
      */
     @JvmStatic
     public fun refreshConfig(callback: PintivCallback<SdkConfig?>?) {
+        refreshConfigFor(placement = null, screen = null, callback = callback)
+    }
+
+    /**
+     * [refreshConfig] for an open from a named Send feedback button: a request it starts carries [placement] as
+     * `X-Pintiv-Placement` (only a valid name) and [screen] as `X-Pintiv-Screen` (only with it). One that's running
+     * already, or no request, sends nothing more.
+     */
+    @JvmStatic
+    public fun refreshConfigFor(placement: String?, screen: String?, callback: PintivCallback<SdkConfig?>?) {
         val c = core ?: return failNotConfigured(callback)
-        c.refreshConfig(callback)
+        c.refreshConfig(callback, hintsOf(placement, screen))
+    }
+
+    private fun hintsOf(placement: String?, screen: String?): ConfigHints? =
+        if (ButtonsParser.isValidPlacement(placement)) ConfigHints(placement, screen) else null
+
+    /**
+     * An open with a config in memory asks for it again, whatever its age, so a change made in the dashboard shows:
+     * the request already running (unless [joinRunning] is false), or a new one within the bounds. True when it asked:
+     * [callback] then gets the config in use once the request answers, fails or passes its 10-second timeout (the last
+     * copy after a failure or a `429`), on the main thread. False (before [configure] too) when no request is due:
+     * [callback] is never called. Cheap on the main thread: the request runs on the SDK's executor.
+     */
+    @JvmStatic
+    @JvmOverloads
+    public fun requestConfig(joinRunning: Boolean = true, callback: PintivCallback<SdkConfig?>?): Boolean = try {
+        core?.requestConfig(callback, joinRunning) ?: false
+    } catch (t: Throwable) {
+        NetLog.d("config request failed: ${t.javaClass.simpleName}")
+        false
+    }
+
+    /**
+     * [requestConfig] for an open from a named Send feedback button: a request it starts carries [placement] as
+     * `X-Pintiv-Placement` (only a valid name) and [screen] as `X-Pintiv-Screen` (only with it). Joining one that's
+     * running already sends nothing more (the spec: the placement is recorded on a later open that makes one).
+     */
+    @JvmStatic
+    public fun requestConfigFor(placement: String?, screen: String?, joinRunning: Boolean, callback: PintivCallback<SdkConfig?>?): Boolean = try {
+        core?.requestConfig(callback, joinRunning, hintsOf(placement, screen)) ?: false
+    } catch (t: Throwable) {
+        NetLog.d("config request failed: ${t.javaClass.simpleName}")
+        false
+    }
+
+    /**
+     * The app came back to the foreground: a config in memory a minute old or more is asked for again in the
+     * background, within the bounds. Nothing without one (or before [configure]).
+     */
+    @JvmStatic
+    public fun refreshConfigOnForeground() {
+        try {
+            core?.refreshConfigOnForeground()
+        } catch (t: Throwable) {
+            NetLog.d("config refresh failed: ${t.javaClass.simpleName}")
+        }
     }
 
     /** Told on the main thread after each config fetch. */
@@ -142,6 +240,23 @@ public object PintivNetwork {
      * Whether this caller is a tester, as the server decides it: a debug or internal (staging) build, or an identity
      * token ([identify]) whose payload has `tester: true` (read unverified). False before [configure].
      */
+    /**
+     * Your initial for your pins: from the identity token's `name` (else `email`), one upper-case letter or digit;
+     * null when you aren't identified (a person icon then). Display only. Never throws.
+     */
+    @JvmStatic
+    public fun fetchOwnImage(url: String, callback: PintivCallback<ByteArray>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.fetchOwnImage(url, callback)
+    }
+
+    @JvmStatic
+    public fun identityInitial(): String? = try {
+        IdentityClaims.initial(core?.identityToken())
+    } catch (_: Throwable) {
+        null
+    }
+
     @JvmStatic
     public fun isTester(): Boolean = try {
         core?.isTester() ?: false
@@ -191,6 +306,16 @@ public object PintivNetwork {
     public fun setUpvote(id: String, upvoted: Boolean, callback: PintivCallback<UpvoteState>) {
         val c = core ?: return failNotConfigured(callback)
         c.setUpvote(id, upvoted, callback)
+    }
+
+    /**
+     * Adds ([on]) or removes the caller's [key] reaction (`PUT`/`DELETE /v1/sdk/feedback/{id}/reactions/{reaction}`).
+     * [ReactionKey.THUMBS_UP] is the upvote. [callback] gets all five reactions and the upvotes now.
+     */
+    @JvmStatic
+    public fun setReaction(id: String, key: ReactionKey, on: Boolean, callback: PintivCallback<ReactionState>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.setReaction(id, key, on, callback)
     }
 
     /**
@@ -274,6 +399,14 @@ public object PintivNetwork {
         it.anchorJson = json?.takeIf { j -> j.toByteArray(Charsets.UTF_8).size <= ApiClient.MAX_ANCHOR_BYTES }
     }
 
+    /**
+     * The images the person added to the comment (JPEGs the SDK already shrank and stripped), in order: at most
+     * [ApiClient.MAX_IMAGES], each 1 byte to 2 MB; others are left out. The arrays are kept as given, not copied
+     * (memory): the caller must not change them afterwards.
+     */
+    @JvmStatic
+    public fun setImages(images: List<ByteArray>): PintivDraft? = core?.setImages(images)
+
     /** The person asked for update emails (signed in for them), or null for no choice: `meta.updates`. */
     @JvmStatic
     public fun setWantsUpdates(wants: Boolean?): PintivDraft? = core?.updateDraft { it.wantsUpdates = wants }
@@ -297,6 +430,66 @@ public object PintivNetwork {
     public fun submit(scope: String?, callback: PintivCallback<String?>?) {
         val c = holder.coreFor(scope) ?: return failNotConfigured(callback)
         c.submit(callback)
+    }
+
+    /**
+     * [submit] with saving offline: a send that finds no connection is saved on the device and [callback] gets
+     * [PintivError.Kind.SAVED_OFFLINE]; it sends itself later ([flushOutbox]).
+     */
+    @JvmStatic
+    public fun submitOrSave(scope: String?, callback: PintivCallback<String?>?) {
+        val c = holder.coreFor(scope) ?: return failNotConfigured(callback)
+        c.submit(saveOffline = true, cb = callback)
+    }
+
+    // --- Outbox ---
+
+    /** Receives the outbox's events (counts only) on the main thread. Null stops them. */
+    @JvmStatic
+    public fun setOutboxEventSink(sink: ((OutboxEvent) -> Unit)?) {
+        outboxEvents = sink
+    }
+
+    /** Whether reports wait on the device, for any project: lists the folder only. Worker thread only. */
+    @JvmStatic
+    public fun hasSavedReports(): Boolean = try {
+        outboxInstance?.hasWaiting() ?: appContext?.let { outbox(it).hasWaiting() } ?: false
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Sends this user's saved reports, oldest first; [callback] gets the number sent (-1: a flush is running). */
+    @JvmStatic
+    public fun flushOutbox(callback: PintivCallback<Int>?) {
+        val c = core ?: return failNotConfigured(callback)
+        c.flushOutbox(callback)
+    }
+
+    /** Asks a running flush to stop after the report on its way. */
+    @JvmStatic
+    public fun cancelFlush() {
+        outboxInstance?.cancelFlush()
+    }
+
+    /** This user's saved reports, oldest first (My feedback's "Waiting to send"). */
+    @JvmStatic
+    public fun savedReports(callback: PintivCallback<List<SavedReport>>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.savedReports(callback)
+    }
+
+    /** A saved report's masked JPEG, for its thumbnail. Keep it in memory only. */
+    @JvmStatic
+    public fun savedScreenshot(id: String, callback: PintivCallback<ByteArray?>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.savedScreenshot(id, callback)
+    }
+
+    /** Discards a saved report: false when it isn't this user's, is gone, or is being sent now. */
+    @JvmStatic
+    public fun discardSavedReport(id: String, callback: PintivCallback<Boolean>?) {
+        val c = core ?: return failNotConfigured(callback)
+        c.discardSavedReport(id, callback)
     }
 
     /** Receives the draft's state on the main thread. */
@@ -453,6 +646,94 @@ public object PintivNetwork {
         } catch (t: Throwable) {
             NetLog.d("link: couldn't open (${t.javaClass.simpleName})")
             false
+        }
+    }
+
+    // --- Usage counts ---
+
+    /**
+     * The usage events' uploader (anonymous counts of the feedback flow, `POST /v1/sdk/events`): made with the first
+     * event, never at configure. Each batch goes to the core in use when it's sent.
+     */
+    @Volatile
+    private var usageUploader: UsageUploader? = null
+
+    @Volatile
+    private var usageEnabled = true
+
+    @Volatile
+    private var usageHolding = true
+
+    private fun usage(): UsageUploader = usageUploader ?: synchronized(this) {
+        usageUploader ?: UsageUploader(UsageExecutor, SystemClockSource) { body -> holder.core?.usageRequest(body) }.also {
+            it.setEnabled(usageEnabled)
+            it.setHolding(usageHolding)
+            usageUploader = it
+        }
+    }
+
+    /**
+     * Queues the SDK event [name] for pintiv's usage counts, with the properties its spec allows of [candidates]
+     * ([UsageEventSpec]), at the device time [wallMillis]. False (nothing queued) when it isn't an event the API takes,
+     * a required property is missing, or the counts are off. Cheap: safe on the main thread.
+     */
+    @JvmStatic
+    public fun recordUsage(name: String, candidates: Map<String, Any?>, wallMillis: Long): Boolean = try {
+        if (!usageEnabled) {
+            false
+        } else {
+            val event = UsageEventSpec.event(name, candidates, wallMillis)
+            if (event == null) NetLog.d("usage: $name not sent (not an API event, or a property missing)")
+            event != null && usage().let { it.record(event); true }
+        }
+    } catch (t: Throwable) {
+        NetLog.d("usage: record failed (${t.javaClass.simpleName})")
+        false
+    }
+
+    /** On (the default) or off (`usageAnalytics = false`, or pintiv turned off): off drops what waits. */
+    @JvmStatic
+    public fun setUsageEnabled(on: Boolean) {
+        usageEnabled = on
+        try {
+            usageUploader?.setEnabled(on)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** While on, timed sends wait for [flushUsage] unless a full batch waits (one feedback flow, one batch). */
+    @JvmStatic
+    public fun setUsageHolding(hold: Boolean) {
+        usageHolding = hold
+        try {
+            usageUploader?.setHolding(hold)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Sends the usage events waiting now: feedback closed, or (with [background]) the app went to the background. */
+    @JvmStatic
+    public fun flushUsage(background: Boolean) {
+        try {
+            val u = usageUploader ?: return
+            if (background) u.flushNow() else u.flushSoon()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Whether the network event being delivered now (main thread, inside the [setEventSink] sink) is stale: a retired
+     * core's (another key or host) or a send's begun before `reset()`. The app still gets it; pintiv's counts don't.
+     */
+    @JvmStatic
+    public val isDeliveringStaleEvent: Boolean get() = NetEvents.deliveringStale
+
+    /** Drops the usage events waiting (`Pintiv.reset()`, before the install ID changes). */
+    @JvmStatic
+    public fun resetUsage() {
+        try {
+            usageUploader?.reset()
+        } catch (_: Throwable) {
         }
     }
 

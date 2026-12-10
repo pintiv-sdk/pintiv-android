@@ -13,18 +13,27 @@ internal interface FeedbackSender {
 
     /** Whether it reports "submitted" and "submitFailed" itself (the real network does); else the flow does. */
     val countsItsOwnEvents: Boolean get() = false
+
+    /** Offline: where its sends that found no connection wait ([SendOutcome.SavedOffline]); null: none are saved. */
+    val outbox: OutboxAccess? get() = null
 }
 
 /** What one send produced. */
 internal sealed class SendOutcome {
-    /** The server answered with [status]. Only a 2xx counts as sent. */
-    data class Response(val status: Int) : SendOutcome()
+    /** The server answered with [status]. Only a 2xx counts as sent; [submissionId] is the new feedback's, when known (for Undo). */
+    data class Response(val status: Int, val submissionId: String? = null) : SendOutcome()
 
     /** No answer: offline, a timeout, a refused connection, an internal error. */
     object NoResponse : SendOutcome()
 
     /** It failed before reaching the network (painting the masks, building the request): nothing else counts it. */
     object LocalFailure : SendOutcome()
+
+    /**
+     * Offline: it found no connection (no answer, or `408`, `429` or `5xx` once the retries were spent), and the report
+     * (its screenshot already masked) was saved on the device: it sends itself when the connection is back.
+     */
+    object SavedOffline : SendOutcome()
 
     val isSuccess: Boolean get() = this is Response && status in 200..299
 }
@@ -50,6 +59,8 @@ internal class Submission(
     val annotations: List<DrawnMark> = emptyList(),
     /** The pin's anchor (`meta.anchor`) as JSON, sent only with the pin. */
     val anchorJson: String? = null,
+    /** The images added to the comment (JPEGs, shrunk and stripped), in order; at most 3. */
+    val images: List<ByteArray> = emptyList(),
 )
 
 /** Runs code later on the main thread (Handler in the app, a fake in tests). */
@@ -60,7 +71,7 @@ internal interface Scheduler {
 }
 
 /** Where a send is. */
-internal enum class SendState { IDLE, SENDING, STILL_SENDING, SENT, FAILED }
+internal enum class SendState { IDLE, SENDING, STILL_SENDING, SENT, FAILED, SAVED }
 
 /**
  * The send button's state machine: Send is enabled only with a comment, a send ignores taps until it ends, "Still
@@ -85,7 +96,7 @@ internal class SendController(
     val isBusy: Boolean get() = state == SendState.SENDING || state == SendState.STILL_SENDING
 
     /** Whether Send may be tapped for a comment of [comment]. */
-    fun canSend(comment: String): Boolean = !isBusy && state != SendState.SENT && comment.isNotBlank()
+    fun canSend(comment: String): Boolean = !isBusy && state != SendState.SENT && state != SendState.SAVED && comment.isNotBlank()
 
     /**
      * Starts a send. [prepare] builds the submission off the main thread when it needs to (painting masks) and calls
@@ -129,12 +140,26 @@ internal class SendController(
         lastOutcome = outcome
         stillSending?.let { scheduler.cancel(it) }
         stillSending = null
-        setState(if (outcome.isSuccess) SendState.SENT else SendState.FAILED)
+        setState(
+            when {
+                outcome.isSuccess -> SendState.SENT
+                outcome == SendOutcome.SavedOffline -> SendState.SAVED
+                else -> SendState.FAILED
+            },
+        )
     }
 
     /** Leaves the failure banner (the person edited the draft). */
     fun clearFailure() {
         if (state == SendState.FAILED) setState(SendState.IDLE)
+    }
+
+    /**
+     * A comment that failed elsewhere (a pin-mode upload) is back in the dock: this controller shows its failure (Try
+     * again) without telling the listener again (it was already counted).
+     */
+    fun showFailedQuietly() {
+        if (!isBusy) state = SendState.FAILED
     }
 
     /** Forgets any send in flight: its answer, if it comes, changes nothing. */

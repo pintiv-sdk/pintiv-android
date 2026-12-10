@@ -22,14 +22,14 @@ import dev.pintiv.feedback.core.pintivExcludedFromCapture
 import java.lang.ref.WeakReference
 
 /**
- * "Go to the screen" (frames 3 and 3b at nodes 47:1931 and 90:3469, Dec 7): the floating button's pin with its own
+ * "Go to the screen": the floating button's pin with its own
  * round × beside it, and a hint bubble above the pin until the first send, at the bottom end of the resumed activity,
  * in small panel windows excluded from capture. The window is only as big as the pin and the hint, and doesn't take focus or outside touches, so the app
  * underneath keeps working (its own dialogs and sheets can be closed, and the person can navigate). It follows the
  * resumed activity: [EntryFlow] detaches it when the activity pauses and attaches it to the next. Main thread only.
  */
 internal object PickScreenPin {
-    /** How the pin appears when the state opens (part F). */
+    /** How the pin appears when the state opens. */
     sealed class Arrival {
         /** At its spot at once (after a send, an activity change). */
         object None : Arrival()
@@ -90,9 +90,11 @@ internal object PickScreenPin {
         arrival: Arrival = Arrival.None,
         /** Drag to scroll: the hint says to scroll first. */
         scrollHint: Boolean = false,
-        /** The intro tour's T4 in the hint's place ("Sent! You're still giving feedback…", with "Got it"). */
+        /**
+         * The intro tour's after-send tip in the hint's place ("Sent! You're still giving feedback…", with "Got it").
+         */
         afterSendTip: Boolean = false,
-        /** T4's "Got it" was tapped (the tip is gone by then). */
+        /** The after-send tip's "Got it" was tapped (the tip is gone by then). */
         onTourTipDone: () -> Unit = {},
     ) {
         val current = attached
@@ -109,7 +111,7 @@ internal object PickScreenPin {
             decor.post { safely("pick pin") { if (attached == null) recheck() } }
             return
         }
-        // The saved side and height (part B) are read off the main thread, once per process.
+        // The saved side and height are read off the main thread, once per process.
         if (!PickPinSpots.isLoaded) {
             PickPinSpots.load(activity.applicationContext) { safely("pick pin") { if (attached == null) recheck() } }
             return
@@ -156,7 +158,7 @@ internal object PickScreenPin {
         }
     }
 
-    /** The hint's text while it shows (debug API): T4's words while it shows instead. */
+    /** The hint's text while it shows (debug API): the after-send tip's words while it shows instead. */
     fun hintText(): String? {
         val root = attached?.hintRoot as? android.view.ViewGroup ?: return null
         if (root.visibility != View.VISIBLE) return null
@@ -165,7 +167,7 @@ internal object PickScreenPin {
         return (first as? TextView)?.text?.toString()
     }
 
-    /** T4's bubble while it shows (debug API and tests), else null. */
+    /** The after-send tip's bubble while it shows (debug API and tests), else null. */
     val tourTip: TourBubbleView?
         get() = (attached?.hintRoot as? android.view.ViewGroup)?.getChildAt(0) as? TourBubbleView
 
@@ -258,7 +260,7 @@ internal object PickScreenPin {
             val act = activityRef.get()
             val d = act?.window?.peekDecorView()
             if (act != null && d != null && d.windowToken != null && !act.isFinishing && !act.isDestroyed) {
-                // T4 still up (no "Got it" yet) comes back with the pin; once it's gone, no hint.
+                // The after-send tip still up (no "Got it" yet) comes back with the pin; once it's gone, no hint.
                 val tipStill = afterSendTip && PickScreenPin.hintWanted
                 attach(act, d, theme, palette, PickScreenPin.hintWanted, onTap, onClose, onMoved, Arrival.None, scrollHint, tipStill, onTourTipDone)
             }
@@ -271,7 +273,7 @@ internal object PickScreenPin {
         val layout = PickPinLayout(density, spot, safe.left, safe.right, safe.top, safe.bottom, decor.height)
         val onLeft = spot.side == PickPinSide.LEFT
 
-        // The pin's window: the round × (frame 3, Dec 7: 32 dp, white, a dark ✕ and a light shadow, in a 48 dp target)
+        // The pin's window: the round × (32 dp, white, a dark ✕ and a light shadow, in a 48 dp target)
         // 10 dp from the 52 × 56 dp pin, on the side that faces the screen (its left on the right edge, its right on the
         // left edge), and room for their shadows, nothing more. The × is the only control that ends "Go to the screen".
         val pinRoot = LinearLayout(ctx).apply {
@@ -289,7 +291,7 @@ internal object PickScreenPin {
         }
         val pin = FloatingButton.ButtonView(ctx, theme.primary, theme.onPrimary, R.string.pintiv_pick_pin_description)
         pin.setOnClickListener { safely("pick pin") { if (attached?.flight == null) onTap() } }
-        // TalkBack: move it to either side (part B), as a drag would.
+        // TalkBack: move it to either side, as a drag would.
         pin.accessibilityDelegate = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
@@ -314,7 +316,7 @@ internal object PickScreenPin {
             pinRoot.addView(pin, LinearLayout.LayoutParams(ctx.dp(52), ctx.dp(56)))
         }
 
-        // The hint's window (frame 3, updated for part F): inverse surface, 12 dp corners, 17 sp text on 24 sp lines,
+        // The hint's window: inverse surface, 12 dp corners, 17 sp text on 24 sp lines,
         // as wide as it needs up to the screen's width less 32 dp, aligned to the pin's side, its pointer over the pin.
         val hintRoot = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -324,7 +326,7 @@ internal object PickScreenPin {
             clipChildren = false
             clipToPadding = false
         }
-        // T4 (frame 99:3832): the tour's bubble in the hint's place, 280 dp wide, its pointer over the pin.
+        // The after-send tip: the tour's bubble in the hint's place, 280 dp wide, its pointer over the pin.
         if (afterSendTip) {
             val tip = TourBubbleView.pinModeTip(ctx, TourTip.AFTER_SEND, palette.hint, palette.onHint) {
                 safely("tour after send") {
@@ -386,8 +388,8 @@ internal object PickScreenPin {
         // Attached only once both windows are up: a failure removes what was added and leaves nothing behind.
         try {
             wm.addView(pinRoot, pinParams)
-            // The hint takes no touches: a scroll that starts on it reaches the app (drag to scroll's second drag). T4's
-            // bubble takes its own (its "Got it").
+            // The hint takes no touches: a scroll that starts on it reaches the app (drag to scroll's second drag).
+            // The after-send tip's bubble takes its own (its "Got it").
             wm.addView(hintRoot, params(layout.hintX, layout.hintY, "pintiv pick hint").apply {
                 if (!afterSendTip) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             })
@@ -405,7 +407,7 @@ internal object PickScreenPin {
         lastOnMoved = onMoved
         hintRoot.visibility = if (hintVisible) View.VISIBLE else View.GONE
 
-        // Part F: the pin flies to its spot (or fades in); the × and the hint wait until it lands.
+        // The pin flies to its spot (or fades in); the × and the hint wait until it lands.
         val fly = arrival as? Arrival.Fly
         when {
             fly != null && animationsEnabled(ctx) -> {
@@ -434,7 +436,7 @@ internal object PickScreenPin {
     private var hintWanted: Boolean = true
 
     /**
-     * The flight (part F, frames 110:4281, 110:4344 and 114:4488): a pin drawn in a window that takes no touches starts
+     * The flight: a pin drawn in a window that takes no touches starts
      * at [from] at its size and travels on a slight arc to its spot, growing to its own size, in about 350 ms
      * (emphasized decelerate). Meanwhile the real pin, the × and the hint are hidden and taps do nothing. On landing:
      * a tick, then the hint grows out of the pin's corner (200 ms).
@@ -534,7 +536,7 @@ internal object PickScreenPin {
     }
 
     /**
-     * Part B: a drag past the touch slop moves the pin (the × and the hint hide); a tap still opens feedback mode. On
+     * A drag past the touch slop moves the pin (the × and the hint hide); a tap still opens feedback mode. On
      * release it snaps to the nearer side, 16 dp in, at the height it was dropped, clear of the system bars and the
      * cutout; the spot is saved for the install.
      */
@@ -673,13 +675,13 @@ internal enum class PickPinSide(val wire: String) { LEFT("left"), RIGHT("right")
 /** Where the pintiv pin sits: its side, and its bottom edge's height above the window's bottom, in dp. */
 internal data class PickPinSpot(val side: PickPinSide, val bottomDp: Float) {
     companion object {
-        /** Bottom right (bottom left in right-to-left layouts), 96 dp up: frame 3's spot. */
+        /** Bottom right (bottom left in right-to-left layouts), 96 dp up: the design's spot. */
         fun default(rtl: Boolean): PickPinSpot =
             PickPinSpot(if (rtl) PickPinSide.LEFT else PickPinSide.RIGHT, PickPinLayout.PIN_BOTTOM_DP.toFloat())
     }
 }
 
-/** Part B's snap: the nearer side edge, at the height the pin was dropped. Pure, for the JVM tests. */
+/** The pin's snap: the nearer side edge, at the height the pin was dropped. Pure, for the JVM tests. */
 internal object PickPinSnap {
     /**
      * The spot for a pin released with its center at [centerX] and its bottom edge at [bottomY] (window pixels) in a
@@ -703,7 +705,9 @@ internal object PickPinSnap {
     }
 }
 
-/** Part F's path: a slight arc from the start rectangle to the pin's, growing to its size. Pure, for the JVM tests. */
+/**
+ * The flight's path: a slight arc from the start rectangle to the pin's, growing to its size. Pure, for the JVM tests.
+ */
 internal object PickPinFlight {
     /** At [f] (0 to 1, already eased): [left, top, width, height] of the flying pin. */
     fun at(start: android.graphics.RectF, end: android.graphics.RectF, f: Float): FloatArray =
@@ -740,7 +744,7 @@ internal object PickPinFlight {
 }
 
 /**
- * The pintiv pin's spot for the install (part B): read off the main thread once, kept in memory, saved off the main
+ * The pintiv pin's spot for the install: read off the main thread once, kept in memory, saved off the main
  * thread, in the SDK's one file (`pintiv_sdk.xml`, through feedback-net): the side and the height only.
  */
 internal object PickPinSpots {
@@ -806,7 +810,7 @@ internal object PickPinSpots {
 /**
  * Where the pick-a-screen pin's two windows go, in pixels from the bottom and the pin's side (absolute gravity),
  * inside the safe area: the pin 16 dp from the side at the spot's height (96 dp up by default, clear of an 80 dp
- * bottom navigation bar, as frame 3 draws it), and the hint 6 dp above the pin, its edge on the pin's. Pure, for the
+ * bottom navigation bar), and the hint 6 dp above the pin, its edge on the pin's. Pure, for the
  * JVM tests.
  */
 internal class PickPinLayout(
@@ -862,7 +866,7 @@ internal class PickPinLayout(
         const val HINT_GAP_DP: Int = 6
         const val EDGE_DP: Float = 16f
 
-        /** Part F's bigger hint: 17 sp on 24 sp lines (was 14 on 20). */
+        /** The bigger hint: 17 sp on 24 sp lines (was 14 on 20). */
         const val HINT_TEXT_SP: Float = 17f
         const val HINT_LINE_SP: Float = 24f
 

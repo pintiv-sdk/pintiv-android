@@ -3,7 +3,7 @@ package dev.pintiv.feedback.core
 import kotlin.math.roundToLong
 
 /**
- * What a pin points at in the app's view tree (`PinAnchor` in pintiv's API, M2q2): the view ([target]), where in it
+ * What a pin points at in the app's view tree (`PinAnchor` in pintiv's API): the view ([target]), where in it
  * ([offsetX], [offsetY], 0 to 1 from its top-left corner) and, when it scrolls, its scroll container ([scroll]).
  * Identities and numbers only, never text, labels or values. Built by [AnchorCapture] at a pin's drop; read back from
  * `GET /v1/sdk/pins` to place pins again. pintiv's own, not for apps.
@@ -152,7 +152,7 @@ public object AnchorPaths {
     }
 }
 
-/** Where a pin goes when pin mode places it again (spec §13): in this order, the first that applies. */
+/** Where a pin goes when pin mode places it again: in this order, the first that applies. */
 @PintivDebugApi
 public sealed class PinPlacement {
     /** On screen, 0 to 1 across and down the screenshot. [step] is 1 (the target), 3 (the scroll offset) or 4 (x and y). */
@@ -210,7 +210,7 @@ public class ContainerLocation(
     public val screenHeightDp: Double,
 )
 
-/** The placement order (spec §13). Pure, for the JVM tests. */
+/** The placement order. Pure, for the JVM tests. */
 @PintivDebugApi
 public object AnchorPlacement {
     public fun place(x: Double, y: Double, anchor: PinAnchor?, lookup: AnchorLookup?): PinPlacement {

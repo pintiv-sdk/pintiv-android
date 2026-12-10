@@ -1,4 +1,4 @@
-@file:OptIn(dev.pintiv.feedback.core.PintivDebugApi::class)
+@file:OptIn(dev.pintiv.feedback.core.PintivDebugApi::class, dev.pintiv.feedback.net.PintivInternalApi::class)
 
 package dev.pintiv.feedback.ui
 
@@ -66,6 +66,8 @@ internal object FeedbackFlow {
 
     /** `Pintiv.reset()`: the kept draft goes, an open flow closes keeping nothing, and the network draft is forgotten. */
     fun onReset() {
+        // Nothing held or waiting is sent for the user before.
+        dropHeld()
         drafts.clear()
         PinsEnvironment.reset()
         // At once: the next user never sees the previous one's screen, not even while the app settles.
@@ -90,7 +92,8 @@ internal object FeedbackFlow {
         drafts.clear()
         // Another project or server (not the first configure): pins are asked for again, the filters start over.
         if (previous != null) PinsEnvironment.reset()
-        // An open flow belongs to the old project or server: it closes at once, and nothing of it is kept.
+        // An open flow belongs to the old project or server: it closes at once, and nothing of it is kept or sent.
+        dropHeld()
         session?.let { close(it, immediate = true) }
         // Nor are the sends the old server answered (a key it accepted is sent afresh to the new one).
         NetworkSender.forget()
@@ -137,7 +140,14 @@ internal object FeedbackFlow {
      * Feedback mode over [activity]. [entry]: the call that opened it (the `opened` event's `entry`). [from]: for
      * `pinHere(from)`, the app's button on screen (pin mode spreads from it, and the prompt points at it).
      */
-    fun open(activity: Activity, excluded: Boolean, screenId: String?, entry: OpenEntry = OpenEntry.OPEN, from: android.graphics.Rect? = null) {
+    fun open(
+        activity: Activity,
+        excluded: Boolean,
+        screenId: String?,
+        entry: OpenEntry = OpenEntry.OPEN,
+        from: android.graphics.Rect? = null,
+        spread: Boolean = entry == OpenEntry.PIN_HERE,
+    ) {
         if (session != null) {
             UiLog.d("open ignored: feedback is already open")
             return
@@ -145,11 +155,20 @@ internal object FeedbackFlow {
         if (activity.isFinishing || activity.isDestroyed) return
         val s = Session(activity)
         s.entry = entry
-        s.spreadFrom = if (entry == OpenEntry.PIN_HERE) from else null
+        s.spread = spread
+        s.spreadFrom = if (spread) from else null
         session = s
         s.send = SendController(mainScheduler, object : SendController.Listener {
             override fun onSendState(state: SendState) = safely("send state") { onSendState(s, state) }
         })
+        // Offline: the note above Send follows the network while the dock shows; saved reports send on opening.
+        val onNetwork = {
+            root(s)?.composerView?.setOffline(Connectivity.isOffline)
+            root(s)?.dock?.setOffline(Connectivity.isOffline) ?: Unit
+        }
+        s.connectivityListener = onNetwork
+        Connectivity.listeners.add(onNetwork)
+        Connectivity.start("composer")
         lockOrientation(s, activity)
         s.signedIn = try {
             signInClient.isSignedIn()
@@ -171,7 +190,10 @@ internal object FeedbackFlow {
                 }
             }
         }
-        host?.emit(PintivEvent.OPENED, dev.pintiv.feedback.PintivEventProperties(entry = entry.wire, haptics = Haptics.enabled))
+        host?.emit(
+            PintivEvent.OPENED,
+            dev.pintiv.feedback.PintivEventProperties(entry = entry.wire, haptics = Haptics.enabled, placementNamed = entry.placementNamed),
+        )
         // Pins: decided once per open, from the config and the install's level. The app's version is
         // read on the background thread, before anything pins does there.
         s.pinsSetup = PinsEnvironment.setup()
@@ -191,7 +213,7 @@ internal object FeedbackFlow {
         s.canvasOnScreen = activityBox(activity)
         s.captureFacts = captureFacts(activity)
         s.captureOrientation = activity.resources.configuration.orientation
-        // The view tree's identities and frames in the same frame as the capture (M2q2): one bounded walk.
+        // The view tree's identities and frames in the same frame as the capture: one bounded walk.
         s.anchors = dev.pintiv.feedback.core.AnchorCapture.snapshot(activity)
         PintivCapture.capture(activity) { result -> safely("capture result") { onCaptured(s, result, screenId) } }
     }
@@ -345,7 +367,7 @@ internal object FeedbackFlow {
         val theme = host?.theme ?: PintivTheme.DEFAULT
         try {
             // A framework theme, not the host activity's: the host's fonts and text styles never reach the overlay.
-            // In dark mode the comment sheet is dark too (round 3); the frozen screen keeps the app's theme.
+            // In dark mode the comment sheet is dark too; the frozen screen keeps the app's theme.
             val night = ChooserPalette.isNight(activity)
             val sheetTheme = SheetTheme.of(theme, night)
             val frameworkTheme = if (sheetTheme === SheetTheme.DARK) {
@@ -371,7 +393,9 @@ internal object FeedbackFlow {
             s.dialog = dialog
             dialog.show()
             countComposer(s)
-            // The frames show no reason for a missing screenshot; TalkBack users hear it.
+            // With no screenshot the dock opens on the keyboard at once (there's no pin to drop first).
+            if (s.stage == Stage.COMPOSING) root.post { safely("dock focus") { if (!s.closed) root.dock.focusField() } }
+            // The design shows no reason for a missing screenshot; TalkBack users hear it.
             when {
                 s.reasonAnnounced || s.mode != OverlayMode.TEXT_ONLY || s.draft?.hasScreenshot == true -> Unit
                 s.textOnlyReason == TextOnlyReason.EXCLUDED -> {
@@ -412,19 +436,22 @@ internal object FeedbackFlow {
         return true
     }
 
-    /** Similar feedback (§5), when `features.similar` is on for this install and the screen has a name. */
+    /** Similar feedback, when `features.similar` is on for this install and the screen has a name. */
     private fun startSimilar(s: Session) {
+        // The dock has no "Similar on this screen" section (the frames show none): nothing is asked for.
+        if (!SIMILAR_IN_DOCK) return
         if (s.similar != null || !s.features.isOn(Feature.SIMILAR)) return
         s.similar = SimilarController(mainScheduler, { FeaturesEnvironment.client }, { s.draft?.screenId }) { items ->
             if (s.closed) return@SimilarController
             root(s)?.composerView?.setSimilar(items, s.features.statuses)
+            s.draft?.let { d -> root(s)?.dock?.setSimilar(items, d.comment) }
             if (items.isNotEmpty()) host?.emit(PintivEvent.SIMILAR_SHOWN, dev.pintiv.feedback.PintivEventProperties(count = items.size))
         }
     }
 
     /** An upvote on a similar item: it's added, the sheet says so and the flow closes (nothing is kept or sent). */
     private fun upvoteSimilar(s: Session, item: SimilarEntry) {
-        if (s.closed || !M2sRules.canUpvote(s.stage, s.send?.state ?: SendState.IDLE, s.upvoting)) {
+        if (s.closed || !GestureRules.canUpvote(s.stage, s.send?.state ?: SendState.IDLE, s.upvoting)) {
             // Turned down: the buttons work again.
             root(s)?.composerView?.similar?.unlock()
             return
@@ -438,7 +465,7 @@ internal object FeedbackFlow {
                     root(s)?.composerView?.setUpvoting(false)
                     if (s.closed || session !== s) return@safely
                     // Only from the comment sheet with no send under way (iOS's rule): else the answer changes nothing.
-                    if (!M2sRules.upvoteAnswerCloses(answer is PinsAnswer.Ok, s.stage, s.send?.state ?: SendState.IDLE)) {
+                    if (!GestureRules.upvoteAnswerCloses(answer is PinsAnswer.Ok, s.stage, s.send?.state ?: SendState.IDLE)) {
                         root(s)?.composerView?.send?.isEnabled = s.draft?.comment?.isNotBlank() == true
                         // Failures stay quiet: the person can still send.
                         root(s)?.composerView?.similar?.unlock()
@@ -448,7 +475,8 @@ internal object FeedbackFlow {
                     s.similar?.close()
                     s.upvotedInstead = true
                     s.draft?.comment = ""
-                    drafts.clear()
+                    // Only this comment's own kept copy goes (one kept after a failed pin-mode upload stays).
+                    s.draft?.let { drafts.dropIfKey(it.idempotencyKey) }
                     root(s)?.hideKeyboard()
                     setStage(s, Stage.SUCCESS)
                     announce(s, root(s)?.context?.getString(R.string.pintiv_similar_upvoted))
@@ -482,11 +510,24 @@ internal object FeedbackFlow {
     /** The back gesture: it steps back one screen, and cancels from the first. Ignored while sending. */
     private fun onBack(s: Session) {
         if (s.closed) return
+        // "Send without the screenshot?" open: back keeps it (the default).
+        if (root(s)?.closeScreenshotConfirm() == true) {
+            host?.emit(PintivEvent.SCREENSHOT_REMOVE_CANCELLED, dev.pintiv.feedback.PintivEventProperties(via = "keep"))
+            return
+        }
+        // After sends in pin mode, with nothing new written, back ends it like Done (not "cancelled").
+        if (DockRules.backEndsLikeDone(s.stage, s.sent.count { !it.undone }, s.draft?.comment?.isNotBlank() == true)) {
+            close(s)
+            return
+        }
         // "Discard this feedback?" open: back keeps editing.
         if (root(s)?.closeDiscard() == true) return
-        // Lowered (part C): back brings the full sheet back first.
+        // Lowered: back brings the full sheet back first.
         if (s.lowered && s.stage == Stage.PINNED) return restore(s)
-        perform(s, FlowRules.onBack(s.stage, s.send?.state ?: SendState.IDLE, s.mode == OverlayMode.SCREENSHOT))
+        // With text typed, back asks first, as × does.
+        if (DockRules.backAsksFirst(s.stage, s.draft?.comment?.isNotBlank() == true)) return onCancelButton(s)
+        // The dock has no collapsed sheet: the keyboard's own back hides it, and back after that cancels.
+        perform(s, DockRules.onBack(FlowRules.onBack(s.stage, s.send?.state ?: SendState.IDLE, s.mode == OverlayMode.SCREENSHOT)))
     }
 
     private fun perform(s: Session, action: FlowAction) {
@@ -505,7 +546,7 @@ internal object FeedbackFlow {
         }
     }
 
-    /** Part C: the comment sheet lowers to its bar; the keyboard closes; the pin can move. */
+    /** The comment sheet lowers to its bar; the keyboard closes; the pin can move. */
     private fun lower(s: Session) {
         if (s.closed || s.lowered || s.mode != OverlayMode.SCREENSHOT || s.pins?.hasPin != true) return
         if (s.send?.isBusy == true || s.send?.state == SendState.FAILED) return
@@ -520,7 +561,7 @@ internal object FeedbackFlow {
     /** Debug API: [lower], as TalkBack's "Lower". */
     fun lowerForDebug(s: Session) = lower(s)
 
-    /** Part C: the full sheet comes back with everything kept (text, type, screenshot and updates choices). */
+    /** The full sheet comes back with everything kept (text, type, screenshot and updates choices). */
     private fun restore(s: Session) {
         if (s.closed || !s.lowered) return
         s.lowered = false
@@ -529,10 +570,16 @@ internal object FeedbackFlow {
     }
 
     /**
-     * The strip's × (part C): with something typed it asks "Discard this feedback?" first (Discard drops it: nothing is
+     * The strip's ×: with something typed it asks "Discard this feedback?" first (Discard drops it: nothing is
      * kept); with nothing typed it cancels as before.
      */
     private fun onCancelButton(s: Session) {
+        // A comment that couldn't go: × keeps it for the next open, as Close did.
+        if (s.send?.state == SendState.FAILED) return keepAndClose(s)
+        if (DockRules.backEndsLikeDone(s.stage, s.sent.count { !it.undone }, s.draft?.comment?.isNotBlank() == true)) {
+            close(s)
+            return
+        }
         val action = FlowRules.onCancelButton(s.stage)
         val typed = s.draft?.comment?.isNotBlank() == true
         // The question is already showing: nothing more (and nothing counted twice).
@@ -550,7 +597,7 @@ internal object FeedbackFlow {
         perform(s, action)
     }
 
-    /** Cancels: the flow closes, and a draft with a comment is kept for 24 hours (the owner's decision, Dec 5). */
+    /** Cancels: the flow closes, and a draft with a comment is kept for 24 hours. */
     fun cancel(s: Session) {
         if (s.closed) return
         host?.emit(PintivEvent.CANCELLED)
@@ -571,6 +618,8 @@ internal object FeedbackFlow {
         // Not while "Discard this feedback?" asks.
         if (root(s)?.isDiscardAsking == true) return
         val d = s.draft ?: return
+        // Pin mode: held behind the Sent toast (Undo stays on the device); text-only sends at once as before.
+        if (DockRules.holdsOnSend(s.mode == OverlayMode.SCREENSHOT && s.bitmap != null)) return holdAndKeepCommenting(s, retry)
         // An upvote instead is on its way: its answer decides first.
         if (s.upvoting) return
         val controller = s.send ?: return
@@ -583,7 +632,10 @@ internal object FeedbackFlow {
         val tracked = object : FeedbackSender {
             override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
                 current.send(submission) { outcome ->
-                    if (outcome.isSuccess) main.post { safely("sent draft") { drafts.dropIfKey(submission.idempotencyKey) } }
+                    // Sent, or saved on the device to send later: either way the kept draft goes.
+                    if (outcome.isSuccess || outcome == SendOutcome.SavedOffline) {
+                        main.post { safely("sent draft") { drafts.dropIfKey(submission.idempotencyKey) } }
+                    }
                     done(outcome)
                 }
             }
@@ -594,6 +646,7 @@ internal object FeedbackFlow {
         if (!started) return
         s.sendCountsItself = current.countsItsOwnEvents
         host?.emit(if (retry) PintivEvent.TRY_AGAIN_TAPPED else PintivEvent.SEND_TAPPED)
+        if (!retry) emitCommentSent(s, d)
     }
 
     private fun onSendState(s: Session, state: SendState) {
@@ -605,7 +658,8 @@ internal object FeedbackFlow {
             SendState.SENT -> {
                 // The real network counts "submitted" itself (even for a send that ends after the flow closed).
                 if (!s.sendCountsItself) host?.emit(PintivEvent.SUBMITTED)
-                drafts.clear()
+                // Only this comment's own kept copy goes (one kept after a failed pin-mode upload stays).
+                s.draft?.let { drafts.dropIfKey(it.idempotencyKey) }
                 // "Go to the screen": the hint hides after the first send in it.
                 EntryFlow.onFeedbackSent()
                 Haptics.sent(root)
@@ -615,6 +669,16 @@ internal object FeedbackFlow {
                 s.successClose = closeLater
                 main.postDelayed(closeLater, SendController.SUCCESS_CLOSE_MILLIS)
             }
+            SendState.SAVED -> {
+                // Offline: no connection, so the report was saved on the device: the sheet closes as after a send, and
+                // "Saved. Sends when you're back online." shows. It isn't "sent": "Go to the screen" doesn't count it.
+                // Only this comment's own kept copy goes (one kept after a failed pin-mode upload stays).
+                s.draft?.let { drafts.dropIfKey(it.idempotencyKey) }
+                Haptics.sent(root)
+                close(s)
+                OfflineOutbox.reportSaved()
+                return
+            }
             SendState.FAILED -> {
                 // The real network counts its own failures; one that never reached it is counted here.
                 if (!s.sendCountsItself || s.send?.lastOutcome == SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
@@ -623,6 +687,340 @@ internal object FeedbackFlow {
             SendState.IDLE -> Unit
         }
         root?.applyStage()
+    }
+
+    // ---- Images ----
+
+    /** The Photo Picker for the images still allowed; what comes back is added to the draft it was opened for. */
+    private fun pickImages(s: Session) {
+        val d = s.draft ?: return
+        val activity = s.activity ?: return
+        if (s.closed || s.send?.isBusy == true) return
+        val room = ImageRules.remaining(d.images.size)
+        if (room <= 0) {
+            host?.emit(PintivEvent.IMAGE_LIMIT_REACHED)
+            return
+        }
+        root(s)?.hideKeyboard()
+        ImagePicker.launch(activity, room) { picked ->
+            safely("images picked") {
+                if (s.closed || session !== s || s.draft !== d) {
+                    UiLog.d("images dropped: the comment they were picked for is gone")
+                    picked.forEach { it.thumbnail?.recycle() }
+                    return@safely
+                }
+                val added = d.addImages(picked)
+                picked.drop(added).forEach { it.thumbnail?.recycle() }
+                if (picked.size > added) host?.emit(PintivEvent.IMAGE_LIMIT_REACHED)
+                if (added > 0) {
+                    host?.emit(PintivEvent.IMAGE_ATTACHED, dev.pintiv.feedback.PintivEventProperties(source = "picker", count = added))
+                    s.send?.clearFailure()
+                    announce(s, root(s)?.context?.getString(R.string.pintiv_images_added_spoken, d.images.size, ImageRules.MAX_IMAGES))
+                }
+                if (DockRules.dockVisible(s.stage)) {
+                    // Images picked from the pinned dock reopen the comment field, as a tap on it does: before Android 9
+                    // the field can still hold the focus, so its focus change wouldn't.
+                    if (s.stage == Stage.PINNED && !s.lowered) setStage(s, Stage.COMPOSING) else root(s)?.applyStage(animate = false)
+                    root(s)?.dock?.focusField()
+                }
+            }
+        }
+    }
+
+    /** Remove anyway: the screenshot goes (the comment, images and type stay), and the comment goes on text-only. */
+    private fun removeScreenshotNow(s: Session) {
+        if (s.closed || s.draft?.hasScreenshot != true) return
+        host?.emit(PintivEvent.SCREENSHOT_REMOVED)
+        s.screenshotRemovedByPerson = true
+        s.review.leave(s.draft, keep = false)
+        // Any comment still held behind the toast goes now: it was written on this screenshot.
+        s.held?.let { releaseHeld(it) }
+        dropScreenshot(s)
+        s.drawingFromDock = false
+        s.textOnlyReason = TextOnlyReason.USER_CHOSE
+        s.stage = Stage.COMPOSING
+        root(s)?.render()
+        root(s)?.let { r ->
+            r.post {
+                @Suppress("DEPRECATION")
+                r.announceForAccessibility(r.context.getString(R.string.pintiv_screenshot_removed))
+                safely("dock focus") { r.dock.focusField() }
+            }
+        }
+    }
+
+    // ---- Keep commenting: the held upload, Undo, Done ----
+
+    /** The dock's Similar line (one line above the field, from 12 characters, once there's a match). */
+    private const val SIMILAR_IN_DOCK = true
+
+    /** Debug builds' device tests only (PintivDebug.setHoldMillis): another hold; null: the real one. */
+    @Volatile
+    var holdForTests: Long? = null
+
+    /** Held comments released and waiting to upload, oldest first; [inFlight] is the one uploading. One at a time. */
+    private val queue = ArrayDeque<SentComment>()
+    private var inFlight: SentComment? = null
+
+
+    /**
+     * Send in pin mode: the dock closes, the comment's pin stays (yours), and it's held for [hold] ms behind
+     * the Sent toast: Undo puts it back and nothing is sent. Meanwhile the next comment can start on the same frozen
+     * screen (a new draft with the person's hidden areas and drawing kept); its pin releases the held one at once.
+     */
+    private fun holdAndKeepCommenting(s: Session, retry: Boolean) {
+        val d = s.draft ?: return
+        if (d.comment.isBlank() || s.upvoting || root(s)?.isDiscardAsking == true) return
+        val root = root(s)
+        host?.emit(if (retry) PintivEvent.TRY_AGAIN_TAPPED else PintivEvent.SEND_TAPPED)
+        // Counted once per comment: a Try again isn't another one.
+        if (!retry) emitCommentSent(s, d)
+        // A comment still held from before goes now (only one waits behind the toast).
+        s.held?.let { releaseHeld(it) }
+        val sent = SentComment(d.pin, d)
+        sent.owner = java.lang.ref.WeakReference(s)
+        DockRules.remember(s.sent, sent)
+        s.held = sent
+        // Only this comment's own kept copy goes (one kept after a failed upload stays for the next open).
+        drafts.dropIfKey(d.idempotencyKey)
+        EntryFlow.onFeedbackSent()
+        Haptics.sent(root)
+        s.draft = nextDraft(d)
+        s.send = newController(s)
+        s.screenshotRemovedByPerson = false
+        s.stage = Stage.PLACING
+        root?.hideKeyboard()
+        root?.clearPinForNext()
+        root?.refreshSentMarkers()
+        root?.applyStage()
+        val hold = when {
+            retry -> 0L
+            else -> holdForTests ?: DockRules.holdMillis(root?.context?.let { accessibilityOn(it) } == true)
+        }
+        if (hold <= 0L) {
+            releaseHeld(sent)
+            showNote(s, R.string.pintiv_toast_sent)
+        } else {
+            val r = Runnable { safely("hold ended") { releaseHeld(sent) } }
+            sent.release = r
+            main.postDelayed(r, hold)
+            // Offline: the toast says it's saved (it will be, once the hold ends), with Undo as ever.
+            showSentToast(s, withUndo = true, millis = hold, textRes = if (Connectivity.isOffline) R.string.pintiv_toast_saved_offline else R.string.pintiv_toast_sent)
+        }
+        announce(s, root?.context?.getString(if (Connectivity.isOffline) R.string.pintiv_toast_saved_offline else R.string.pintiv_toast_sent_spoken))
+    }
+
+    private fun newController(s: Session) = SendController(mainScheduler, object : SendController.Listener {
+        override fun onSendState(state: SendState) = safely("send state") { onSendState(s, state) }
+    })
+
+    /** `commentSent`: counts and fixed words only (the length's bucket, never the text). */
+    private fun emitCommentSent(s: Session, d: Draft) {
+        host?.emit(
+            PintivEvent.COMMENT_SENT,
+            dev.pintiv.feedback.PintivEventProperties(
+                charsBucket = DockRules.charsBucket(d.comment.codePointCount(0, d.comment.length)),
+                screenshot = DockRules.screenshotProp(d.hasScreenshot, s.screenshotRemovedByPerson),
+                imagesCount = d.images.size,
+                drew = d.drawing.marks.isNotEmpty() || d.drawing.hides.isNotEmpty(),
+                updates = d.wantsUpdates,
+            ),
+        )
+    }
+
+    /** Ends [sent]'s hold: it queues to upload (now, when nothing else is uploading). */
+    private fun releaseHeld(sent: SentComment) {
+        if (sent.state != HoldState.HOLDING) return
+        sent.release?.let { main.removeCallbacks(it) }
+        sent.release = null
+        sent.state = HoldState.QUEUED
+        sent.owner?.get()?.let { s -> if (s.held === sent) s.held = null }
+        queue.addLast(sent)
+        pump()
+    }
+
+    /** The uploading comment's send state, or null when none uploads (debug API). */
+    val uploadingState: SendState? get() = inFlight?.controller?.state
+
+    /** Held, queued or uploading comments (debug API). */
+    val pendingUploads: Int get() = queue.size + (if (inFlight != null) 1 else 0) + (if (session?.held != null) 1 else 0)
+
+    /** Every held comment uploads now (the app went to the background). */
+    fun releaseHeldNow() {
+        session?.held?.let { releaseHeld(it) }
+    }
+
+    /** `reset()` or another key or host: nothing held or queued is sent (it belonged to the user or server before). */
+    private fun dropHeld() {
+        session?.held?.let { h ->
+            h.release?.let { main.removeCallbacks(it) }
+            h.release = null
+            h.state = HoldState.UNDONE
+            h.draft = null
+        }
+        session?.held = null
+        for (q in queue) {
+            q.state = HoldState.UNDONE
+            q.draft = null
+        }
+        queue.clear()
+        // The one uploading: its answer changes nothing, and it's never kept for whoever comes next.
+        inFlight?.let { f ->
+            f.controller?.abandon()
+            f.state = HoldState.UNDONE
+            f.draft = null
+        }
+        inFlight = null
+    }
+
+    /** Starts the next queued upload when none is under way. */
+    private fun pump() {
+        if (inFlight != null) return
+        while (true) {
+            val next = queue.removeFirstOrNull() ?: return
+            val d = next.draft ?: continue
+            inFlight = next
+            next.state = HoldState.SENDING
+            val c = SendController(mainScheduler, object : SendController.Listener {
+                override fun onSendState(state: SendState) = safely("held send state") { onHeldState(next, state) }
+            })
+            next.controller = c
+            val current = sender
+            next.countsItself = current.countsItsOwnEvents
+            val started = c.send(d.comment, tracked(current)) { done ->
+                SubmissionBuilder.prepare(d, AndroidImageCodec, { decoder().post(it) }, { main.post(it) }, done)
+            }
+            if (started) return
+            inFlight = null
+            next.state = HoldState.FAILED
+            heldFailed(next)
+        }
+    }
+
+    /** [current] with the kept draft dropped once a send went out (so a kept draft is never sent twice). */
+    private fun tracked(current: FeedbackSender) = object : FeedbackSender {
+        override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
+            current.send(submission) { outcome ->
+                if (outcome.isSuccess || outcome == SendOutcome.SavedOffline) {
+                    main.post { safely("sent draft") { drafts.dropIfKey(submission.idempotencyKey) } }
+                }
+                done(outcome)
+            }
+        }
+    }
+
+    private fun onHeldState(sent: SentComment, state: SendState) {
+        // Dropped (a reset, another key or host): nothing more of it.
+        if (sent.state == HoldState.UNDONE) return
+        when (state) {
+            SendState.IDLE, SendState.SENDING, SendState.STILL_SENDING -> return
+            SendState.SENT -> {
+                sent.state = HoldState.SENT
+                if (!sent.countsItself) host?.emit(PintivEvent.SUBMITTED)
+                sent.draft = null
+            }
+            SendState.SAVED -> {
+                // No connection: saved on the device (images too), it sends itself when the connection is back.
+                sent.state = HoldState.SAVED
+                sent.draft = null
+                val s = sent.owner?.get()
+                if (s != null && !s.closed && session === s) showNote(s, R.string.pintiv_toast_saved_offline) else OfflineOutbox.reportSaved()
+            }
+            SendState.FAILED -> {
+                sent.state = HoldState.FAILED
+                if (!sent.countsItself || sent.controller?.lastOutcome == SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
+                heldFailed(sent)
+            }
+        }
+        if (inFlight === sent) inFlight = null
+        pump()
+    }
+
+    /**
+     * A held comment that couldn't go: back into its dock, its pin where it was, with the failure and Try again, when
+     * the person hasn't started another; else kept (in memory, 24 hours) for the next time feedback opens.
+     */
+    private fun heldFailed(sent: SentComment) {
+        val d = sent.draft ?: return
+        val s = sent.owner?.get()
+        Haptics.failed(s?.let { root(it) })
+        if (s != null && !s.closed && session === s && s.stage == Stage.PLACING && s.pins?.hasPin != true && s.draft?.comment.isNullOrBlank()) {
+            putBack(s, sent, d)
+            // Its own controller from now on (the session's listener), showing the failure: a Try again, in pin mode
+            // or text-only, reports its result in the dock.
+            s.send = newController(s).also { it.showFailedQuietly() }
+            root(s)?.applyStage()
+            announce(s, root(s)?.context?.getString(R.string.pintiv_error_send))
+        } else {
+            drafts.keep(d)
+            s?.let { if (!it.closed && session === it) showNote(it, R.string.pintiv_toast_kept) }
+        }
+        sent.draft = null
+    }
+
+    /** [sent] back in [s]'s dock: its text, type, pin, images and drawing; its "you" pin goes. */
+    private fun putBack(s: Session, sent: SentComment, d: Draft) {
+        s.draft = d
+        if (s.held === sent) s.held = null
+        // Its "you" pin goes: it's being written again, not sent.
+        s.sent.remove(sent)
+        root(s)?.hideToast()
+        s.toastHide?.let { main.removeCallbacks(it) }
+        sent.pin?.let { p -> root(s)?.restorePin(p) }
+        root(s)?.refreshSentMarkers()
+        setStage(s, Stage.COMPOSING)
+        root(s)?.dock?.focusField()
+    }
+
+    /** The next comment's draft: the same screenshot, masks, drawing and updates choice; no text, no pin. */
+    private fun nextDraft(d: Draft): Draft = Draft(
+        d.screenshotJpeg, d.imageWidth, d.imageHeight, d.appMasks, d.screenId, scope = d.scope, capture = d.capture,
+    ).also { n ->
+        n.replaceMasks(d.customerMasks)
+        n.drawing = d.drawing
+        n.wantsUpdates = d.wantsUpdates
+    }
+
+    private fun showSentToast(s: Session, withUndo: Boolean, millis: Long, textRes: Int = R.string.pintiv_toast_sent) {
+        val root = root(s) ?: return
+        root.showToast(textRes, withUndo)
+        s.toastHide?.let { main.removeCallbacks(it) }
+        val hide = Runnable { safely("toast hide") { if (!s.closed) root(s)?.hideToast() } }
+        s.toastHide = hide
+        main.postDelayed(hide, millis)
+    }
+
+    /** A toast without Undo ("Saved…", "Kept…"). */
+    private fun showNote(s: Session, textRes: Int) {
+        showSentToast(s, withUndo = false, millis = DockRules.NOTE_MILLIS, textRes = textRes)
+        announce(s, root(s)?.context?.getString(textRes))
+    }
+
+    /** A screen reader (TalkBack: touch exploration) is on; any accessibility service alone isn't. */
+    private fun accessibilityOn(ctx: android.content.Context): Boolean = try {
+        (ctx.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager)?.isTouchExplorationEnabled == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Undo (during the hold): nothing was uploaded, so nothing is sent; the comment comes back into the dock with its
+     * pin, images and drawing.
+     */
+    private fun undo(s: Session) {
+        val sent = s.held
+        if (!DockRules.canUndo(sent) || sent == null) return
+        val d = sent.draft ?: return
+        sent.release?.let { main.removeCallbacks(it) }
+        sent.release = null
+        sent.state = HoldState.UNDONE
+        sent.draft = null
+        s.sent.remove(sent)
+        host?.emit(PintivEvent.COMMENT_UNDONE)
+        // The next comment hadn't started (its pin would have released this one): its empty draft goes.
+        putBack(s, sent, d)
+        s.send = newController(s)
+        announce(s, root(s)?.context?.getString(R.string.pintiv_toast_undone_spoken))
     }
 
     private fun announce(s: Session, text: String?) {
@@ -706,12 +1104,23 @@ internal object FeedbackFlow {
 
         override fun onPinPlaced() {
             host?.emit(PintivEvent.PIN_PLACED)
-            if (s.stage == Stage.PLACING) setStage(s, Stage.PINNED)
+            // A tap drops the pin and the field rides up on the keyboard at once. A comment still held
+            // behind the toast goes now.
+            if (s.stage == Stage.PLACING) {
+                s.held?.let { releaseHeld(it) }
+                setStage(s, Stage.COMPOSING)
+                host?.emit(PintivEvent.COMMENT_FIELD_OPENED)
+                root(s)?.dock?.focusField()
+            }
         }
 
         override fun onPinRemoved() {
             s.lowered = false
-            if (s.stage == Stage.PINNED) setStage(s, Stage.PLACING)
+            // With nothing typed, the dock goes with its pin (the next tap drops a new one and opens it again).
+            if (s.stage == Stage.PINNED || (s.stage == Stage.COMPOSING && s.draft?.comment.isNullOrBlank() && s.draft?.images.isNullOrEmpty())) {
+                root(s)?.hideKeyboard()
+                setStage(s, Stage.PLACING)
+            }
         }
 
         override fun onCollapse() {
@@ -748,9 +1157,18 @@ internal object FeedbackFlow {
         override fun onCommentChanged(text: String) {
             val d = s.draft ?: return
             d.comment = text.take(Draft.MAX_COMMENT_CHARS)
-            // The tour's T3: typing is its step.
+            // The tour's comment-box tip: typing is its step.
             root(s)?.onCommentTyped(text)
             s.similar?.onTextChanged(d.comment)
+            root(s)?.dock?.send?.isEnabled = DockRules.sendEnabled(d.comment, s.send?.isBusy == true, s.upvoting)
+            root(s)?.dock?.setSimilar(s.similar?.items.orEmpty(), d.comment)
+            // The chips come in with the first character (and go with the last).
+            // ... and taps on the screen stop moving the pin.
+            val blank = d.comment.isBlank()
+            root(s)?.let { r ->
+                if (DockRules.chipsVisible(d.comment, d.images.size) != r.dock.chipsShown || blank != s.commentWasBlank) r.applyStage(animate = false)
+            }
+            s.commentWasBlank = blank
             val composer = root(s)?.composerView ?: return
             composer.send.isEnabled = d.comment.isNotBlank() && !s.upvoting
             composer.tryAgain.isEnabled = d.comment.isNotBlank() && !s.upvoting
@@ -772,12 +1190,90 @@ internal object FeedbackFlow {
         }
 
         override fun onUpdates() = openSignIn(s)
+
+        /** The Screenshot chip opens the screenshot's review (Hide, Draw, Remove), as on the web and iOS. */
+        override fun onScreenshotChip() {
+            val d = s.draft ?: return
+            if (s.send?.isBusy == true || !d.hasScreenshot || s.bitmap == null) return
+            host?.emit(PintivEvent.SCREENSHOT_REVIEWED)
+            onReview()
+        }
+
+        override fun onScreenshotChoice(choice: ScreenshotChoice) {
+            DockRules.cancelledVia(choice)?.let { via ->
+                host?.emit(PintivEvent.SCREENSHOT_REMOVE_CANCELLED, dev.pintiv.feedback.PintivEventProperties(via = via))
+            }
+            when (choice) {
+                ScreenshotChoice.REMOVE -> removeScreenshotNow(s)
+                // In the review already: its Hide tool is right there. From elsewhere, the review opens.
+                ScreenshotChoice.HIDE_PART -> if (s.stage != Stage.REVIEW) onReview()
+                ScreenshotChoice.KEEP -> if (s.stage == Stage.COMPOSING) root(s)?.dock?.focusField()
+            }
+        }
+
+        override fun onImagesChip() = pickImages(s)
+
+        override fun onRemoveImage(index: Int) {
+            val d = s.draft ?: return
+            if (s.send?.isBusy == true) return
+            val gone = d.removeImage(index) ?: return
+            gone.thumbnail?.recycle()
+            host?.emit(PintivEvent.IMAGE_REMOVED)
+            s.send?.clearFailure()
+            root(s)?.applyStage(animate = false)
+            announce(s, root(s)?.context?.getString(R.string.pintiv_images_added_spoken, d.images.size, ImageRules.MAX_IMAGES))
+        }
+
+        override fun onUndo() = undo(s)
+        override fun onToastDismissed() {
+            s.toastHide?.let { main.removeCallbacks(it) }
+            s.toastHide = null
+            root(s)?.hideToast()
+            // ✕ on the Sent toast: the held comment goes now.
+            s.held?.let { releaseHeld(it) }
+        }
+
+        override fun onDoneCommenting() {
+            if (s.closed || s.send?.isBusy == true) return
+            close(s)
+        }
         override fun onSimilarUpvote(item: SimilarEntry) = upvoteSimilar(s, item)
         override fun drawingOn(): Boolean = s.mode == OverlayMode.SCREENSHOT && s.features.isOn(Feature.DRAWING)
 
         override fun onDrawingNext() {
+            // From the dock's Draw chip: the tools fold and the comment comes back on the keyboard.
+            if (s.drawingFromDock) {
+                s.drawingFromDock = false
+                root(s)?.drawingLayer?.setOpen(false)
+                setStage(s, Stage.COMPOSING)
+                root(s)?.dock?.focusField()
+                return
+            }
             if (s.stage != Stage.PLACING || s.send?.isBusy == true) return
-            setStage(s, Stage.PINNED)
+            // Drawing first (the pencil, before a pin): Next opens the comment field on the keyboard.
+            setStage(s, Stage.COMPOSING)
+            host?.emit(PintivEvent.COMMENT_FIELD_OPENED)
+            root(s)?.dock?.focusField()
+        }
+
+        override fun onToolboxClosed() {
+            // The tools' own × while drawing from the dock: back to the comment, as Next does.
+            if (s.drawingFromDock) onDrawingNext()
+        }
+
+        override fun onDrawChip() {
+            val r = root(s) ?: return
+            if (s.send?.isBusy == true || r.drawingLayer == null || s.draft?.hasScreenshot != true) return
+            r.hideKeyboard()
+            s.drawingFromDock = true
+            r.drawingLayer?.setOpen(true)
+            r.applyStage(animate = false)
+        }
+
+        override fun yourInitial(): String? = try {
+            dev.pintiv.feedback.net.PintivNetwork.identityInitial()
+        } catch (_: Throwable) {
+            null
         }
 
         override fun onDragToScroll(at: android.graphics.PointF?): Boolean = leaveToScroll(s, at)
@@ -812,19 +1308,12 @@ internal object FeedbackFlow {
             onRemoveScreenshot()
         }
 
+        /** Remove (the review's, or the old thumbnail's) asks first: "Send without the screenshot?", Keep it the default. */
         override fun onRemoveScreenshot() {
-            host?.emit(PintivEvent.SCREENSHOT_REMOVED)
-            s.review.leave(s.draft, keep = false)
-            dropScreenshot(s)
-            s.textOnlyReason = TextOnlyReason.USER_CHOSE
-            s.stage = Stage.COMPOSING
-            root(s)?.render()
-            root(s)?.let { r ->
-                r.post {
-                    @Suppress("DEPRECATION")
-                    r.announceForAccessibility(r.context.getString(R.string.pintiv_screenshot_removed))
-                }
-            }
+            val d = s.draft ?: return
+            if (s.send?.isBusy == true || !d.hasScreenshot) return
+            host?.emit(PintivEvent.SCREENSHOT_REMOVE_ASKED)
+            root(s)?.askScreenshot(DockRules.hidePartOffered(d.hasScreenshot, s.bitmap != null))
         }
 
         // Sign-in
@@ -891,6 +1380,8 @@ internal object FeedbackFlow {
      */
     fun close(s: Session, immediate: Boolean = false) {
         if (s.closed) return
+        // A comment still held behind the Sent toast goes now (Done, ×, back, another screen): it keeps uploading.
+        s.held?.let { releaseHeld(it) }
         s.closed = true
         if (session === s) session = null
         if (s.browserSignIn) {
@@ -899,10 +1390,15 @@ internal object FeedbackFlow {
             safely("cancel sign-in") { signInClient.cancel() }
         }
         s.send?.abandon()
+        s.connectivityListener?.let { Connectivity.listeners.remove(it) }
+        s.connectivityListener = null
+        Connectivity.stop("composer")
         s.similar?.close()
         s.similar = null
         s.successClose?.let { main.removeCallbacks(it) }
         s.successClose = null
+        s.toastHide?.let { main.removeCallbacks(it) }
+        s.toastHide = null
         val d = s.dialog
         s.dialog = null
         val removeOverlay = {
@@ -931,6 +1427,9 @@ internal object FeedbackFlow {
         s.pins = null
         s.draft = null
         s.anchors = null
+        // The flow ends here, after its last event: what follows (the pick-screen pin coming back, a tour tip) isn't
+        // part of it. Its usage events are sent now.
+        safely("usage") { UsageAnalytics.flowClosed(s) }
         host?.onFlowClosed()
     }
 

@@ -23,7 +23,7 @@ import android.view.animation.LinearInterpolator
 import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
-/** The design's icons (Material Symbols, from the frames' SVGs), as path data in their own units. */
+/** The design's icons (Material Symbols, from the design's SVGs), as path data in their own units. */
 internal enum class Icon(val w: Float, val h: Float, val d: String) {
     /** Material's filter_list: three lines, each shorter than the last. */
     FILTER(18f, 12f, "M7 12H11V10H7V12ZM0 0V2H18V0H0ZM3 7H15V5H3V7Z"),
@@ -42,6 +42,30 @@ internal enum class Icon(val w: Float, val h: Float, val d: String) {
         "13.95 39.6167 13.15 38.85C12.3833 38.05 12 37.1 12 36H20C20 37.1 19.6 38.05 18.8 38.85C18.0333 39.6167 17.1 40 16 40ZM8 " +
         "30H24V16C24 13.8 23.2167 11.9167 21.65 10.35C20.0833 8.78333 18.2 8 16 8C13.8 8 11.9167 8.78333 10.35 10.35C8.78333 " +
         "11.9167 8 13.8 8 16V30Z"),
+    /** Material's attach_file (the dock's Images chip). */
+    ATTACH(24f, 24f, "M16.5 6V17.5C16.5 19.71 14.71 21.5 12.5 21.5C10.29 21.5 8.5 19.71 8.5 17.5V5C8.5 3.62 9.62 2.5 11 2.5C12.38 " +
+        "2.5 13.5 3.62 13.5 5V15.5C13.5 16.05 13.05 16.5 12.5 16.5C11.95 16.5 11.5 16.05 11.5 15.5V6H10V15.5C10 16.88 11.12 18 12.5 " +
+        "18C13.88 18 15 16.88 15 15.5V5C15 2.79 13.21 1 11 1C8.79 1 7 2.79 7 5V17.5C7 20.54 9.46 23 12.5 23C15.54 23 18 20.54 18 " +
+        "17.5V6H16.5Z"),
+    /** Material's edit (the dock's Draw chip). */
+    EDIT(18f, 18f, "M0 14.25V18H3.75L14.81 6.94L11.06 3.19L0 14.25ZM17.71 4.04C18.1 3.65 18.1 3.02 17.71 2.63L15.37 0.29C14.98 -0.1 " +
+        "14.35 -0.1 13.96 0.29L12.13 2.12L15.88 5.87L17.71 4.04Z"),
+    /** A person (your pin when you're not identified). */
+    PERSON(16f, 16f, "M8 8C10.21 8 12 6.21 12 4C12 1.79 10.21 0 8 0C5.79 0 4 1.79 4 4C4 6.21 5.79 8 8 8ZM8 10C5.33 10 0 11.34 0 14V16H16V14C16 " +
+        "11.34 10.67 10 8 10Z"),
+    /** A plus (add an image). */
+    PLUS(14f, 14f, "M6 14V8H0V6H6V0H8V6H14V8H8V14H6Z"),
+    /** Material's image (the dock's Screenshot chip). */
+    IMAGE(18f, 18f, "M16 0H2C0.9 0 0 0.9 0 2V16C0 17.1 0.9 18 2 18H16C17.1 18 18 17.1 18 16V2C18 0.9 17.1 0 16 0ZM16 16H2V2H16V16ZM10.96 " +
+        "9.29L8.21 12.83L6.25 10.47L3.5 14H14.5L10.96 9.29Z"),
+    /** Material's cloud_off (offline). */
+    CLOUD_OFF(24f, 24f, "M19.35 10.04C18.67 6.59 15.64 4 12 4C10.52 4 9.15 4.43 7.99 5.17L9.45 6.63C10.21 6.23 11.08 6 12 6C15.04 6 " +
+        "17.5 8.46 17.5 11.5L17.5 12L19 12C20.66 12 22 13.34 22 15C22 16.13 21.36 17.11 20.44 17.62L21.89 19.07C23.16 18.16 24 16.68 " +
+        "24 15C24 12.36 21.95 10.22 19.35 10.04ZM3 5.27L5.75 8.01C2.56 8.15 0 10.77 0 14C0 17.31 2.69 20 6 20L17.73 20L19.73 22L21 " +
+        "20.73L4.27 4L3 5.27ZM7.73 10L15.73 18L6 18C3.79 18 2 16.21 2 14C2 11.79 3.79 10 6 10L7.73 10Z"),
+    /** Material's check_circle, its check cut out (sent). */
+    CHECK_CIRCLE(20f, 20f, "M10 0C4.48 0 0 4.48 0 10C0 15.52 4.48 20 10 20C15.52 20 20 15.52 20 10C20 4.48 15.52 0 10 0ZM8 15L3 10L4.41 " +
+        "8.59L8 12.17L15.59 4.58L17 6L8 15Z"),
     ERROR(40f, 40f, "M20 30C20.5667 30 21.0417 29.8083 21.425 29.425C21.8083 29.0417 22 28.5667 22 28C22 27.4333 21.8083 26.9583 " +
         "21.425 26.575C21.0417 26.1917 20.5667 26 20 26C19.4333 26 18.9583 26.1917 18.575 26.575C18.1917 26.9583 18 27.4333 18 " +
         "28C18 28.5667 18.1917 29.0417 18.575 29.425C18.9583 29.8083 19.4333 30 20 30ZM18 22H22V10H18V22ZM20 40C17.2333 40 " +
@@ -101,7 +125,7 @@ internal class IconDrawable(context: Context, icon: Icon, widthDp: Float, color:
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** Material 3 type roles used by the frames, in sp so they follow the system font size. */
+/** Material 3 type roles used by the design, in sp so they follow the system font size. */
 internal enum class Type(val sp: Float, val medium: Boolean) {
     TITLE_LARGE(22f, false),
     HEADLINE_SMALL(24f, false),
@@ -197,7 +221,7 @@ internal class PintivButton(
         refreshEnabled()
     }
 
-    /** Disabled filled buttons: on-surface at 8% with text at 38%, as Material 3 and frame 3:3482 draw them. */
+    /** Disabled filled buttons: on-surface at 8% with text at 38%, as Material 3 draws them. */
     private fun refreshEnabled() {
         if (kind != ButtonKind.FILLED) {
             alpha = if (isEnabled) 1f else 0.38f

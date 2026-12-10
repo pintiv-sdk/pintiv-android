@@ -39,6 +39,14 @@ internal object AndroidMainThread : MainThread {
         } catch (_: Throwable) {
         }
     }
+
+    /** Runs [task] on the main thread after [delayMillis] (a timer: the task must be short). */
+    fun postDelayed(delayMillis: Long, task: Runnable) {
+        try {
+            handler.postDelayed(task, delayMillis.coerceAtLeast(0))
+        } catch (_: Throwable) {
+        }
+    }
 }
 
 /**
@@ -75,6 +83,60 @@ internal object NetExecutor : Scheduler {
             executor.schedule(guarded(task), delayMillis.coerceAtLeast(0), TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
             NetLog.d("executor refused a task")
+        }
+    }
+}
+
+/**
+ * The usage counts' own executor: one background thread, created on first use (never at configure) and gone after 15
+ * seconds idle, so a usage request (and its retry) never holds one of [NetExecutor]'s two threads from the config
+ * fetch, a submission or the outbox.
+ */
+internal object UsageExecutor : Scheduler {
+    private val executor by lazy {
+        ScheduledThreadPoolExecutor(1, ThreadFactory { r ->
+            Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Throwable) {
+                }
+                r.run()
+            }, "pintiv-usage").apply { isDaemon = true }
+        }).apply {
+            setKeepAliveTime(15, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
+        }
+    }
+
+    override fun execute(task: Runnable) {
+        schedule(0, task)
+    }
+
+    override fun schedule(delayMillis: Long, task: Runnable) {
+        try {
+            executor.schedule(guarded(task), delayMillis.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            NetLog.d("usage executor refused a task")
+        }
+    }
+}
+
+/** The network events' delivery on the main thread: whether the one being delivered now is stale. */
+internal object NetEvents {
+    /** True while a stale event (a retired core's, or a send's from before a reset) is being delivered. Main thread. */
+    @Volatile
+    var deliveringStale: Boolean = false
+        private set
+
+    inline fun deliver(stale: Boolean, block: () -> Unit) {
+        val before = deliveringStale
+        deliveringStale = stale
+        try {
+            block()
+        } finally {
+            deliveringStale = before
         }
     }
 }

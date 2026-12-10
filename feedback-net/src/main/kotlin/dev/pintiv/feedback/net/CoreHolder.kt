@@ -25,9 +25,12 @@ internal class CoreHolder {
         override: String?,
         debuggable: Boolean,
         build: (key: String, base: String, slot: StoreSlot) -> NetCore,
+        /** Runs before the core in use goes (another key or server, or none): what waits for it is dropped first. */
+        beforeSwitch: () -> Unit = {},
     ): NetCore? {
         try {
             if (!NetCore.isHeaderToken(projectKey)) {
+                if (core != null) beforeSwitch()
                 core?.retire()
                 core = null
                 NetLog.d("network off: the project key isn't a valid header value")
@@ -38,7 +41,9 @@ internal class CoreHolder {
             val baseKey = base ?: BaseUrls.OFF
             val existing = core
             if (existing != null && existing.matches(projectKey, baseKey)) return existing
-            // Another project or server: nothing of the old one (session, sign-in, draft, config) carries over.
+            // Another project or server: nothing of the old one (session, sign-in, draft, config, the usage events
+            // waiting) carries over.
+            if (existing != null) beforeSwitch()
             existing?.retire()
             core = null
             return build(projectKey, baseKey, BaseUrls.slot(baseKey)).also { core = it }

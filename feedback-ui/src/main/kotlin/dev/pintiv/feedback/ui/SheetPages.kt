@@ -16,7 +16,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
-/** The success sheet (frame 5:699): a check in a tonal circle, the thanks and a line under it. */
+/** The success sheet: a check in a tonal circle, the thanks and a line under it. */
 @SuppressLint("ViewConstructor")
 internal class SuccessView(
     context: Context,
@@ -52,8 +52,8 @@ internal class SuccessView(
 }
 
 /**
- * The sign-in sheet for updates (frame 8:770): Google, "or", the email field, "Email me a code", "Not now" and the
- * footer; then the code step in the same style (not drawn in the frames). The methods come from the config's
+ * The sign-in sheet for updates: Google, "or", the email field, "Email me a code", "Not now" and the
+ * footer; then the code step in the same style (not drawn in the design). The methods come from the config's
  * `signIn.methods`; Apple is never shown on Android.
  */
 @SuppressLint("ViewConstructor")
@@ -232,7 +232,7 @@ internal class SignInView(
         field.setAccessibilityDelegate(object : AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)
-                info.hintText = fieldLabel.text
+                AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text, fieldLabel.text)
             }
         })
         refreshPrimary()

@@ -39,8 +39,8 @@ import dev.pintiv.feedback.net.SdkEntry
 import kotlin.math.abs
 
 /**
- * The chooser's and the pick-a-screen pin's colors. Light: the host's [PintivTheme] (the approved frames' values by
- * default). Dark (the system or app in night mode): pintiv's dark roles, the frames' layout with Material 3 dark tones of
+ * The chooser's and the pick-a-screen pin's colors. Light: the host's [PintivTheme] (the approved design's values by
+ * default). Dark (the system or app in night mode): pintiv's dark roles, the same layout with Material 3 dark tones of
  * pintiv's primary.
  */
 internal class ChooserPalette(
@@ -54,7 +54,7 @@ internal class ChooserPalette(
     val hint: Int,
     val onHint: Int,
     val ripple: Int,
-    /** An option row's fill and hairline border (frame 2 as updated Dec 6). */
+    /** An option row's fill and hairline border. */
     val row: Int,
     val rowBorder: Int,
     /** The highlighted (first capture) option: its fill, its icon tile and the pin on it. */
@@ -110,7 +110,7 @@ internal class ChooserPalette(
 }
 
 /**
- * The feedback chooser (frame 46:2213): a Material 3 bottom sheet over the app, in its own dialog window (excluded from
+ * The feedback chooser: a Material 3 bottom sheet over the app, in its own dialog window (excluded from
  * capture). A tap outside, swiping it down, Close and back all close it ([Listener.onDismissed], once). Each option
  * is one control for TalkBack; the text is in sp, and the sheet scrolls when the font is large. Main thread.
  */
@@ -120,7 +120,7 @@ internal class ChooserDialog(
     private val entry: SdkEntry,
     private val palette: ChooserPalette,
     private val listener: Listener,
-    /** The My feedback option (frame 6) and the "Powered by pintiv" footer. */
+    /** The My feedback option and the "Powered by pintiv" footer. */
     private val extras: Extras = Extras(),
 ) : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
     interface Listener {
@@ -156,7 +156,7 @@ internal class ChooserDialog(
     val root: ChooserRoot = ChooserRoot(activity, palette, ::cancelByUser)
     private val optionViews = ArrayList<View>()
 
-    /** The chosen option's icon on screen, when it was tapped (the pintiv pin's flight starts there, part F). */
+    /** The chosen option's icon on screen, when it was tapped (the pintiv pin's flight starts there). */
     private var chosenIcon: android.graphics.RectF? = null
     private val iconViews = HashMap<View, View>()
 
@@ -243,7 +243,7 @@ internal class ChooserDialog(
         val sheet = root.content
         sheet.addView(TextView(ctx).apply {
             text = entry.title ?: ctx.getString(R.string.pintiv_chooser_title)
-            // Larger and medium weight (frame 2, updated Dec 6).
+            // Larger and medium weight.
             style(Type.HEADLINE_SMALL, palette.onSurface)
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
             if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
@@ -253,7 +253,7 @@ internal class ChooserDialog(
             style(Type.BODY_MEDIUM, palette.onSurfaceVariant)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(20) })
         val highlighted = ChooserRules.highlightedIndex(entry.options)
-        // My feedback goes before the first link (frame 6: Point out something, My feedback, Explore ideas).
+        // My feedback goes before the first link (Point out something, My feedback, Explore ideas).
         val myAt = if (extras.myFeedback) ChooserRules.myFeedbackIndex(entry.options) else -1
         var shown = 0
         entry.options.forEachIndexed { i, option ->
@@ -319,7 +319,7 @@ internal class ChooserDialog(
 
     private var poweredByView: View? = null
 
-    /** The My feedback row (frame 6): the person icon, title and subtitle, the new-reply pill and ›. */
+    /** The My feedback row: the person icon, title and subtitle, the new-reply pill and ›. */
     private fun myFeedbackRow(ctx: Context): View {
         val title = ctx.getString(R.string.pintiv_my_feedback_title)
         val subtitle = ctx.getString(R.string.pintiv_my_feedback_subtitle)
@@ -351,7 +351,7 @@ internal class ChooserDialog(
         texts.addView(TextView(ctx).apply { text = subtitle; style(Type.BODY_MEDIUM, palette.onSurfaceVariant) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(2) })
         row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        // Frame 6 (node 57:2452): a light lavender pill with pintiv-blue text (dark: the dark tones); no chevron.
+        // The new-reply pill: a light lavender pill with pintiv-blue text (dark: the dark tones); no chevron.
         val pill = TextView(ctx).apply {
             style(Type.LABEL_MEDIUM, palette.accent)
             background = rounded(palette.iconContainer, ctx.dpF(12f))
@@ -372,7 +372,7 @@ internal class ChooserDialog(
     }
 
     /**
-     * One option (frame 2, updated Dec 6): a white 16 dp card with a hairline border, the icon on a 12 dp rounded tile,
+     * One option: a white 16 dp card with a hairline border, the icon on a 12 dp rounded tile,
      * the title and subtitle, and › or ↗. The [highlighted] one (the first capture option) has a pintiv-tint fill, no
      * border, and a solid pintiv-blue tile with a white pin.
      */
@@ -635,7 +635,7 @@ internal object SheetDrag {
         released && offset > 0f && (offset > height / 4f || velocityY > flingVelocity)
 }
 
-/** pintiv's pin mark (frame 46:2288), 20 × 24 within a 24 dp box, in [color]. */
+/** pintiv's pin mark, 20 × 24 within a 24 dp box, in [color]. */
 internal class PinMarkDrawable(context: Context, color: Int) : Drawable() {
     private val size = context.dp(24)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color; style = Paint.Style.FILL }
@@ -673,7 +673,7 @@ internal class PinMarkDrawable(context: Context, color: Int) : Drawable() {
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** "Open externally" (frame 47:1929): an arrow to the top corner, stroked, 20 dp. Mirrored in right-to-left layouts. */
+/** "Open externally": an arrow to the top corner, stroked, 20 dp. Mirrored in right-to-left layouts. */
 internal class OpenExternallyDrawable(context: Context, color: Int) : Drawable() {
     private val size = context.dp(20)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -719,7 +719,7 @@ internal class OpenExternallyDrawable(context: Context, color: Int) : Drawable()
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** A lightbulb (the `ideas` icon, frame 2 as updated Dec 6), stroked in a 24 dp box, in [color]. */
+/** A lightbulb (the `ideas` icon), stroked in a 24 dp box, in [color]. */
 internal class LightbulbDrawable(context: Context, color: Int) : Drawable() {
     private val size = context.dp(24)
     private val unit = size / 24f

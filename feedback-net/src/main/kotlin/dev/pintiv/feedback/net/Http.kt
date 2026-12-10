@@ -17,6 +17,8 @@ internal class HttpRequest(
     val contentType: String? = null,
     /** The largest answer body read (a larger one fails as a network error). */
     val maxResponseBytes: Int = UrlConnectionTransport.MAX_RESPONSE_BYTES,
+    /** The connect and read timeouts, each (the config's request: its own 10-second bound). */
+    val timeoutMillis: Int = UrlConnectionTransport.TIMEOUT_MILLIS,
 )
 
 internal class HttpResponse(
@@ -56,8 +58,8 @@ internal object UrlConnectionTransport : HttpTransport {
             connection.useCaches = false
             connection.defaultUseCaches = false
             connection.instanceFollowRedirects = false
-            connection.connectTimeout = TIMEOUT_MILLIS
-            connection.readTimeout = TIMEOUT_MILLIS
+            connection.connectTimeout = request.timeoutMillis
+            connection.readTimeout = request.timeoutMillis
             connection.doInput = true
             for ((name, value) in request.headers) connection.setRequestProperty(name, value)
             val body = request.body

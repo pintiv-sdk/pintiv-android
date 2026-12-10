@@ -8,7 +8,7 @@ import dev.pintiv.feedback.net.AnnotationMark
 import kotlin.math.abs
 import kotlin.math.hypot
 
-// Pin mode's drawing tools (§4, frames 1a and 1b): the tools, the marks and their caps. Pure logic,
+// Pin mode's drawing tools: the tools, the marks and their caps. Pure logic,
 // unit-tested; DrawingLayer puts it on screen. Main thread.
 
 /** A drawing tool. [HIDE] is a redaction: painted into the screenshot's pixels, never sent as a mark. */
@@ -32,7 +32,7 @@ internal enum class DrawTool(val wire: String) {
     val isTwoPoint: Boolean get() = this == ARROW || this == BOX || this == HIDE
 }
 
-/** A mark's color (frame 1b): red, yellow, pintiv blue, white. */
+/** A mark's color: red, yellow, pintiv blue, white. */
 internal enum class DrawColor(val argb: Int) {
     RED(0xFFE5342B.toInt()), YELLOW(0xFFFFD23F.toInt()), BLUE(0xFF2504FD.toInt()), WHITE(0xFFFFFFFF.toInt());
 

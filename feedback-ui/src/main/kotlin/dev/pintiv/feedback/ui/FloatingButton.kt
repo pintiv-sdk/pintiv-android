@@ -37,6 +37,12 @@ internal object FloatingButton {
 
     val isShowing: Boolean get() = attached != null
 
+    /** The debug API: a tap on the button, as the person's would be. False when it isn't showing. */
+    fun performClickForDebug(): Boolean = attached?.root?.let { root ->
+        val child = if (root.childCount > 0) root.getChildAt(0) else root
+        child.performClick()
+    } ?: false
+
     private class Attached(val activity: WeakReference<Activity>, val wm: WindowManager, val root: FrameLayout, val lp: WindowManager.LayoutParams) {
         var animator: ValueAnimator? = null
     }
@@ -77,7 +83,7 @@ internal object FloatingButton {
     @SuppressLint("ClickableViewAccessibility")
     private fun attach(activity: Activity, decor: View, onClick: () -> Unit) {
         val ctx: Context = activity
-        // 52 × 56 dp with 16 dp corners, as frame 3:3383 draws it.
+        // 52 × 56 dp with 16 dp corners.
         val size = ctx.dp(56)
         val buttonWidth = ctx.dp(52)
         val pad = ctx.dp(12) // room for the shadow inside the window (it falls below the button)
@@ -197,7 +203,7 @@ internal object FloatingButton {
         }
     }
 
-    /** The button: a rounded square in the primary color with the pin glyph (component 2:104) in white. */
+    /** The button: a rounded square in the primary color with the pin glyph in white. */
     @SuppressLint("ViewConstructor")
     internal class ButtonView(context: Context, private val fillColor: Int, iconColor: Int, description: Int = R.string.pintiv_floating_button_description) : View(context) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = fillColor }

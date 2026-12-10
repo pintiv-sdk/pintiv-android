@@ -9,8 +9,9 @@ public enum class PintivEvent(
     public val eventName: String,
 ) {
     /**
-     * Feedback mode opened (over a screenshot or text-only). Properties: `entry`, how it was opened (`open`, `point_out`
-     * or `pin_here`), and `haptics`, whether pintiv's haptics are on (`Pintiv.configure`'s option).
+     * Feedback mode opened (over a screenshot or text-only). Properties: `entry`, how it was opened (`open`, `point_out`,
+     * `pin_here` or `placement`: a named Send feedback button), `haptics`, whether pintiv's haptics are on
+     * (`Pintiv.configure`'s option), and `placementNamed`, whether a named Send feedback button opened it.
      */
     OPENED("opened"),
 
@@ -68,7 +69,10 @@ public enum class PintivEvent(
     /** The user left the sign-in sheet without signing in ("Not now" or back). */
     SIGN_IN_SKIPPED("signInSkipped"),
 
-    /** `open()` showed the feedback chooser (the project's config asks to choose first). */
+    /**
+     * The feedback chooser showed: Ask first, set in the dashboard for the button (or the config's `entry` on an older
+     * server). Property: `placementNamed`.
+     */
     CHOOSER_SHOWN("chooserShown"),
 
     /** A capture option was chosen in the chooser (this screen, or pick a screen). */
@@ -80,7 +84,7 @@ public enum class PintivEvent(
     /** The chooser closed without a choice (Cancel, a tap outside, swiping down or back). */
     CHOOSER_DISMISSED("chooserDismissed"),
 
-    /** The pick-a-screen pin and its hint were shown. */
+    /** The pick-a-screen pin and its hint were shown. Property: `placementNamed`. */
     PICK_SCREEN_SHOWN("pickScreenShown"),
 
     /**
@@ -180,13 +184,68 @@ public enum class PintivEvent(
     TOUR_TIP_SHOWN("tourTipShown"),
 
     /**
-     * A tour tip was done: its "Got it", a tap on T1's anchor that opened feedback, or the step it asks for (a pin
-     * dropped for `tap`; typing, moving the pin or lowering the sheet for `adjust`). Property: `tip`.
+     * A tour tip was done: its "Got it", a tap on the where-to-find tip's anchor that opened feedback, or the step it
+     * asks for (a pin dropped for `tap`; typing, moving the pin or lowering the sheet for `adjust`). Property: `tip`.
      */
     TOUR_TIP_DONE("tourTipDone"),
 
     /** "Skip tips": the pin mode tips (`tap`, `adjust`, `after_send`) end for good. Property: `tip`, the one it was on. */
     TOUR_SKIPPED("tourSkipped"),
+
+    /** Send found no connection: the report (its screenshot already masked) was saved on the device to send later. */
+    REPORT_SAVED_OFFLINE("reportSavedOffline"),
+
+    /** A saved report sent itself once the connection was back. Property: `waitSeconds`, how long it waited. */
+    SAVED_REPORT_SENT("savedReportSent"),
+
+    /** A saved report was discarded from My feedback ("Waiting to send"). */
+    SAVED_REPORT_DISCARDED("savedReportDiscarded"),
+
+    /**
+     * A saved report was deleted unsent, once per report. Property: `reason`: `age` (7 days), `limit` (10 reports or
+     * 50 MB, the oldest goes), `signOut` (`Pintiv.reset()`), `hostChange` (another API host) or `refused` (the server
+     * refused it on resend, or its screenshot file was gone).
+     */
+    SAVED_REPORT_EXPIRED("savedReportExpired"),
+
+    /** The comment field opened on the keyboard by a new pin. */
+    COMMENT_FIELD_OPENED("commentFieldOpened"),
+
+    /**
+     * A comment was sent from the field. Properties: `charsBucket` (its length as a bucket, never the text),
+     * `screenshot` (`kept`, `removed` or `none`), `imagesCount` (0 to 3), `drew` and `updates`.
+     */
+    COMMENT_SENT("commentSent"),
+
+    /** Undo on the Sent toast: the comment came back to the field, and nothing was sent. */
+    COMMENT_UNDONE("commentUndone"),
+
+    /** Images were added to the comment. Properties: `source` (`picker`) and `count`, how many at once. */
+    IMAGE_ATTACHED("imageAttached"),
+
+    /** An image was taken off the comment. */
+    IMAGE_REMOVED("imageRemoved"),
+
+    /** An image was refused: 3 are attached already. */
+    IMAGE_LIMIT_REACHED("imageLimitReached"),
+
+    /** The screenshot's review opened from the comment field's Screenshot chip. */
+    SCREENSHOT_REVIEWED("screenshotReviewed"),
+
+    /** "Send without the screenshot?" showed. */
+    SCREENSHOT_REMOVE_ASKED("screenshotRemoveAsked"),
+
+    /** The screenshot was kept after the question. Property: `via`, `keep` or `hide_part`. */
+    SCREENSHOT_REMOVE_CANCELLED("screenshotRemoveCancelled"),
+
+    /** A thread opened. Property: `from`, `pin_mode`. */
+    THREAD_OPENED("threadOpened"),
+
+    /** A reaction was added on a piece of feedback. Property: `emoji`, its fixed key (`eyes`, `heart`, `tada`, `joy`; 👍 is the upvote, reported as [PIN_UPVOTED]). */
+    REACTION_ADDED("reactionAdded"),
+
+    /** A reaction was taken back. Property: `emoji`. */
+    REACTION_REMOVED("reactionRemoved"),
 }
 
 /**
@@ -202,7 +261,7 @@ public class PintivEventProperties internal constructor(
     public val sent: Int? = null,
     /** `drawToolUsed`: the tool (`arrow`, `box`, `pen`, `highlight` or `hide`). */
     public val tool: String? = null,
-    /** `opened`: how feedback was opened: `open`, `point_out` or `pin_here`. */
+    /** `opened`: how feedback was opened: `open`, `point_out`, `pin_here` or `placement` (a named Send feedback button). */
     public val entry: String? = null,
     /** `opened`: whether pintiv's haptics are on. */
     public val haptics: Boolean? = null,
@@ -213,17 +272,53 @@ public class PintivEventProperties internal constructor(
      * `after_send`).
      */
     public val tip: String? = null,
+    /** `savedReportSent`: how long the report waited on the device, in seconds. */
+    public val waitSeconds: Long? = null,
+    /** `savedReportExpired`: why it was deleted unsent (`age`, `limit`, `signOut`, `hostChange` or `refused`). */
+    public val reason: String? = null,
+    /** `commentSent`: the comment's length as a bucket (`1-19`, `20-49`, `50-99`, `100-199`, `200+`), never the text. */
+    public val charsBucket: String? = null,
+    /** `commentSent`: the screenshot `kept`, `removed` by the person, or `none` taken. */
+    public val screenshot: String? = null,
+    /** `commentSent`: the images attached (0 to 3). */
+    public val imagesCount: Int? = null,
+    /** `commentSent`: anything was drawn on the screenshot. */
+    public val drew: Boolean? = null,
+    /** `commentSent`: the person asked for updates. */
+    public val updates: Boolean? = null,
+    /** `imageAttached`: where the images came from (`picker`). */
+    public val source: String? = null,
+    /** `screenshotRemoveCancelled`: how the screenshot was kept (`keep` or `hide_part`). */
+    public val via: String? = null,
+    /**
+     * `opened`, `chooserShown` and `pickScreenShown`: whether a named Send feedback button opened feedback
+     * (`Pintiv.feedback(from, placement)` with a valid name). Never the name. For your own listener only: pintiv's
+     * anonymous usage counts don't carry it.
+     */
+    public val placementNamed: Boolean? = null,
+    /** `reactionAdded`, `reactionRemoved`: the reaction's fixed key, never an emoji a person typed. */
+    public val emoji: String? = null,
+    /** `threadOpened`: where it opened from (`pin_mode`). */
+    public val from: String? = null,
 ) {
     override fun equals(other: Any?): Boolean =
         other is PintivEventProperties && other.count == count && other.scope == scope && other.sent == sent &&
-            other.tool == tool && other.entry == entry && other.haptics == haptics && other.side == side && other.tip == tip
+            other.tool == tool && other.entry == entry && other.haptics == haptics && other.side == side && other.tip == tip &&
+            other.waitSeconds == waitSeconds && other.reason == reason && other.charsBucket == charsBucket &&
+            other.screenshot == screenshot && other.imagesCount == imagesCount && other.drew == drew &&
+            other.updates == updates && other.source == source && other.via == via && other.placementNamed == placementNamed &&
+            other.emoji == emoji && other.from == from
 
-    override fun hashCode(): Int = (((((((count ?: -1) * 31 + (scope?.hashCode() ?: 0)) * 31 + (sent ?: -1)) * 31 +
+    override fun hashCode(): Int = ((((((((count ?: -1) * 31 + (scope?.hashCode() ?: 0)) * 31 + (sent ?: -1)) * 31 +
         (tool?.hashCode() ?: 0)) * 31 + (entry?.hashCode() ?: 0)) * 31 + (haptics?.hashCode() ?: 0)) * 31 + (side?.hashCode() ?: 0)) * 31 +
-        (tip?.hashCode() ?: 0)
+        (tip?.hashCode() ?: 0)) * 31 + (waitSeconds?.hashCode() ?: 0) * 17 + (reason?.hashCode() ?: 0) +
+        31 * java.util.Objects.hash(charsBucket, screenshot, imagesCount, drew, updates, source, via) +
+        (placementNamed?.hashCode() ?: 0) * 13 + java.util.Objects.hash(emoji, from) * 7
 
     override fun toString(): String =
-        "PintivEventProperties(count=$count, scope=$scope, sent=$sent, tool=$tool, entry=$entry, haptics=$haptics, side=$side, tip=$tip)"
+        "PintivEventProperties(count=$count, scope=$scope, sent=$sent, tool=$tool, entry=$entry, haptics=$haptics, side=$side, tip=$tip, " +
+            "waitSeconds=$waitSeconds, reason=$reason, charsBucket=$charsBucket, screenshot=$screenshot, imagesCount=$imagesCount, " +
+            "drew=$drew, updates=$updates, source=$source, via=$via, placementNamed=$placementNamed, emoji=$emoji, from=$from)"
 
     public companion object {
         /** No properties. */

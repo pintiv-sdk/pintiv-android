@@ -8,13 +8,14 @@ import org.json.JSONObject
  */
 @PintivInternalApi
 public class SdkTourConfig internal constructor(
-    /** T2 to T4 (where to tap, adjust before sending, after the first send). True when absent. */
+    /** The pin-mode tips (where to tap, adjust before sending, after the first send). True when absent. */
     public val tips: Boolean = true,
-    /** T1 and T1b (where to find feedback in the app). True when absent. */
+    /** The where-to-find tips (where to find feedback in the app). True when absent. */
     public val whereToFind: Boolean = true,
     /**
-     * T1b's words for where the app's Send feedback is ("Profile › Send feedback"): null when absent, empty or blank;
-     * trimmed, without control characters, at most [TourParser.MAX_TEXT_LENGTH] code points.
+     * The unanchored where-to-find tip's words for where the app's Send feedback is ("Profile › Send feedback"): null
+     * when absent, empty or blank; trimmed, without control characters, at most [TourParser.MAX_TEXT_LENGTH] code
+     * points.
      */
     public val whereToFindText: String? = null,
 ) {

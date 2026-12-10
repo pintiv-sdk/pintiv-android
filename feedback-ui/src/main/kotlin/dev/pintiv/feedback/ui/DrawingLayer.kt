@@ -20,7 +20,7 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Pin mode's drawing tools on screen (frames 1a and 1b): the pencil bottom left (closed), then the
+ * Pin mode's drawing tools on screen: the pencil bottom left (closed), then the
  * tool bar (×, arrow, box, pen, highlight, hide, undo) with the selected tool's colors above it and Next on the right
  * once something is drawn. The marks are drawn over the frozen screen, display only (the overlay is excluded from
  * capture); the hidden areas are painted into the JPEG before upload, the other marks are sent as annotations. Main
@@ -124,7 +124,7 @@ internal class DrawingLayer(
         isClickable = true
         isFocusable = true
         background = ripple(null, oval(0xFF000000.toInt()), 0x33FFFFFF)
-        // 40 dp wide, 48 dp tall: the bar fits beside Next on a 360 dp phone (frame 1b).
+        // 40 dp wide, 48 dp tall: the bar fits beside Next on a 360 dp phone.
         layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
         setOnClickListener { safely("drawing tool") { onClick() } }
     }
@@ -192,7 +192,7 @@ internal class DrawingLayer(
     }
 
     private fun chooseColor(c: DrawColor) {
-        // No haptic for a color: only choosing a tool, undo, upvoting and leaving to scroll give one (the task's table).
+        // No haptic for a color: only choosing a tool, undo, upvoting and leaving to scroll give one.
         model.color = c
         refresh()
     }
@@ -419,14 +419,14 @@ internal class DrawingLayer(
     }
 
     private companion object {
-        /** The bar's ink (frame 1b). */
+        /** The bar's ink. */
         const val INK: Int = 0xFF070A2B.toInt()
         const val LIGHT: Int = 0xFFF6F7FB.toInt()
 
         fun oval(color: Int) = android.graphics.drawable.ShapeDrawable(android.graphics.drawable.shapes.OvalShape()).apply { paint.color = color }
     }
 
-    /** The highlight tool's icon: a short wide yellow bar (frame 1b). */
+    /** The highlight tool's icon: a short wide yellow bar. */
     private class HighlightIcon(context: Context) : android.graphics.drawable.Drawable() {
         private val w = context.dp(22)
         private val h = context.dp(8)
@@ -445,7 +445,7 @@ internal class DrawingLayer(
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
-    /** The hide tool's icon: a light rounded square with a dark slash (frame 1b). */
+    /** The hide tool's icon: a light rounded square with a dark slash. */
     private class HideIcon(private val context: Context) : android.graphics.drawable.Drawable() {
         private val s = context.dp(22)
         private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = LIGHT }

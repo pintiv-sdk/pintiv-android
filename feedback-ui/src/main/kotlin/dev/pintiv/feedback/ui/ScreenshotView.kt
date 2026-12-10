@@ -252,7 +252,7 @@ internal class ScreenshotView(
         if (r == null) {
             canvas.drawColor(dimColor)
         } else if (r > 0f) {
-            // pinHere's spread (part E): the tint grows out of the app's button as a circle.
+            // pinHere's spread: the tint grows out of the app's button as a circle.
             spreadPath.reset()
             spreadPath.addCircle(spreadX, spreadY, r, android.graphics.Path.Direction.CW)
             canvas.save()
@@ -262,7 +262,7 @@ internal class ScreenshotView(
         }
         val tip = pinTip()
         if (tip != null) pin.draw(canvas, tip.first, tip.second, pinScale, pinAlpha)
-        // The magnifier while the pin is dragged (frame 7).
+        // The magnifier while the pin is dragged.
         if (draggingPin && tip != null && bmp != null && !bmp.isRecycled && t != null) {
             val (cx, cy) = MagnifierGeometry.center(resources.displayMetrics.density, tip.first, tip.second, width.toFloat(), height.toFloat(), safe.top.toFloat())
             magnifier.draw(canvas, cx, cy, tip.first, tip.second) { c ->
@@ -584,7 +584,7 @@ internal class ScreenshotView(
 }
 
 /**
- * Frame 6b's border: a faded pintiv-blue line about 3 dp wide at 75% around the screen's edge (following its rounded
+ * The screen border: a faded pintiv-blue line about 3 dp wide at 75% around the screen's edge (following its rounded
  * corners), with a soft glow inside it. Drawn on the overlay only.
  */
 internal class ScreenBorder(context: Context, color: Int) {
@@ -631,7 +631,7 @@ internal class ScreenBorder(context: Context, color: Int) {
 }
 
 /**
- * Frame 7's magnifier: a circle [MagnifierGeometry.DIAMETER_DP] across with a thin pintiv-blue ring and a soft shadow,
+ * The magnifier: a circle [MagnifierGeometry.DIAMETER_DP] across with a thin pintiv-blue ring and a soft shadow,
  * showing what [content] draws at [MagnifierGeometry.ZOOM]×, with the point (tipX, tipY) at its center.
  */
 internal class Magnifier(context: Context, color: Int) {

@@ -3,4 +3,19 @@
     <!-- The screenshot prompt (Android 14+, Activity.ScreenCaptureCallback): a normal permission, granted at install
          with no prompt. pintiv only learns that a screenshot was taken; it never reads the screenshot. -->
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
+    <!-- Offline: whether the device has a network (the note above Send, and saved reports sending themselves when it comes
+         back). A normal permission, granted at install with no prompt. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application>
+        <!-- Holds the system Photo Picker for a comment's images (up to 3). Translucent, never shown, not
+             exported; no storage permission is needed (the picker grants access to the chosen images only). -->
+        <activity
+            android:name="dev.pintiv.feedback.ui.PintivImagePickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
 </manifest>

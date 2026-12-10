@@ -7,7 +7,7 @@ import android.graphics.Paint
 import android.graphics.Path
 
 /**
- * The approved pin (component 2:104): a teardrop with a speech-bubble glyph cut out, its tip marking the spot, in the
+ * The approved pin: a teardrop with a speech-bubble glyph cut out, its tip marking the spot, in the
  * theme's primary color with a white edge and a soft shadow. 27 × 32 dp at scale 1.
  */
 internal class PinDrawing(context: Context, primary: Int, sizeDp: Float = 32f) {
@@ -61,7 +61,7 @@ internal class PinDrawing(context: Context, primary: Int, sizeDp: Float = 32f) {
 }
 
 /**
- * The pin's shape from the design's SVG (node 2:104), in its own units: 27 wide and 32 high, the tip at
+ * The pin's shape from the design's SVG, in its own units: 27 wide and 32 high, the tip at
  * ([TIP_X], [TIP_Y]). The second subpath is the speech bubble, cut out with the even-odd rule.
  */
 internal object PinGlyph {

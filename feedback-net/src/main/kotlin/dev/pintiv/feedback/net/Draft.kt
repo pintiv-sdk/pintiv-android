@@ -86,14 +86,17 @@ internal class DraftContent(
     var annotations: List<AnnotationMark> = emptyList(),
     /** `meta.anchor`: the pin's anchor as the API's JSON (at most 1,024 bytes), sent only with the pin. */
     var anchorJson: String? = null,
+    /** Up to 3 images the person added (JPEG, already shrunk and stripped on the device), sent as `image` parts. */
+    var images: List<ByteArray> = emptyList(),
 ) {
     fun copy(): DraftContent =
-        DraftContent(comment, type, screenId, contactEmail, pinX, pinY, screenshot, wantsUpdates, context, annotations, anchorJson)
+        DraftContent(comment, type, screenId, contactEmail, pinX, pinY, screenshot, wantsUpdates, context, annotations, anchorJson, images)
 
     /** The same content (the screenshot by identity: it's never edited). */
     fun sameAs(o: DraftContent): Boolean = comment == o.comment && type == o.type && screenId == o.screenId &&
         contactEmail == o.contactEmail && pinX == o.pinX && pinY == o.pinY && screenshot === o.screenshot &&
-        wantsUpdates == o.wantsUpdates && context == o.context && annotations == o.annotations && anchorJson == o.anchorJson
+        wantsUpdates == o.wantsUpdates && context == o.context && annotations == o.annotations && anchorJson == o.anchorJson &&
+        images.size == o.images.size && images.indices.all { images[it] === o.images[it] }
 }
 
 /**

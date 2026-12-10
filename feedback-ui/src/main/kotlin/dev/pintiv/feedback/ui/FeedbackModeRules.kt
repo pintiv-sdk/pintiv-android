@@ -34,7 +34,7 @@ internal class DisplayLook(
          * The look for [display] (the config's, or null before any) and the app's [theme]:
          * - the config's tint, when it sent a usable one: pintiv's primary at that opacity, in every stage;
          * - else the app's own `screenshotDim` (and `pinPlacedDim`), when it changed it from the default: the dark dim,
-         *   as before round 2;
+         *   as in earlier versions;
          * - else the default light tint, 6% of pintiv's primary.
          * The border follows the config (on by default).
          */
@@ -58,7 +58,7 @@ internal data class PxRect(val left: Int, val top: Int, val right: Int, val bott
 }
 
 /**
- * Where feedback mode's × and "No screenshot" go (frame 6b, updated Dec 6 3:50 pm), with the status bar hidden: in the
+ * Where feedback mode's × and "No screenshot" go, with the status bar hidden: in the
  * status bar's strip, 8 dp from the top and 16 dp in from the sides, unless the display cutout is in the way of
  * either; then both drop to just below the cutout (8 dp under its lowest part). Pure, for the JVM tests.
  */
@@ -98,7 +98,7 @@ internal object ControlsLayout {
 }
 
 /**
- * The magnifier's place while the pin is dragged (frame 7): a circle [DIAMETER_DP] across, centered [OFFSET_DP] above
+ * The magnifier's place while the pin is dragged: a circle [DIAMETER_DP] across, centered [OFFSET_DP] above
  * the pin's tip; where that would leave the screen's top (inside [safeTop] plus a margin), it moves beside the finger
  * instead (to the side with room), and it always stays fully on screen. Pure, for the JVM tests.
  */
@@ -125,7 +125,7 @@ internal object MagnifierGeometry {
     }
 }
 
-/** pinHere's spread (part E): from the button's centre to the farthest corner. Pure, for the JVM tests. */
+/** pinHere's spread: from the button's centre to the farthest corner. Pure, for the JVM tests. */
 internal object SpreadGeometry {
     const val SPREAD_MILLIS: Long = 300
 
@@ -138,7 +138,7 @@ internal object SpreadGeometry {
 }
 
 /**
- * Where pinHere(from)'s prompt goes (part E, frames 112:4506 and 112:4517): under the button when its centre is in the
+ * Where pinHere(from)'s prompt goes: under the button when its centre is in the
  * window's top half, above it in the bottom half, aligned to the button's side (its start edge at the button's left in
  * the left half, its end edge at the button's right in the right half), inside the insets and 8 dp clear of the strip;
  * its pointer at the button's centre. Pure, for the JVM tests. All in view pixels.

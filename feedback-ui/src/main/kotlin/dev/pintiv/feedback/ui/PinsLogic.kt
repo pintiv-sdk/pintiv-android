@@ -19,7 +19,7 @@ internal object PinsGate {
     }
 }
 
-/** Mine or All: the filters sheet's Show row (frame 4). */
+/** Mine or All: the filters sheet's Show row. */
 internal enum class PinsScope(val wire: String) { ALL("all"), MINE("mine") }
 
 /** The filters sheet's When row. */
@@ -52,12 +52,12 @@ internal data class PinItem(
     val mine: Boolean,
     val upvoted: Boolean,
     val preview: String,
-    /** What it points at in the view tree (M2q2), when it was sent with an anchor. */
+    /** What it points at in the view tree, when it was sent with an anchor. */
     val anchor: dev.pintiv.feedback.core.PinAnchor? = null,
 )
 
 /**
- * The filters sheet's choices (frames 4 and 4b). Empty sets mean "all". [versions] empty means "All versions". The
+ * The filters sheet's choices. Empty sets mean "all". [versions] empty means "All versions". The
  * defaults are All, the running version, all time, every status and every type.
  */
 internal data class PinFilters(
@@ -138,7 +138,7 @@ internal data class PinFilters(
         }
 
         /**
-         * The version pulldown's rows (frame 4b): the server's versions (newest first, as sent), with the running
+         * The version pulldown's rows: the server's versions (newest first, as sent), with the running
          * version first when the server hasn't seen it, and any ticked one added when missing; at most 50.
          */
         fun versionRows(server: List<String>, filters: PinFilters): List<String> {
@@ -153,7 +153,7 @@ internal data class PinFilters(
 }
 
 /**
- * Pins win (frame 3b): a control that would cover a pin slides along its edge to the nearest clear spot. Rectangles
+ * Pins win: a control that would cover a pin slides along its edge to the nearest clear spot. Rectangles
  * in view pixels; touching edges count as clear.
  */
 internal object PinsWin {
@@ -224,7 +224,7 @@ internal object PinsWin {
 }
 
 /**
- * The top strip (frame 3, Dec 7): × at the start and, with pins on, the filter button at the end, on one row in the
+ * The top strip: × at the start and, with pins on, the filter button at the end, on one row in the
  * hidden status bar's strip, beside the camera cutout: never below it. Each control is a 36 dp shape in a 48 dp touch
  * target; it keeps 6 dp from the cutout and 8 dp from the window's edge, and slides sideways along the strip to clear
  * the cutout and any pin (pins win). Pure, for the JVM tests.
@@ -275,7 +275,7 @@ internal object StripLayout {
 }
 
 /**
- * The border's corners (round 4): the display's own radius per corner (top left, top right, bottom right, bottom
+ * The border's corners: the display's own radius per corner (top left, top right, bottom right, bottom
  * left), from `WindowInsets.getRoundedCorner` on API 31+; a corner the system doesn't report, or an older API, is
  * square (the display clips it). Pure, for the JVM tests.
  */
@@ -302,7 +302,7 @@ internal object BorderCorners {
 }
 
 /**
- * "Go to the screen" (frames 3 and 3b, Dec 7): the pintiv pin and its × stay until the × is tapped; sends, cancels and
+ * "Go to the screen": the pintiv pin and its × stay until the × is tapped; sends, cancels and
  * the no-jump exit don't end it. The hint shows from the state's start until the first send in it, then stays hidden
  * until the state opens again (process death counts as closed: this is memory only).
  */
@@ -350,7 +350,7 @@ internal class GoToScreenState {
     }
 }
 
-/** Pins' events (§10), counts only: each maps to a public [PintivEvent] and its properties. */
+/** Pins' events, counts only: each maps to a public [PintivEvent] and its properties. */
 internal sealed class PinsUiEvent {
     data class Shown(val count: Int) : PinsUiEvent()
     object Opened : PinsUiEvent()

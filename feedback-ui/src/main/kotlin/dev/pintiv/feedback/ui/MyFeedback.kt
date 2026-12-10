@@ -22,7 +22,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-// My feedback (§6, frame 5): the person's own feedback, newest first, with its status or fix, the
+// My feedback: the person's own feedback, newest first, with its status or fix, the
 // team's replies and a new-reply marker. Pure logic first (unit-tested), then the sheet.
 
 /** App versions as numeric dot parts ("2.10.1"); anything else can't be compared (never called older). */
@@ -60,7 +60,7 @@ internal object AppVersion {
     private fun isPreRelease(v: String?): Boolean = v?.trim()?.substringBefore('+')?.contains('-') == true
 }
 
-/** What one card shows (frame 5). */
+/** What one card shows. */
 internal data class MyFeedbackRow(
     val preview: String,
     /** "Fixed in X" for a shipped fix, else the status's name, else null. */
@@ -165,7 +165,7 @@ internal fun replyPill(c: Context, n: Int): String? = when {
 }
 
 /**
- * The My feedback sheet (frame 5): a half-height sheet with × top right, a compact card per item, and "Powered by
+ * The My feedback sheet: a half-height sheet with × top right, a compact card per item, and "Powered by
  * pintiv" at the bottom. Tapping a card opens its thread (‹ back to the list) and marks it seen. In its own dialog
  * window, excluded from capture. Main thread; every network answer is checked against the sheet still being open.
  */
@@ -187,13 +187,26 @@ internal class MyFeedbackDialog(
     private var openThread: String? = null
         set(value) {
             field = value
-            // "Powered by pintiv" is never on a thread (§11): only under the list.
+            // "Powered by pintiv" is never on a thread: only under the list.
             footer?.visibility = if (value == null) View.VISIBLE else View.GONE
         }
 
     /** The footer, when the config keeps it on. */
     private var footer: View? = null
     private var generation = 0
+
+    /** The server's list: loading, failed, or loaded into [items]. */
+    private enum class ServerState { LOADING, FAILED, LOADED }
+
+    private var server = ServerState.LOADING
+
+    /** The server's cards drawn last, in order (the debug API's "myFeedbackItem<N>"). */
+    private val itemViews = ArrayList<View>()
+
+    /** The reports saved offline, above the server's list. */
+    private val saved = SavedReportsSection(activity, palette, root) {
+        if (!finished && openThread == null) render()
+    }
 
     init {
         setCancelable(false)
@@ -208,7 +221,7 @@ internal class MyFeedbackDialog(
                 topMargin = activity.dp(4)
             })
         }
-        // Half the screen at least (frame 5), growing with the list up to the chooser's own cap.
+        // Half the screen at least, growing with the list up to the chooser's own cap.
         body.minimumHeight = (activity.resources.displayMetrics.heightPixels * 0.42f).toInt()
         showLoading()
     }
@@ -227,13 +240,20 @@ internal class MyFeedbackDialog(
     override fun onStart() {
         super.onStart()
         root.animateIn()
+        safely("saved reports start") { saved.start() }
         load()
     }
 
     @Deprecated("Dialog back handling")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        safely("my feedback back") { if (openThread != null) showList() else closeByUser() }
+        safely("my feedback back") {
+            when {
+                saved.closeConfirm() -> Unit
+                openThread != null -> showList()
+                else -> closeByUser()
+            }
+        }
     }
 
     fun closeByUser() {
@@ -261,6 +281,7 @@ internal class MyFeedbackDialog(
             }
         }
         thumbs.clear()
+        safely("saved reports stop") { saved.stop() }
         safely("my feedback closed") { onClosed() }
     }
 
@@ -322,17 +343,44 @@ internal class MyFeedbackDialog(
     }
 
     private fun showLoading() {
-        body.removeAllViews()
-        body.addView(header(context.getString(R.string.pintiv_my_feedback_title), back = false))
-        body.addView(FrameLayout(context).apply {
-            addView(SpinnerView(context, palette.accent), FrameLayout.LayoutParams(context.dp(32), context.dp(32), Gravity.CENTER))
-            contentDescription = context.getString(R.string.pintiv_my_feedback_loading)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(160)))
+        server = ServerState.LOADING
+        render()
     }
 
     private fun showFailure() {
-        body.removeAllViews()
+        server = ServerState.FAILED
+        render()
+    }
+
+    /**
+     * The list page: the reports saved offline first ("Waiting to send · N" and their cards), then the server's
+     * state; with saved reports, the server's cards come under "Sent" and an empty server list shows nothing.
+     */
+    private fun render() {
+        clearBody()
         body.addView(header(context.getString(R.string.pintiv_my_feedback_title), back = false))
+        val withSaved = saved.addTo(body)
+        when (server) {
+            ServerState.LOADING -> addLoading(if (withSaved) 60 else 160)
+            ServerState.FAILED -> addFailure()
+            ServerState.LOADED -> addItems(withSaved)
+        }
+    }
+
+    private fun clearBody() {
+        body.removeAllViews()
+        itemViews.clear()
+        saved.clearViews()
+    }
+
+    private fun addLoading(heightDp: Int) {
+        body.addView(FrameLayout(context).apply {
+            addView(SpinnerView(context, palette.accent), FrameLayout.LayoutParams(context.dp(32), context.dp(32), Gravity.CENTER))
+            contentDescription = context.getString(R.string.pintiv_my_feedback_loading)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(heightDp)))
+    }
+
+    private fun addFailure() {
         body.addView(message(R.string.pintiv_my_feedback_failed))
         body.addView(TextView(context).apply {
             setText(R.string.pintiv_my_feedback_try_again)
@@ -356,8 +404,12 @@ internal class MyFeedbackDialog(
 
     private fun showList() {
         openThread = null
-        body.removeAllViews()
-        body.addView(header(context.getString(R.string.pintiv_my_feedback_title), back = false))
+        server = ServerState.LOADED
+        render()
+    }
+
+    private fun addItems(withSaved: Boolean) {
+        if (items.isEmpty() && withSaved) return
         if (items.isEmpty()) {
             body.addView(TextView(context).apply {
                 setText(R.string.pintiv_my_feedback_empty_title)
@@ -370,9 +422,10 @@ internal class MyFeedbackDialog(
         }
         val words = ResourceWords(context)
         val now = System.currentTimeMillis()
+        if (withSaved) body.addView(saved.sentHeader(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         for ((i, item) in items.withIndex()) {
             val row = MyFeedbackRow.of(item, features.statuses, runningVersion(), now, words)
-            body.addView(card(item, row), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            body.addView(card(item, row).also { itemViews.add(it) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = if (i == 0) context.dp(8) else context.dp(8)
             })
         }
@@ -384,13 +437,13 @@ internal class MyFeedbackDialog(
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(ctx.dp(12), ctx.dp(12), ctx.dp(12), ctx.dp(12))
-            // Filled, no border (frame 5, as iOS): the sheet's container color.
+            // Filled, no border (as iOS): the sheet's container color.
             background = ripple(rounded(palette.card, ctx.dpF(16f)), rounded(Color.BLACK, ctx.dpF(16f)), palette.ripple)
             isClickable = true
             isFocusable = true
             setOnClickListener { safely("my feedback item") { openItem(item) } }
         }
-        // The person's own screenshot on the left; an item without one keeps a same-size placeholder (frame 5).
+        // The person's own screenshot on the left; an item without one keeps a same-size placeholder.
         val url = row.thumbnailUrl
         val img = ImageView(ctx).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -532,7 +585,7 @@ internal class MyFeedbackDialog(
             } catch (_: Throwable) {
             }
         }
-        body.removeAllViews()
+        clearBody()
         body.addView(header(context.getString(R.string.pintiv_my_feedback_title), back = true))
         body.addView(FrameLayout(context).apply {
             addView(SpinnerView(context, palette.accent), FrameLayout.LayoutParams(context.dp(32), context.dp(32), Gravity.CENTER))
@@ -550,7 +603,7 @@ internal class MyFeedbackDialog(
 
     /** The thread: the comment, then the replies, oldest first (read only). */
     private fun showThread(item: MyFeedbackEntry, thread: PinThread?) {
-        body.removeAllViews()
+        clearBody()
         body.addView(header(context.getString(R.string.pintiv_my_feedback_title), back = true))
         fun bubble(author: String, text: String, team: Boolean) {
             val b = LinearLayout(context).apply {
@@ -581,15 +634,37 @@ internal class MyFeedbackDialog(
 
     /** The app's version arrived (read off the main thread): the list shows "Update the app" where it applies. */
     fun onVersionKnown() {
-        if (!finished && openThread == null && items.isNotEmpty()) showList()
+        if (!finished && openThread == null && server == ServerState.LOADED && items.isNotEmpty()) showList()
     }
 
-    /** The debug API: "myFeedbackClose", "myFeedbackItem<N>", "myFeedbackBack". */
+    // ---- Debug API ----
+
+    /** The saved-report cards on screen now; 0 on a thread or once closed. */
+    val savedCardsShown: Int get() = if (finished || openThread != null) 0 else saved.cardsShown
+
+    /** "Waiting to send · N" as shown, or null when no saved report shows. */
+    val savedHeaderText: String? get() = if (finished || openThread != null) null else saved.headerText
+
+    /** Whether "Discard this report?" shows. */
+    val isSavedDiscardAsking: Boolean get() = !finished && saved.isConfirmShowing
+
+    /** The on-screen center of the first (newest) saved card's Discard, or null. */
+    fun firstSavedDiscardCenterOnScreen(): IntArray? = controlCenterOnScreen("myFeedbackSavedDiscard0")
+
+    /**
+     * The debug API: "myFeedbackClose", "myFeedbackItem<N>", "myFeedbackBack", "myFeedbackSavedDiscard<N>" (the Nth
+     * saved card's Discard, newest first), "myFeedbackDiscardConfirm" and "myFeedbackDiscardCancel" (the question's).
+     */
     fun controlCenterOnScreen(name: String): IntArray? {
+        if (finished) return null
         val v: View = when {
             name == "myFeedbackClose" -> (body.getChildAt(0) as? ViewGroup)?.let { it.getChildAt(it.childCount - 1) }
             name == "myFeedbackBack" -> (body.getChildAt(0) as? ViewGroup)?.getChildAt(0)?.takeIf { openThread != null }
-            name.startsWith("myFeedbackItem") -> name.removePrefix("myFeedbackItem").toIntOrNull()?.let { body.getChildAt(it + 1) }
+            name == "myFeedbackDiscardConfirm" -> saved.confirmButton(discard = true)
+            name == "myFeedbackDiscardCancel" -> saved.confirmButton(discard = false)
+            name.startsWith("myFeedbackSavedDiscard") ->
+                name.removePrefix("myFeedbackSavedDiscard").toIntOrNull()?.let { saved.discardButton(it) }?.takeIf { openThread == null }
+            name.startsWith("myFeedbackItem") -> name.removePrefix("myFeedbackItem").toIntOrNull()?.let { itemViews.getOrNull(it) }
             else -> null
         } ?: return null
         if (!v.isShown || v.width == 0) return null

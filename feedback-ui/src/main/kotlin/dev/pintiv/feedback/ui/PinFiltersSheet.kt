@@ -14,7 +14,7 @@ import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
 /**
- * The filters sheet (frames 4 and 4b, Dec 7): Show (All | Mine), App version (a pulldown with checkboxes: "All
+ * The filters sheet: Show (All | Mine), App version (a pulldown with checkboxes: "All
  * versions" first, then each version seen, newest first; it starts on the running version), When, Status (the
  * config's shown statuses) and Type, with Reset and "Show N pins". A bottom sheet over a scrim, in the comment sheet's
  * light or dark theme; it follows the font size and scrolls when tall. Main thread.
@@ -150,7 +150,7 @@ internal class PinFiltersSheet(
     fun start() = change(draft, force = true)
 
     /**
-     * The server's versions for the choices now (M2q2: the version list follows a Show change before the filters are
+     * The server's versions for the choices now (the version list follows a Show change before the filters are
      * applied). Ticked versions stay (versionRows adds them back).
      */
     fun setVersions(versions: List<String>) {
@@ -249,7 +249,7 @@ internal class PinFiltersSheet(
         for ((since, chip) in sinceChips) chip.isChecked = draft.since == since
         for ((id, chip) in statusChips) chip.isChecked = id in draft.statusIds
         for ((t, chip) in typeChips) chip.isChecked = t in draft.types
-        // The version field (4) and its pulldown (4b).
+        // The version field and its pulldown.
         val chosen = draft.sortedVersions
         versionSummary.text = when (chosen.size) {
             0 -> context.getString(R.string.pintiv_all_versions)

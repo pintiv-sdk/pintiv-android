@@ -30,8 +30,9 @@ internal object FlowRules {
     }
 
     /**
-     * The round Cancel, top left in states 2 to 8 (the owner's decision, Dec 5): it closes the flow at any point, even
-     * mid-send, and a draft with a comment is kept (24 hours). On the success sheet it just closes.
+     * The round Cancel, top left on every screen of the flow but review (which has its own close): it closes
+     * the flow at any point, even mid-send, and a draft with a comment is kept (24 hours). On the success sheet it
+     * just closes.
      */
     fun onCancelButton(stage: Stage): FlowAction = if (stage == Stage.SUCCESS) FlowAction.CLOSE else FlowAction.CANCEL
 
@@ -40,7 +41,9 @@ internal object FlowRules {
 
     /** pintiv's own browser sign-in activities, which come over the flow without ending it. */
     fun isSdkAuthActivity(className: String): Boolean =
-        className == "dev.pintiv.feedback.net.PintivAuthActivity" || className == "dev.pintiv.feedback.net.PintivAuthRedirectActivity"
+        className == "dev.pintiv.feedback.net.PintivAuthActivity" || className == "dev.pintiv.feedback.net.PintivAuthRedirectActivity" ||
+            // The image picker's holder (the flow stays while the system picker is in front).
+            className == "dev.pintiv.feedback.ui.PintivImagePickerActivity"
 
     /** Sending always happens from the full composer: from the compact sheet it opens first. */
     fun stageForSend(stage: Stage): Stage = if (stage == Stage.PINNED) Stage.COMPOSING else stage
@@ -70,6 +73,7 @@ internal object SubmissionBuilder {
         val annotations = d.drawing.marks
         val scope = d.scope
         val anchor = d.anchorJson
+        val images = d.images.map { it.jpeg }
         d.markSent()
         fun build(jpeg: ByteArray?) = Submission(
             key, comment, type, screenId, if (jpeg != null) pin else null, jpeg, wantsUpdates,
@@ -79,6 +83,7 @@ internal object SubmissionBuilder {
             scope = scope,
             annotations = if (jpeg != null) annotations else emptyList(),
             anchorJson = if (jpeg != null && pin != null) anchor else null,
+            images = images,
         )
         if (source == null || cached != null) {
             done(build(cached))
@@ -99,47 +104,157 @@ internal object SubmissionBuilder {
 }
 
 /**
- * Feedback's first open waits up to [timeoutMillis] for the first config (its remote exclusions and off switch) before
- * capturing, then goes ahead with the app's own settings, as iOS does. Later opens go at once. Main thread.
+ * What an open waits for before it goes on (main thread), as iOS and the web SDK do:
+ *
+ * - With no config yet (the first open), up to [timeoutMillis] for the first one (its remote exclusions and off
+ *   switch), then it goes on with the app's own settings.
+ * - With a config in memory, every open asks for it again ([run]'s `fresh`, while the UI gets ready) and waits up to
+ *   [freshWaitMillis] for the answer: in time, the open uses it; otherwise the open goes on with the config it has
+ *   (read when it goes on, so one that came after the wait but before then is used) and the fresh one is the next
+ *   open's. No request due (the bounds): it goes on at once.
+ *
+ * One open waits at a time: another meanwhile does nothing. [drop] drops the waiting open (a reset, another project).
  */
-internal class FirstConfigGate(private val scheduler: Scheduler, private val timeoutMillis: Long = TIMEOUT_MILLIS) {
+internal class FirstConfigGate(
+    private val scheduler: Scheduler,
+    private val timeoutMillis: Long = TIMEOUT_MILLIS,
+    private val freshWaitMillis: Long = FRESH_WAIT_MILLIS,
+) {
     private var waiting = false
 
-    /** An open is waiting for the first config (the intro tour shows no tip meanwhile). */
+    /** The waiting open's number: [drop] moves it on, so that open's answer or timeout does nothing. */
+    private var generation = 0
+    private var pending: Runnable? = null
+
+    /** An open is waiting for a config (the intro tour shows no tip meanwhile). */
     val isWaiting: Boolean get() = waiting
 
     /**
-     * Runs [proceed] once: at once when [hasConfig], else when [fetch] calls back or the timeout passes, whichever
-     * comes first. Returns false (doing nothing) while an earlier open is still waiting.
+     * Runs [proceed] once. Without a config ([hasConfig] false): when [fetch] calls back or [timeoutMillis] passes,
+     * whichever comes first. With one: at once when [fresh] is null or returns false (no request due); else when it
+     * calls back or [freshWaitMillis] passes, whichever comes first. Returns false (doing nothing) while an earlier open
+     * is still waiting. Nothing [fetch] or [fresh] throws stops the open. [scope] (the project key and server in use):
+     * when it's another one by the time the wait ends, the open is dropped, never going on with another project's
+     * config or none.
      */
-    fun run(hasConfig: Boolean, fetch: (done: () -> Unit) -> Unit, proceed: () -> Unit): Boolean {
+    fun run(
+        hasConfig: Boolean,
+        fetch: (done: () -> Unit) -> Unit,
+        proceed: () -> Unit,
+        fresh: ((done: () -> Unit) -> Boolean)? = null,
+        scope: (() -> String?)? = null,
+    ): Boolean {
         if (waiting) return false
-        if (hasConfig) {
+        if (hasConfig && fresh == null) {
             proceed()
             return true
         }
+        val gen = ++generation
         waiting = true
-        var done = false
+        var finished = false
+        val scopeAtStart = scope?.invoke()
         val finish = Runnable {
-            if (done) return@Runnable
-            done = true
+            if (finished || gen != generation) return@Runnable
+            finished = true
             waiting = false
+            pending = null
+            // Another project key or server meanwhile: this open was the old one's.
+            if (scope != null && scope() != scopeAtStart) return@Runnable
             proceed()
         }
-        scheduler.postDelayed(finish, timeoutMillis)
-        try {
-            fetch {
-                scheduler.cancel(finish)
-                scheduler.post(finish)
-            }
-        } catch (_: Throwable) {
+        pending = finish
+        val done = {
             scheduler.cancel(finish)
             scheduler.post(finish)
+        }
+        scheduler.postDelayed(finish, if (hasConfig) freshWaitMillis else timeoutMillis)
+        try {
+            if (fresh != null && hasConfig) {
+                // No request due (the bounds, or one the open mustn't wait for): it goes on at once.
+                if (!fresh(done)) {
+                    scheduler.cancel(finish)
+                    finish.run()
+                }
+            } else {
+                fetch(done)
+            }
+        } catch (_: Throwable) {
+            done()
         }
         return true
     }
 
+    /** Drops the waiting open, if any (a reset, another project key or server): it never goes on. */
+    fun drop() {
+        if (!waiting) return
+        generation++
+        waiting = false
+        pending?.let { scheduler.cancel(it) }
+        pending = null
+    }
+
     companion object {
+        /** The first open's longest wait for the first config. */
         const val TIMEOUT_MILLIS: Long = 3_000
+
+        /** An open's longest wait for the fresh config, with one in memory (as the web SDK's `OPEN_WAIT_MS`). */
+        const val FRESH_WAIT_MILLIS: Long = 600
+    }
+}
+
+/**
+ * Whether the app came back to the foreground, from its activities' starts and stops (main thread), by identity: a stop
+ * of an activity whose start wasn't seen (it started before `configure`) changes nothing, so at worst the first start
+ * after a late `configure` counts as a return once (one bounded request, for a config a minute old). The first start with none
+ * started brings the app back, unless the last stop was an activity being recreated (a rotation). Pure, for the JVM
+ * tests.
+ */
+internal class ForegroundTracker {
+    private val started = HashSet<Int>()
+    private var stoppedForRecreation = false
+
+    /** Activity [id] started: true when that brought the app back to the foreground. */
+    fun onStarted(id: Int): Boolean {
+        val returned = started.isEmpty() && !stoppedForRecreation
+        if (started.size < MAX_TRACKED) started.add(id)
+        stoppedForRecreation = false
+        return returned
+    }
+
+    /** Activity [id] stopped ([changingConfigurations]: it's being recreated). */
+    fun onStopped(id: Int, changingConfigurations: Boolean) {
+        if (!started.remove(id)) return
+        if (started.isEmpty()) stoppedForRecreation = changingConfigurations
+    }
+
+    /** Whether an activity of the app is started now (the app is in the foreground). */
+    val isInForeground: Boolean get() = started.isNotEmpty()
+
+    /** Activity [id] was destroyed: it's never counted as started again (one finished without a stop). */
+    fun onDestroyed(id: Int) {
+        started.remove(id)
+    }
+
+    private companion object {
+        /** Bounded: an app never has this many activities started at once. */
+        const val MAX_TRACKED = 64
+    }
+}
+
+/**
+ * The config waits (main thread): an open's (`open()`, `pinHere`, `pointOut`) and a trigger's (shake, screenshot
+ * prompt), each with its own gate, so a trigger's wait never turns an open away.
+ */
+internal class ConfigWaits(scheduler: Scheduler) {
+    val open = FirstConfigGate(scheduler)
+    val trigger = FirstConfigGate(scheduler)
+
+    /** Some wait is on (the intro tour shows no tip meanwhile). */
+    val isWaiting: Boolean get() = open.isWaiting || trigger.isWaiting
+
+    /** A reset or another project: both waits are dropped. */
+    fun drop() {
+        open.drop()
+        trigger.drop()
     }
 }

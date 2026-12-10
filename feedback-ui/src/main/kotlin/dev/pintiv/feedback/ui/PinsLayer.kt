@@ -27,7 +27,7 @@ import dev.pintiv.feedback.PintivTheme
 import dev.pintiv.feedback.core.PinPlacement
 
 /**
- * Pin mode with pins on (frames 3, 3b, 4 and 4b of row 2, drawn for Android, Dec 7): the pins already left on this
+ * Pin mode with pins on: the pins already left on this
  * screen, numbered, over the frozen screenshot; tapping one opens its thread under it; ‹ n of N › steps through them; the
  * filter button with its badge in the top strip opens the filters sheet. Controls slide clear of pins (pins win) and
  * fade while a finger is down. A `403 feature_off` quietly turns all of it off (pins-off pin mode). Main thread only;
@@ -53,7 +53,7 @@ internal class PinsLayer(
     private var versionsSeen: List<String> = emptyList()
     private var markers: List<PinMarkerView> = emptyList()
 
-    /** Where each pin goes now (spec §13): on screen, or off screen as an edge marker. Same order as [pins]. */
+    /** Where each pin goes now: on screen, or off screen as an edge marker. Same order as [pins]. */
     private var placements: List<PinPlacement> = emptyList()
     private var placedFor: Pair<Int, Int>? = null
     private val edgeAbove = EdgeMarkerView(context, screenTheme, above = true) { safely("edge") { openEdge(above = true) } }
@@ -211,7 +211,7 @@ internal class PinsLayer(
     }
 
     /**
-     * Places the pins again (spec §13, in order): the anchor's target on screen at its frame plus the offset; the target
+     * Places the pins again (in order): the anchor's target on screen at its frame plus the offset; the target
      * off screen, as an edge marker; by the scroll offset; else the screenshot's x and y. Against the view tree as the
      * frozen screen shows it (taken with the capture); a pin without an anchor goes by its x and y.
      */
@@ -308,7 +308,7 @@ internal class PinsLayer(
         val top = (h - safe.bottom - root.dp(16) - sh).toFloat()
         val left = (w - sw) / 2f
         val box = Box(left, top, left + sw, top + sh)
-        // Pins win (3b): the stepper slides along the bottom edge to the nearest clear spot.
+        // Pins win: the stepper slides along the bottom edge to the nearest clear spot.
         val bounds = Box((safe.left + root.dp(8)).toFloat(), top, (w - safe.right - root.dp(8)).toFloat(), top + sh)
         val placed = PinsWin.slide(box, obstacles, bounds, PinsWin.Axis.HORIZONTAL)
         stepper.translationX = placed.left
@@ -341,11 +341,16 @@ internal class PinsLayer(
         closeThread()
         selected = index
         stepper.set(index, pins.size)
+        // pinOpened counts a pin opened from pin mode, not a step; threadOpened counts every thread shown (as the web
+        // and iOS count it).
         if (counted) emit(PintivEvent.PIN_OPENED, PintivEventProperties.NONE)
+        emit(PintivEvent.THREAD_OPENED, PintivEventProperties(from = "pin_mode"))
         val card = PinThreadCard(context, sheetTheme, pin, setup.statuses, PinThreadCard.Actions(
             upvote = { up, before -> upvote(pin, up, before) },
             reply = { text, done -> reply(pin, text, done) },
             close = { closeThread() },
+            react = { key, on, before -> react(pin, key, on, before) },
+            image = { url, done -> setup.client.image(url) { bytes -> safely("thread image") { if (active) done(bytes) } } },
         ))
         thread = card
         // Above the pins, the stepper and the hint (they have elevation of their own).
@@ -430,6 +435,7 @@ internal class PinsLayer(
                 when (answer) {
                     is PinsAnswer.Ok -> {
                         emit(if (up) PintivEvent.PIN_UPVOTED else PintivEvent.PIN_UNUPVOTED, PintivEventProperties.NONE)
+                        // 👍 is the upvote: counted as pinUpvoted alone, never as a reaction (the API's contract).
                         pins = pins.map { if (it.id == pin.id) it.copy(upvotes = answer.value.upvotes, upvoted = answer.value.upvoted) else it }
                         if (thread === card) card.setUpvote(answer.value.upvotes, answer.value.upvoted)
                     }
@@ -437,6 +443,28 @@ internal class PinsLayer(
                         PinsFailure.NOT_FOUND -> removePin(pin.id)
                         PinsFailure.FEATURE_OFF -> featureOff()
                         PinsFailure.FAILED -> if (thread === card) card.setUpvote(before.upvotes, before.upvoted)
+                    }
+                }
+            }
+        }
+    }
+
+    /** A reaction other than 👍: counted only once the server took it; a refusal puts back the chips from before. */
+    private fun react(pin: PinItem, key: String, on: Boolean, before: List<PinReaction>) {
+        val card = thread ?: return
+        setup.client.react(pin.id, key, on) { answer ->
+            safely("reaction") {
+                if (!active) return@safely
+                when (answer) {
+                    is PinsAnswer.Ok -> {
+                        emit(if (on) PintivEvent.REACTION_ADDED else PintivEvent.REACTION_REMOVED, PintivEventProperties(emoji = key))
+                        pins = pins.map { if (it.id == pin.id) it.copy(upvotes = answer.value.upvotes, upvoted = answer.value.upvoted) else it }
+                        if (thread === card) card.reactionDone(answer.value, before)
+                    }
+                    is PinsAnswer.Failed -> when (answer.failure) {
+                        PinsFailure.NOT_FOUND -> removePin(pin.id)
+                        PinsFailure.FEATURE_OFF -> featureOff()
+                        PinsFailure.FAILED -> if (thread === card) card.reactionDone(null, before)
                     }
                 }
             }
@@ -574,6 +602,12 @@ internal class PinsLayer(
     /** Debug API: types a reply into the open thread's field. */
     fun typeReply(text: String): Boolean = thread?.typeReply(text) ?: false
 
+    /** Debug API: the open thread's reactions shown, as "key:count:mine". */
+    val threadReactions: List<String> get() = thread?.reactionsShown.orEmpty()
+
+    /** Debug API: a reaction chip's TalkBack label in the open thread. */
+    fun threadChipDescription(key: String): String? = thread?.chipDescription(key)
+
     companion object {
         const val MAX_PINS: Int = 50
         const val COUNT_DEBOUNCE_MILLIS: Long = 300
@@ -599,6 +633,7 @@ internal class PinMarkerView(
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, resources.displayMetrics).coerceAtMost(dpF(15f))
     }
     var onOpenAction: (() -> Unit)? = null
+    private val mark = MarkAvatarDrawable.you(context, theme, 24f)
 
     var isSelectedPin: Boolean = false
         set(value) {
@@ -613,7 +648,12 @@ internal class PinMarkerView(
         isFocusable = true
         elevation = dpF(2f)
         val status = statuses.firstOrNull { it.id == pin.statusId }?.name
-        contentDescription = context.getString(R.string.pintiv_pin_number_description, pin.number, listOfNotNull(status, pin.preview.takeIf { it.isNotBlank() }).joinToString(". "))
+        val about = listOfNotNull(status, pin.preview.takeIf { it.isNotBlank() }).joinToString(". ")
+        contentDescription = if (pin.mine) {
+            context.getString(R.string.pintiv_your_pin_description, about)
+        } else {
+            context.getString(R.string.pintiv_pin_number_description, pin.number, about)
+        }
         outlineProvider = object : android.view.ViewOutlineProvider() {
             override fun getOutline(view: View, outline: android.graphics.Outline) {
                 val c = targetPx / 2
@@ -637,6 +677,14 @@ internal class PinMarkerView(
             text.color = theme.primary
         }
         ring.color = theme.primary
+        if (pin.mine) {
+            // Yours: pintiv's mark, white on brand blue (the design's rule); selected, a brand ring around it.
+            val r = radius.toInt()
+            mark.setBounds((c - r).toInt(), (cy - r).toInt(), (c + r).toInt(), (cy + r).toInt())
+            mark.draw(canvas)
+            if (isSelectedPin) canvas.drawCircle(c, cy, radius + ring.strokeWidth, ring)
+            return
+        }
         canvas.drawCircle(c, cy, radius, fill)
         canvas.drawCircle(c, cy, radius - ring.strokeWidth / 2f, ring)
         val label = pin.number.toString()
@@ -649,7 +697,7 @@ internal class PinMarkerView(
     }
 }
 
-/** The strip's filter button (frame 3): a 36 dp white circle with the filter icon and a count badge, in 48 dp. */
+/** The strip's filter button: a 36 dp white circle with the filter icon and a count badge, in 48 dp. */
 @SuppressLint("ViewConstructor")
 internal class FilterButton(context: Context, private val theme: PintivTheme, onClick: () -> Unit) : FrameLayout(context) {
     private val badge = TextView(context)
@@ -704,7 +752,7 @@ internal class FilterButton(context: Context, private val theme: PintivTheme, on
     val badgeCount: Int get() = count
 }
 
-/** ‹ n of N › (frame 3): a dark pill at the bottom, with 48 dp previous and next buttons. */
+/** ‹ n of N ›: a dark pill at the bottom, with 48 dp previous and next buttons. */
 @SuppressLint("ViewConstructor")
 internal class StepperView(context: Context, theme: PintivTheme, onPrevious: () -> Unit, onNext: () -> Unit) : LinearLayout(context) {
     val previous = arrow(context, theme, "‹", R.string.pintiv_stepper_previous, onPrevious)
@@ -756,399 +804,6 @@ internal class StepperView(context: Context, theme: PintivTheme, onPrevious: () 
     }
 }
 
-/**
- * A pin's thread under it (frame 3): the header ("A tester · 2 days ago · 6.0.3") with the status chip, the comment, the
- * upvote toggle and the replies count, the replies with their authors' labels, and "Add to this…" with sending and
- * failure states. Never a screenshot, never a name.
- */
-@SuppressLint("ViewConstructor")
-internal class PinThreadCard(
-    context: Context,
-    private val theme: PintivTheme,
-    private val pin: PinItem,
-    private val statuses: List<PinStatus>,
-    private val actions: Actions,
-) : LinearLayout(context) {
-    class Actions(
-        /** The new state, and the state before the tap (put back if the server refuses). */
-        val upvote: (Boolean, UpvoteState) -> Unit,
-        val reply: (String, (PinReply?) -> Unit) -> Unit,
-        val close: () -> Unit,
-    )
-
-    private val scroll = ScrollView(context)
-    private val body = LinearLayout(context)
-    private val header = TextView(context)
-    private val chip = TextView(context)
-    private val comment = TextView(context)
-    private val upvote = TextView(context)
-    private val repliesCount = TextView(context)
-    private val replies = LinearLayout(context)
-    private val status = TextView(context)
-    private val field = EditText(context)
-    private val send = ImageView(context)
-    private val failure = TextView(context)
-    private var upvotes = pin.upvotes
-    private var upvoted = pin.upvoted
-    private var sending = false
-    private var replyCount = pin.replies
-    var pointerX: Float = 0f
-        set(value) {
-            field = value
-            invalidate()
-        }
-    var pointerUp: Boolean = true
-        set(value) {
-            field = value
-            setPadding(0, if (value) dp(8) else 0, 0, if (value) 0 else dp(8))
-            invalidate()
-        }
-    var maxHeightPx: Int = Int.MAX_VALUE
-        set(value) {
-            if (field != value) {
-                field = value
-                requestLayout()
-            }
-        }
-    private val pointerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = theme.surface }
-    private val pointerPath = Path()
-
-    init {
-        orientation = VERTICAL
-        setWillNotDraw(false)
-        clipChildren = false
-        isClickable = true // the card takes its own taps: none drop a pin under it
-        contentDescription = null
-        accessibilityPaneTitleCompat(context.getString(R.string.pintiv_thread_description))
-        setPadding(0, dp(8), 0, 0)
-        body.apply {
-            orientation = VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val card = LinearLayout(context).apply {
-            orientation = VERTICAL
-            background = rounded(theme.surface, dpF(16f))
-            elevation = dpF(6f)
-        }
-        val top = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.style(Type.BODY_SMALL, theme.onSurfaceVariant)
-        top.addView(header, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        chip.apply {
-            style(Type.LABEL_MEDIUM, theme.onSurface)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            visibility = GONE
-        }
-        top.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
-        body.addView(top)
-        comment.apply {
-            style(Type.BODY_MEDIUM, theme.onSurface)
-            text = pin.preview
-        }
-        body.addView(comment, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
-        val row = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        upvote.apply {
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            isClickable = true
-            isFocusable = true
-            compoundDrawablePadding = dp(6)
-            setOnClickListener { safely("upvote") { toggleUpvote() } }
-        }
-        row.addView(upvote, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        repliesCount.style(Type.BODY_SMALL, theme.onSurfaceVariant)
-        row.addView(repliesCount, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(12) })
-        body.addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
-        replies.orientation = VERTICAL
-        body.addView(replies, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        status.apply {
-            style(Type.BODY_SMALL, theme.onSurfaceVariant)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            setText(R.string.pintiv_thread_loading)
-        }
-        body.addView(status, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
-        scroll.isVerticalScrollBarEnabled = false
-        scroll.addView(body)
-        card.addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        card.addView(buildInput(), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        bindHeader(ThreadAuthor.TESTER.takeIf { !pin.mine } ?: ThreadAuthor.YOU, null, pin.version, pin.statusId)
-        renderUpvote()
-        renderRepliesCount()
-    }
-
-    private fun buildInput(): View {
-        val wrap = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(dp(12), 0, dp(12), dp(12))
-        }
-        val pill = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(theme.surfaceContainer, dpF(24f))
-            setPadding(dp(16), 0, dp(4), 0)
-            minimumHeight = dp(48)
-        }
-        field.apply {
-            style(Type.BODY_MEDIUM, theme.onSurface)
-            setHint(R.string.pintiv_add_to_this)
-            setHintTextColor(theme.onSurfaceVariant)
-            background = null
-            setPadding(0, dp(12), dp(8), dp(12))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            // The API takes at most 2,000 characters.
-            filters = arrayOf(InputFilter.LengthFilter(MAX_REPLY))
-            maxLines = 4
-            if (android.os.Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: android.text.Editable?) = safely("reply text") { renderSend() }
-            })
-        }
-        pill.addView(field, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        send.apply {
-            setImageDrawable(IconDrawable(context, Icon.ARROW_UP, 12f, theme.onPrimary))
-            scaleType = ImageView.ScaleType.CENTER
-            val inset = dp(8)
-            background = ripple(InsetDrawable(GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(theme.primary) }, inset),
-                InsetDrawable(GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.BLACK) }, inset))
-            isClickable = true
-            isFocusable = true
-            contentDescription = context.getString(R.string.pintiv_send_reply)
-            setOnClickListener { safely("reply") { sendReply() } }
-        }
-        pill.addView(send, LayoutParams(dp(48), dp(48)))
-        wrap.addView(pill, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        failure.apply {
-            style(Type.BODY_SMALL, theme.onErrorContainer)
-            setText(R.string.pintiv_reply_failed)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
-            visibility = GONE
-        }
-        wrap.addView(failure, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
-        renderSend()
-        return wrap
-    }
-
-    fun cardWidth(rootWidth: Int): Int = minOf(dp(328), (rootWidth - dp(32)).coerceAtLeast(dp(200)))
-
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST))
-    }
-
-    override fun dispatchDraw(canvas: Canvas) {
-        // The pointer toward the pin, above the card (or below it when the card sits above the pin).
-        val px = pointerX.coerceIn(dpF(20f), (width - dpF(20f)).coerceAtLeast(dpF(20f)))
-        pointerPath.reset()
-        val h = dpF(8f)
-        if (pointerUp) {
-            pointerPath.moveTo(px - h, h + 1); pointerPath.lineTo(px, 0f); pointerPath.lineTo(px + h, h + 1)
-        } else {
-            val b = height.toFloat()
-            pointerPath.moveTo(px - h, b - h - 1); pointerPath.lineTo(px, b); pointerPath.lineTo(px + h, b - h - 1)
-        }
-        pointerPath.close()
-        canvas.drawPath(pointerPath, pointerPaint)
-        super.dispatchDraw(canvas)
-    }
-
-    private fun bindHeader(author: ThreadAuthor, createdAt: Long?, version: String?, statusId: String?) {
-        val parts = ArrayList<String>(3)
-        parts.add(context.getString(AuthorLabels.commentLabel(author)))
-        createdAt?.let { at ->
-            try {
-                parts.add(android.text.format.DateUtils.getRelativeTimeSpanString(at, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS).toString())
-            } catch (_: Throwable) {
-            }
-        }
-        version?.takeIf { it.isNotEmpty() }?.let { parts.add(it) }
-        header.text = parts.joinToString(" · ")
-        val st = statuses.firstOrNull { it.id == statusId }
-        if (st != null) {
-            val c = st.color ?: theme.onSurfaceVariant
-            chip.text = st.name
-            chip.setTextColor(c)
-            chip.background = rounded(withAlpha(c, 0.14f), dpF(6f))
-            chip.contentDescription = st.name
-            chip.visibility = VISIBLE
-        } else {
-            chip.visibility = GONE
-        }
-    }
-
-    fun bindThread(t: PinThread) {
-        bindHeader(t.author, t.createdAtMillis, t.version, t.statusId)
-        comment.text = t.comment
-        // An upvote waiting for its answer keeps the card's state; its answer sets it.
-        if (!upvoteBusy) {
-            upvotes = t.upvotes
-            upvoted = t.upvoted
-            renderUpvote()
-        }
-        replyCount = t.replies.size
-        renderRepliesCount()
-        replies.removeAllViews()
-        if (t.replies.isNotEmpty()) {
-            replies.addView(View(context).apply { setBackgroundColor(theme.outlineVariant) }, LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(8)
-                bottomMargin = dp(4)
-            })
-        }
-        for (r in t.replies.takeLast(MAX_REPLIES_SHOWN)) addReply(r)
-        status.visibility = GONE
-    }
-
-    private fun addReply(r: PinReply) {
-        val box = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
-            isFocusable = true
-        }
-        val who = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val label = context.getString(AuthorLabels.replyLabel(r.author))
-        who.addView(TextView(context).apply { style(Type.LABEL_MEDIUM, theme.onSurface); text = label })
-        if (r.author == ThreadAuthor.TEAM) {
-            who.addView(TextView(context).apply {
-                style(Type.LABEL_MEDIUM, theme.onPrimaryContainer)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                setText(R.string.pintiv_team_badge)
-                setPadding(dp(6), 0, dp(6), 0)
-                background = rounded(theme.primaryContainer, dpF(4f))
-                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
-        }
-        box.addView(who)
-        box.addView(TextView(context).apply { style(Type.BODY_MEDIUM, theme.onSurface); text = r.text })
-        box.contentDescription = "$label. ${r.text}"
-        replies.addView(box)
-    }
-
-    fun showLoadFailed() {
-        status.setText(R.string.pintiv_thread_failed)
-        status.visibility = VISIBLE
-    }
-
-    /** An upvote request is waiting for the server: the toggle takes no tap meanwhile. */
-    private var upvoteBusy = false
-
-    private fun toggleUpvote() {
-        if (upvoteBusy) return
-        val before = UpvoteState(upvotes, upvoted)
-        upvoteBusy = true
-        upvoted = !upvoted
-        upvotes = (upvotes + if (upvoted) 1 else -1).coerceAtLeast(0)
-        renderUpvote()
-        actions.upvote(upvoted, before)
-    }
-
-    fun upvoteDone() {
-        upvoteBusy = false
-    }
-
-    fun setUpvote(count: Int, on: Boolean) {
-        upvotes = count.coerceAtLeast(0)
-        upvoted = on
-        renderUpvote()
-    }
-
-    private fun renderUpvote() {
-        val label = context.getString(if (upvoted) R.string.pintiv_upvoted else R.string.pintiv_upvote)
-        upvote.text = context.getString(R.string.pintiv_upvote_button, upvotes, label)
-        val fg = if (upvoted) theme.onPrimary else theme.primary
-        upvote.style(Type.LABEL_LARGE, fg)
-        val tri = IconDrawable(context, Icon.TRIANGLE_UP, 10f, fg)
-        tri.setBounds(0, 0, dp(10), dp(9))
-        upvote.setCompoundDrawablesRelative(tri, null, null, null)
-        upvote.setPaddingRelative(dp(12), 0, dp(14), 0)
-        val inset = dp(8)
-        val shape = if (upvoted) rounded(theme.primary, dpF(16f)) else rounded(0, dpF(16f), theme.primary, dp(1))
-        upvote.background = ripple(InsetDrawable(shape, 0, inset, 0, inset), InsetDrawable(rounded(Color.BLACK, dpF(16f)), 0, inset, 0, inset))
-        upvote.contentDescription = context.getString(R.string.pintiv_upvote_description, upvotes, label)
-        upvote.isSelected = upvoted
-    }
-
-    private fun renderRepliesCount() {
-        repliesCount.text = if (replyCount == 1) context.getString(R.string.pintiv_replies_one) else context.getString(R.string.pintiv_replies_many, replyCount)
-        repliesCount.visibility = if (replyCount > 0) VISIBLE else GONE
-    }
-
-    private fun renderSend() {
-        val ok = !sending && field.text?.toString()?.isNotBlank() == true
-        send.isEnabled = ok
-        send.alpha = if (ok) 1f else 0.38f
-        field.isEnabled = !sending
-    }
-
-    private fun sendReply() {
-        val text = field.text?.toString()?.trim() ?: return
-        if (text.isEmpty() || sending) return
-        sending = true
-        failure.visibility = GONE
-        field.hint = context.getString(R.string.pintiv_sending_reply)
-        send.contentDescription = context.getString(R.string.pintiv_sending_reply)
-        renderSend()
-        actions.reply(text) { reply ->
-            sending = false
-            send.contentDescription = context.getString(R.string.pintiv_send_reply)
-            field.setHint(R.string.pintiv_add_to_this)
-            if (reply != null) {
-                field.setText("")
-                if (replies.childCount == 0) {
-                    replies.addView(View(context).apply { setBackgroundColor(theme.outlineVariant) }, LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
-                        topMargin = dp(8)
-                        bottomMargin = dp(4)
-                    })
-                }
-                addReply(reply)
-                replyCount++
-                renderRepliesCount()
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
-            } else {
-                failure.visibility = VISIBLE
-            }
-            renderSend()
-        }
-    }
-
-    fun hideKeyboard() {
-        try {
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-            imm?.hideSoftInputFromWindow(windowToken, 0)
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun control(name: String): View? = when (name) {
-        "Upvote" -> upvote
-        "Field" -> field
-        "Send" -> send
-        else -> null
-    }
-
-    fun typeReply(text: String): Boolean {
-        field.setText(text)
-        return true
-    }
-
-    val isReplyFailed: Boolean get() = failure.visibility == VISIBLE
-    val upvoteText: String get() = upvote.text?.toString() ?: ""
-
-    companion object {
-        const val MAX_REPLY: Int = 2000
-        const val MAX_REPLIES_SHOWN: Int = 200
-    }
-}
-
 /** TalkBack announces the card as a pane (API 28+). */
 private fun View.accessibilityPaneTitleCompat(title: String) {
     if (android.os.Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = title
@@ -1158,7 +813,7 @@ private fun View.accessibilityPaneTitleCompat(title: String) {
 internal val OverlayRootView.safeInsets: SafeInsets get() = currentSafe
 
 /**
- * An edge marker (spec §13, frame 3c): a pintiv-blue pill, "↑ n above" or "↓ n below", for pins whose target is off
+ * An edge marker: a pintiv-blue pill, "↑ n above" or "↓ n below", for pins whose target is off
  * screen. A tap opens the nearest one's thread at the marker. TalkBack reads it as a button with its count.
  */
 @SuppressLint("ViewConstructor")

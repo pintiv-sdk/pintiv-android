@@ -72,7 +72,7 @@ internal object TourMainScheduler {
 
 /**
  * Where the tour reads the config: the network's (feedback-net's config in memory), or the debug fake network's
- * (`PintivFakeNetwork.tour`), which also replaces T1b's fetch.
+ * (`PintivFakeNetwork.tour`), which also replaces the unanchored where-to-find tip's fetch.
  */
 @OptIn(dev.pintiv.feedback.net.PintivInternalApi::class)
 internal object TourOverrides {
@@ -82,7 +82,11 @@ internal object TourOverrides {
     @Volatile
     var fetchConfig: ((done: () -> Unit) -> Unit)? = null
 
-    /** The open's own request (`GET /v1/sdk/config`), on the SDK's network thread; [done] runs on the main thread. */
+    /**
+     * The open's own request (`GET /v1/sdk/config`), with its bounds (the copy in memory while it's fresh; else the
+     * request already running, or a new one within 5 s and 60 an hour), on the SDK's network thread; [done] runs on
+     * the main thread.
+     */
     fun networkFetch(done: () -> Unit) {
         dev.pintiv.feedback.net.PintivNetwork.refreshConfig { safely("tour config") { done() } }
     }

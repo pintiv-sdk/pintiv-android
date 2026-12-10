@@ -71,6 +71,9 @@ internal object SheetTheme {
             )
     }
 
+    /** A destructive text button's color ("Remove anyway"): Material 3's error tone, light or dark. */
+    fun errorText(theme: PintivTheme): Int = if (isDark(theme)) 0xFFF2B8B5.toInt() else 0xFFB3261E.toInt()
+
     /** The touch ripple on the sheet: on-surface at 12%, visible on the light and the dark sheet. */
     fun ripple(theme: PintivTheme): Int = withAlpha(theme.onSurface, 0.12f)
 }

@@ -26,7 +26,7 @@ import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
 /**
- * The composer (frames 3:3482, 3:3550, 5:577 and 5:752): the title, the screenshot's thumbnail with "Review", the
+ * The composer: the title, the screenshot's thumbnail with "Review", the
  * required comment, the optional type chips, "Get updates on this", Send and the footer; the error banner with "Try
  * again" and Close after a failure. Compact (title, comment, Send) while the pin can still move.
  */
@@ -42,7 +42,7 @@ internal class ComposerView(
         fun onTypeChosen(type: FeedbackType?)
         fun onReview()
 
-        /** "Remove" under the thumbnail (frame 6b): the screenshot goes, and the feedback sends without it. */
+        /** "Remove" under the thumbnail: the screenshot goes, and the feedback sends without it. */
         fun onRemoveShot()
         fun onUpdates()
         fun onSend()
@@ -83,10 +83,15 @@ internal class ComposerView(
     private val footer = TextView(context)
     private var binding = false
 
-    /** "Similar on this screen" (frame 2), under the comment while it's written. */
+    /** Offline: the note above Send while the device has no network. */
+    val offlineNote = OfflineNoteView(context, theme)
+    private var offline = false
+    private var noteAllowed = false
+
+    /** "Similar on this screen", under the comment while it's written. */
     val similar = SimilarSection(context, theme) { item -> callbacks.onSimilarUpvote(item) }
 
-    /** "Powered by pintiv" (§11), at the very bottom, when the config keeps it on. */
+    /** "Powered by pintiv", at the very bottom, when the config keeps it on. */
     val poweredBy = PoweredByFooter(context, theme) { callbacks.onPoweredBy() }
     private var similarItems: List<SimilarEntry> = emptyList()
     private var similarStatuses: List<PinStatus> = emptyList()
@@ -102,13 +107,14 @@ internal class ComposerView(
             isFocusable = true
             accessibilityHeading()
         }
-        // The heading isn't part of the scrolling page: the sheet pins it above, so it stays on screen while typing
-        // (round 4), with the keyboard up and large text.
+        // The heading isn't part of the scrolling page: the sheet pins it above, so it stays on screen while typing,
+        // with the keyboard up and large text.
         title.setPadding(dp(24), 0, dp(24), dp(16))
         buildCommentRow()
         addView(similar, lp().apply { topMargin = dp(16) })
         buildChips()
         buildUpdatesRow()
+        addView(offlineNote, lp().apply { topMargin = dp(12) })
         buildSend()
         buildFailureButtons()
         footer.apply {
@@ -191,7 +197,7 @@ internal class ComposerView(
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         thumbColumn.addView(reviewLabel, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        // "Remove" under the thumbnail (frame 6b): a text button in a 48 dp target, apart from the thumbnail's own tap.
+        // "Remove" under the thumbnail: a text button in a 48 dp target, apart from the thumbnail's own tap.
         shotColumn.apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -199,7 +205,7 @@ internal class ComposerView(
         shotColumn.addView(thumbColumn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         removeShot.apply {
             setText(dev.pintiv.feedback.ui.R.string.pintiv_remove)
-            // Frame 2: right under Review, smaller and gray; its 48 dp target reaches down, the text sits at its top.
+            // Right under Review, smaller and gray; its 48 dp target reaches down, the text sits at its top.
             style(Type.LABEL_MEDIUM, theme.onSurfaceVariant)
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             minHeight = dp(48)
@@ -245,7 +251,8 @@ internal class ComposerView(
             setAccessibilityDelegate(object : AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.hintText = context.getString(dev.pintiv.feedback.ui.R.string.pintiv_comment_description)
+                    AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text,
+                        context.getString(dev.pintiv.feedback.ui.R.string.pintiv_comment_description))
                     if (android.os.Build.VERSION.SDK_INT >= 28) info.maxTextLength = Draft.MAX_COMMENT_CHARS
                 }
             })
@@ -400,10 +407,19 @@ internal class ComposerView(
         failureButtons.visibility = if (failed) VISIBLE else GONE
         tryAgain.isEnabled = draft.comment.isNotBlank()
         footer.visibility = if (expanded && !failed && !busy) VISIBLE else GONE
+        // The offline note: on the full comment sheet, before a send or a failure (Send itself keeps its words).
+        noteAllowed = expanded && !failed && !busy
+        offlineNote.visibility = if (noteAllowed && offline) VISIBLE else GONE
         poweredBy.visibility = if (expanded && poweredByShown) VISIBLE else GONE
-        // Only on the full comment sheet (frame 2), where an upvote is taken.
+        // Only on the full comment sheet, where an upvote is taken.
         similar.visibility = if (similarItems.isNotEmpty() && expanded && !failed && !busy) VISIBLE else GONE
         footer.setText(if (draft.hasScreenshot) dev.pintiv.feedback.ui.R.string.pintiv_footer else dev.pintiv.feedback.ui.R.string.pintiv_footer_text_only)
+    }
+
+    /** Offline: whether the device has no network now (the note above Send). */
+    fun setOffline(on: Boolean) {
+        offline = on
+        offlineNote.visibility = if (noteAllowed && offline) VISIBLE else GONE
     }
 
     /** Sending's text, for the announcement. */

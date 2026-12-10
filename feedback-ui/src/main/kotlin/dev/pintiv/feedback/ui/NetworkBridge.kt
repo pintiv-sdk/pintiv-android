@@ -28,6 +28,8 @@ internal object NetworkSender : FeedbackSender {
 
     override val countsItsOwnEvents: Boolean get() = true
 
+    override val outbox: OutboxAccess get() = NetworkOutbox
+
     override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
         try {
             val key = submission.idempotencyKey
@@ -60,8 +62,10 @@ internal object NetworkSender : FeedbackSender {
             PintivNetwork.setAnchor(if (pin != null) submission.anchorJson else null)
             PintivNetwork.setWantsUpdates(if (submission.wantsUpdates) true else null)
             PintivNetwork.setAnnotations(if (shot != null) submission.annotations.map { it.toNet() } else emptyList())
+            PintivNetwork.setImages(submission.images)
             inFlight[key] = mutableListOf(done)
-            PintivNetwork.submit(scope) { result ->
+            // Offline: a send that finds no connection is saved on the device (SAVED_OFFLINE) and sends itself later.
+            PintivNetwork.submitOrSave(scope) { result ->
                 val o = outcome(result)
                 if (o.isSuccess) remember(key)
                 inFlight.remove(key)?.forEach { cb -> safely("send answer") { cb(o) } }
@@ -108,7 +112,11 @@ internal object NetworkSender : FeedbackSender {
     /** The network's result as the composer's outcome: success only on a 2xx (the network layer's own rule). */
     fun outcome(result: PintivResult<*>): SendOutcome = when (result) {
         is PintivResult.Success -> SendOutcome.Response(201)
-        is PintivResult.Failure -> result.error.httpStatus?.let { SendOutcome.Response(it) } ?: SendOutcome.NoResponse
+        is PintivResult.Failure -> if (result.error.kind == PintivError.Kind.SAVED_OFFLINE) {
+            SendOutcome.SavedOffline
+        } else {
+            result.error.httpStatus?.let { SendOutcome.Response(it) } ?: SendOutcome.NoResponse
+        }
     }
 }
 

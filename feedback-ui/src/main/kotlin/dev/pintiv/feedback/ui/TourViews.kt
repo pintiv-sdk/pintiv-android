@@ -27,11 +27,10 @@ import dev.pintiv.feedback.PintivTheme
 import dev.pintiv.feedback.core.pintivExcludedFromCapture
 import java.lang.ref.WeakReference
 
-// The intro tour's bubbles (frames T1 99:3597, T1b 99:3637, T2 99:3702, T3 99:3760, T4 99:3832), as on iOS: the dark
-// tour tip (12 dp corners, 12/14/10/14 dp padding, 14 sp medium text on a 20 sp line) and under the text one footer row:
-// the step dots (T2 to T4, 1 to 3 of 3) at its start and the action ("Got it" or "Skip tips") at its end. A 14 × 8 dp
-// pointer aims at what the tip is about. T1 also dims the app (black, 45 %) around the anchored view, which stays lit
-// inside a 2 dp pintiv-blue outline.
+// The intro tour's bubbles, as on iOS: the dark tour tip (12 dp corners, 12/14/10/14 dp padding, 14 sp medium text on a
+// 20 sp line) and under the text one footer row: the step dots (the pin-mode tips, 1 to 3 of 3) at its start and the
+// action ("Got it" or "Skip tips") at its end. A 14 × 8 dp pointer aims at what the tip is about. The anchored tip also
+// dims the app (black, 45 %) around the anchored view, which stays lit inside a 2 dp pintiv-blue outline.
 
 /** The bubble's sizes and colors, in dp and sp. */
 internal object TourBubbleSpec {
@@ -56,7 +55,10 @@ internal object TourBubbleSpec {
     const val BUTTON_ON_DARK: Int = 0xFFBCBFFF.toInt()
     const val BUTTON_ON_LIGHT: Int = 0xFF2504FD.toInt()
 
-    /** The design's widths: 300 dp (T1 to T3), 280 dp (T4); T1b spans the screen less 16 dp a side (null). */
+    /**
+     * The design's widths: 300 dp (anchored, pin-mode and comment-box tips), 280 dp (after-send tip); the unanchored
+     * tip spans the screen less 16 dp a side (null).
+     */
     fun preferredWidthDp(tip: TourTip): Int? = when (tip) {
         TourTip.WHERE_TO_FIND_TEXT -> null
         TourTip.AFTER_SEND -> 280
@@ -69,7 +71,7 @@ internal object TourBubbleSpec {
         return if (l < 0.5) BUTTON_ON_DARK else BUTTON_ON_LIGHT
     }
 
-    /** The bubble's width for [tip]: its design width, at most [maxWidth] (T1b takes all of it). Pixels. */
+    /** The bubble's width for [tip]: its design width, at most [maxWidth] (the unanchored tip takes it all). Pixels. */
     fun widthPx(tip: TourTip, maxWidth: Int, density: Float): Int {
         val preferred = preferredWidthDp(tip)?.let { Math.round(it * density) } ?: maxWidth
         return minOf(preferred, maxWidth).coerceAtLeast(0)
@@ -90,14 +92,14 @@ internal object TourLayout {
 
     const val MARGIN_DP: Float = 16f
 
-    /** T1: the pointer 39 dp in from the bubble's start, its tip 4 dp under the anchor (frame 99:3597). */
+    /** The anchored tip: the pointer 39 dp in from the bubble's start, its tip 4 dp under the anchor. */
     const val SPOTLIGHT_GAP_DP: Float = 4f
     const val SPOTLIGHT_POINTER_INSET_DP: Float = 39f
 
-    /** T3: the pointer's tip 4 dp above the comment sheet's top (frame 99:3760). */
+    /** The comment-box tip: the pointer's tip 4 dp above the comment sheet's top. */
     const val SHEET_GAP_DP: Float = 4f
 
-    /** T1b: 8 dp above a bottom navigation bar, else 16 dp above the system bars (frame 99:3637). */
+    /** The unanchored tip: 8 dp above a bottom navigation bar, else 16 dp above the system bars. */
     const val NAV_BAR_GAP_DP: Float = 8f
 
     /** The widest a bubble gets: the screen less 16 dp a side, inside the safe area. */
@@ -105,7 +107,7 @@ internal object TourLayout {
         (width - safeLeft - safeRight - 2 * MARGIN_DP * density).coerceAtLeast(0f)
 
     /**
-     * T1 (frame 99:3597): under the spotlit view, its start on the view's, the pointer 39 dp in; above the view when
+     * The anchored tip: under the spotlit view, its start on the view's, the pointer 39 dp in; above the view when
      * there's no room under it and it's in the bottom half. Inside the safe area less the margins.
      */
     fun spotlight(
@@ -131,7 +133,7 @@ internal object TourLayout {
     }
 
     /**
-     * T1b (frame 99:3637): the screen's width less 16 dp a side (inside the safe area), at the bottom: 8 dp above a
+     * The unanchored tip: the screen's width less 16 dp a side (inside the safe area), at the bottom: 8 dp above a
      * bottom navigation bar ([navBarTop], its top), else 16 dp above the system bars.
      */
     fun bottom(
@@ -145,7 +147,10 @@ internal object TourLayout {
         return Placement(left, top, w, bubbleH, w / 2f, TourPointer.NONE)
     }
 
-    /** T2 in the hint pill's place: centered on ([cx], [cy]), inside the safe area less the margins and below [topLimit]. */
+    /**
+     * The pin-mode tip in the hint pill's place: centered on ([cx], [cy]), inside the safe area less the margins and
+     * below [topLimit].
+     */
     fun centered(
         cx: Float, cy: Float, bubbleW: Float, bubbleH: Float,
         width: Float, height: Float, safeLeft: Float, safeTop: Float, safeRight: Float, safeBottom: Float, topLimit: Float, density: Float,
@@ -161,7 +166,7 @@ internal object TourLayout {
     }
 
     /**
-     * T3 (frame 99:3760): centered over the comment sheet's handle ([handleX]), right above the sheet ([sheetTop]),
+     * The comment-box tip: centered over the comment sheet's handle ([handleX]), right above the sheet ([sheetTop]),
      * pointing down at the handle, kept under [topLimit].
      */
     fun aboveSheet(
@@ -189,9 +194,9 @@ internal object TourLayout {
 }
 
 /**
- * One tour tip's bubble: the text, then one footer row (the dots, for T2 to T4, and the action). The bubble and its
- * pointer are drawn here; [pointer] and [pointerX] (from the view's left) place the pointer. TalkBack reads the text
- * with "Tip N of 3" (the dots are hidden from it), then the action.
+ * One tour tip's bubble: the text, then one footer row (the dots, for the pin-mode tips, and the action). The bubble
+ * and its pointer are drawn here; [pointer] and [pointerX] (from the view's left) place the pointer. TalkBack reads the
+ * text with "Tip N of 3" (the dots are hidden from it), then the action.
  */
 @SuppressLint("ViewConstructor")
 internal class TourBubbleView(
@@ -264,7 +269,7 @@ internal class TourBubbleView(
         }
     }
 
-    /** What TalkBack reads for the text: the words and, for T2 to T4, "Tip N of 3". */
+    /** What TalkBack reads for the text: the words and, for the pin-mode tips, "Tip N of 3". */
     val textBlockDescription: CharSequence get() = textBlock.contentDescription
 
     /** The text and the step, read as one by TalkBack. */
@@ -276,7 +281,7 @@ internal class TourBubbleView(
         contentDescription = listOfNotNull(fullText, step).joinToString(". ")
     }
 
-    /** The dots (T2 to T4), hidden from TalkBack. */
+    /** The dots (the pin-mode tips), hidden from TalkBack. */
     val dots: List<View>
 
     init {
@@ -384,7 +389,7 @@ internal class TourBubbleView(
     }
 
     companion object {
-        /** A pin mode tip (T2, T3) or T4 with the library's words, in [palette]'s bubble colors. */
+        /** A pin mode tip (tap, comment box or after send) with the library's words, in [palette]'s bubble colors. */
         fun pinModeTip(context: Context, tip: TourTip, bubble: Int, onBubble: Int, onButton: () -> Unit): TourBubbleView {
             val (message, button, hint) = when (tip) {
                 TourTip.TAP -> Triple(R.string.pintiv_tour_tap, R.string.pintiv_tour_skip_tips, R.string.pintiv_tour_skip_tips_hint)
@@ -400,8 +405,8 @@ internal class TourBubbleView(
 }
 
 /**
- * T1's scrim: black at 45 % over the app, with a cut-out (the anchored view, lit) and its 2 dp pintiv-blue outline. In
- * a window that takes no touches: every touch reaches the app.
+ * The anchored tip's scrim: black at 45 % over the app, with a cut-out (the anchored view, lit) and its 2 dp
+ * pintiv-blue outline. In a window that takes no touches: every touch reaches the app.
  */
 @SuppressLint("ViewConstructor")
 internal class TourScrimView(context: Context) : View(context) {
@@ -543,7 +548,7 @@ internal object ComposeTourAnchorAdapter : TourAnchor {
 }
 
 internal object TourAnchors {
-    /** The design's corners when the view has none of its own (frame 99:3597). */
+    /** The design's corners when the view has none of its own. */
     const val DEFAULT_CORNER_DP: Float = 12f
 
     /**
@@ -561,9 +566,10 @@ internal object TourAnchors {
     }
 
     /**
-     * The top of a bottom navigation bar on show in [root] (screen pixels), for T1b to sit above: a visible View named
-     * like one (Material's BottomNavigationView or NavigationBarView, or a BottomAppBar) in the window's bottom half.
-     * Looks through at most [MAX_VIEWS] views, on the main thread, only as T1b shows.
+     * The top of a bottom navigation bar on show in [root] (screen pixels), for the unanchored tip to sit above: a
+     * visible View named like one (Material's BottomNavigationView or NavigationBarView, or a BottomAppBar) in the
+     * window's bottom half. Looks through at most [MAX_VIEWS] views, on the main thread, only as the unanchored tip
+     * shows.
      */
     fun navBarTop(root: View?): Float? {
         if (root == null) return null
@@ -603,10 +609,10 @@ internal object TourAnchors {
 }
 
 /**
- * T1 and T1b's windows over the resumed activity, excluded from capture: panel windows that never take focus. T1: a
- * scrim window that takes no touches (the app dimmed around the anchor, every touch reaching the app), and the bubble's
- * window, which takes only its own touches and watches the others (a touch on the anchor counts it done if feedback
- * opens; a touch elsewhere closes it). T1b: the bubble's window only.
+ * The where-to-find tips' windows over the resumed activity, excluded from capture: panel windows that never take
+ * focus. The anchored tip: a scrim window that takes no touches (the app dimmed around the anchor, every touch
+ * reaching the app), and the bubble's window, which takes only its own touches and watches the others (a touch on the
+ * anchor counts it done if feedback opens; a touch elsewhere closes it). The unanchored tip: the bubble's window only.
  */
 internal class TourWindowPresenter(
     private val activityProvider: () -> Activity?,
@@ -647,7 +653,7 @@ internal class TourWindowPresenter(
             clipToPadding = false
         }
         // The action's own window: the only touches the tip takes. It watches the others (they go on to the app): for
-        // T1, one on the anchor or anywhere else.
+        // the anchored tip, one on the anchor or anywhere else.
         val action = TourActionRoot(ctx, b.button.text.toString(), b.fullText, onClick = { b.button.performClick() }, onOutside = { x, y ->
             val s = this.spotlight
             if (tip == TourTip.WHERE_TO_FIND && s != null) {
@@ -660,7 +666,7 @@ internal class TourWindowPresenter(
             if (tip == TourTip.WHERE_TO_FIND && spotlight != null) {
                 val sv = TourScrimView(ctx)
                 sv.spotlight = spotlight
-                // The whole screen, the system bars' strips included (frame 99:3597 dims the phone).
+                // The whole screen, the system bars' strips included (the design dims the whole phone).
                 val real = android.graphics.Point()
                 try {
                     @Suppress("DEPRECATION")
@@ -842,7 +848,7 @@ internal class TourWindowPresenter(
     /** The bubble on show (debug API and tests). */
     val bubbleView: TourBubbleView? get() = bubble
 
-    /** Whether T1's scrim shows (debug API and tests). */
+    /** Whether the anchored tip's scrim shows (debug API and tests). */
     val isScrimShowing: Boolean get() = scrim?.isAttachedToWindow == true
 
     /**

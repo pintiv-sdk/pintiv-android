@@ -22,7 +22,7 @@ import dev.pintiv.feedback.PintivEvent
 import dev.pintiv.feedback.PintivTheme
 import dev.pintiv.feedback.net.PintivNetwork
 
-/** The drawing tools' stroked icons, from the approved Figma frames (1a, 1b): SVG paths drawn with round caps. */
+/** The drawing tools' stroked icons, from the approved design: SVG paths drawn with round caps. */
 internal enum class StrokeIcon(val w: Float, val h: Float, val stroke: Float, val d: String) {
     PENCIL(45f, 45f, 5.29f, "M26.47 7.94L37.06 18.53M2.65 42.35V31.76L31.76 2.65L42.35 13.23L13.24 42.35H2.65Z"),
     ARROW(36f, 36f, 4f, "M2 34L34 2M34 20V2H16"),
@@ -76,7 +76,7 @@ internal class StrokeIconDrawable(context: Context, icon: StrokeIcon, widthDp: F
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** pintiv's logo (the pin mark and the wordmark, from the approved footer in frame 2), [heightDp] tall. */
+/** pintiv's logo (the pin mark and the wordmark, from the approved footer), [heightDp] tall. */
 internal class PintivLogoDrawable(context: Context, heightDp: Float, private val markColor: Int, private val wordColor: Int) : Drawable() {
     private val h = context.dpF(heightDp)
     private val scale = h / 28f
@@ -127,7 +127,7 @@ internal class PintivLogoDrawable(context: Context, heightDp: Float, private val
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 
     private companion object {
-        // From the approved frame's icons (72:2674, 72:2675, 72:2676), rounded to two decimals.
+        // From the approved design's icons, rounded to two decimals.
         const val MARK = "M3.68 20.59C1.95 18.94 0.77 16.81 0.27 14.48C-0.23 12.14 -0.03 9.71 0.87 7.5C1.76 5.28 3.29 3.39 5.27 2.05" +
             "C7.25 0.71 9.58 0 11.97 0C14.35 0 16.68 0.71 18.66 2.05C20.64 3.39 22.17 5.28 23.06 7.5C23.96 9.71 24.16 12.14 23.66 14.48" +
             "C23.16 16.81 21.98 18.94 20.25 20.59L12.96 27.6C12.69 27.86 12.34 28 11.97 28C11.59 28 11.24 27.86 10.97 27.6L3.68 20.59Z" +
@@ -163,7 +163,7 @@ internal class PintivLogoDrawable(context: Context, heightDp: Float, private val
     }
 }
 
-/** "Powered by pintiv" (§11): a small centered line at the bottom of the chooser, the comment sheet and My feedback. */
+/** "Powered by pintiv": a small centered line at the bottom of the chooser, the comment sheet and My feedback. */
 internal object PoweredBy {
     /** The page it opens: nothing about the app or the person is added. */
     const val URL: String = "https://pintiv.com/?utm_source=powered_by&utm_medium=sdk"
@@ -234,7 +234,7 @@ internal class PoweredByFooter(
 }
 
 /**
- * Similar feedback's timing (§5): from [MIN_CHARS] characters and after a [DEBOUNCE_MILLIS] pause, one request for
+ * Similar feedback's timing: from [MIN_CHARS] characters and after a [DEBOUNCE_MILLIS] pause, one request for
  * the text as it is then; a later answer for older text is dropped. Failures stay quiet (no list). The text is never
  * logged or kept beyond the request. Main thread.
  */
@@ -304,7 +304,7 @@ internal class SimilarController(
     }
 }
 
-/** The comment sheet's "Similar on this screen" (frame 2): up to 3 items, each with its upvote button. */
+/** The comment sheet's "Similar on this screen": up to 3 items, each with its upvote button. */
 @SuppressLint("ViewConstructor")
 internal class SimilarSection(context: Context, private val theme: PintivTheme, private val onUpvote: (SimilarEntry) -> Unit) : LinearLayout(context) {
     private val list = LinearLayout(context).apply { orientation = VERTICAL }
@@ -405,8 +405,8 @@ internal class SimilarSection(context: Context, private val theme: PintivTheme, 
     }
 }
 
-/** The rules of this task's gestures and answers. Pure, for the JVM tests. */
-internal object M2sRules {
+/** The rules of drag to scroll and of upvoting a similar item. Pure, for the JVM tests. */
+internal object GestureRules {
     /**
      * Drag to scroll: only in pin mode before a pin drops, with the drawing tools closed and nothing drawn (leaving
      * would drop the drawings), and no thread or filters open.

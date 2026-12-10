@@ -88,7 +88,7 @@ internal class Draft(
             }
         }
 
-    /** The pin's anchor as the API's JSON (`meta.anchor`, M2q2), read from the view tree when the pin was placed. */
+    /** The pin's anchor as the API's JSON (`meta.anchor`), read from the view tree when the pin was placed. */
     var anchorJson: String? = null
         set(value) {
             if (field != value) {
@@ -134,6 +134,27 @@ internal class Draft(
     var finalJpeg: ByteArray? = null
 
     val hasScreenshot: Boolean get() = screenshotJpeg != null
+
+    /** The images the person added (up to [ImageRules.MAX_IMAGES]), in order. Memory only. */
+    private val pickedImages = ArrayList<PickedImage>()
+    val images: List<PickedImage> get() = pickedImages
+
+    /** Adds [list] after the images already there, up to the cap; returns how many were added. */
+    fun addImages(list: List<PickedImage>): Int {
+        val room = ImageRules.remaining(pickedImages.size)
+        val add = list.take(room)
+        if (add.isEmpty()) return 0
+        pickedImages.addAll(add)
+        changed()
+        return add.size
+    }
+
+    fun removeImage(index: Int): PickedImage? {
+        if (index !in pickedImages.indices) return null
+        val gone = pickedImages.removeAt(index)
+        changed()
+        return gone
+    }
 
     fun addMask(r: NormalizedRect): Boolean {
         if (masks.size >= MAX_CUSTOMER_MASKS) return false
