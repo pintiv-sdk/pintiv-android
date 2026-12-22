@@ -3,6 +3,7 @@
 package dev.pintiv.feedback.ui
 
 import dev.pintiv.feedback.net.Author
+import dev.pintiv.feedback.net.BylineKind
 import dev.pintiv.feedback.net.FeatureLevel
 import dev.pintiv.feedback.net.PinScope
 import dev.pintiv.feedback.net.PinsQuery
@@ -10,6 +11,7 @@ import dev.pintiv.feedback.net.PintivError
 import dev.pintiv.feedback.net.PintivInternalApi
 import dev.pintiv.feedback.net.PintivNetwork
 import dev.pintiv.feedback.net.PintivResult
+import dev.pintiv.feedback.net.SdkByline
 import dev.pintiv.feedback.net.SdkPin
 
 /**
@@ -48,14 +50,22 @@ internal object NetworkPins : PinsClient {
         call({ cb -> PintivNetwork.fetchThread(id, cb) }, done, mapOffMain = true) { t ->
             PinThread(
                 t.id, author(t.author), t.comment, t.statusId, t.type?.let { fromNet(it) }, t.version, parseIsoMillis(t.createdAt),
-                t.upvotes, t.upvoted, t.replies.map { PinReply(it.id, author(it.author), it.text, parseIsoMillis(it.createdAt), it.imageUrls) },
-                reactions(t.reactions), t.imageUrls,
+                t.upvotes, t.upvoted,
+                t.replies.map {
+                    PinReply(
+                        it.id, author(it.author), it.text, parseIsoMillis(it.createdAt), it.imageUrls, NetworkReviewPins.reactions(it.reactions),
+                        byline(it.byline),
+                    )
+                },
+                reactions(t.reactions), t.imageUrls, NetworkReviewPins.reactions(t.emojiReactions), byline(t.byline),
             )
         }
     }
 
     override fun reply(id: String, text: String, done: (PinsAnswer<PinReply>) -> Unit) {
-        call({ cb -> PintivNetwork.sendReply(id, text, cb) }, done, mapOffMain = true) { r -> PinReply(r.id, author(r.author), r.text, parseIsoMillis(r.createdAt)) }
+        call({ cb -> PintivNetwork.sendReply(id, text, cb) }, done, mapOffMain = true) { r ->
+            PinReply(r.id, author(r.author), r.text, parseIsoMillis(r.createdAt), reactions = NetworkReviewPins.reactions(r.reactions), byline = byline(r.byline))
+        }
     }
 
     override fun upvote(id: String, upvoted: Boolean, done: (PinsAnswer<UpvoteState>) -> Unit) {
@@ -64,14 +74,50 @@ internal object NetworkPins : PinsClient {
 
     override fun react(id: String, key: String, on: Boolean, done: (PinsAnswer<ReactionsState>) -> Unit) {
         val k = dev.pintiv.feedback.net.ReactionKey.fromWire(key) ?: return done(PinsAnswer.Failed(PinsFailure.FAILED))
-        call({ cb -> PintivNetwork.setReaction(id, k, on, cb) }, done) { s -> ReactionsState(reactions(s.reactions), s.upvotes, s.upvoted) }
+        call({ cb -> PintivNetwork.setReaction(id, k, on, cb) }, done) { s ->
+            ReactionsState(reactions(s.reactions), s.upvotes, s.upvoted, NetworkReviewPins.reactions(s.emojiReactions))
+        }
+    }
+
+    override fun reactEmoji(id: String, replyId: String?, emoji: String, on: Boolean, from: String?, done: (PinsAnswer<ReactionsState>) -> Unit) {
+        call({ cb -> PintivNetwork.setEmojiReaction(id, replyId, emoji, on, from, cb) }, done) { s ->
+            ReactionsState(reactions(s.reactions), s.upvotes, s.upvoted, NetworkReviewPins.reactions(s.emojiReactions))
+        }
     }
 
     override fun image(url: String, done: (ByteArray?) -> Unit) {
         try {
-            PintivNetwork.fetchOwnImage(url) { r -> done((r as? dev.pintiv.feedback.net.PintivResult.Success)?.value) }
+            PintivNetwork.fetchOwnImage(url) { r -> safely("pin photo answer") { done((r as? dev.pintiv.feedback.net.PintivResult.Success)?.value) } }
         } catch (_: Throwable) {
             done(null)
+        }
+    }
+
+    override fun archive(id: String, on: Boolean, from: String, done: (PinsAnswer<Unit>) -> Unit) {
+        call({ cb -> PintivNetwork.setArchived(id, on, apiArchiveFrom(from), cb) }, done) { }
+    }
+
+    override fun deleteFeedback(id: String, done: (PinsAnswer<Unit>) -> Unit) {
+        call({ cb -> PintivNetwork.deleteFeedback(id, cb) }, done) { }
+    }
+
+    /** A reply closed by the team's action since (`409 edit_closed`) answers [PinsFailure.NOT_FOUND], as one that's gone. */
+    override fun deleteReply(id: String, replyId: String, done: (PinsAnswer<Unit>) -> Unit) {
+        try {
+            PintivNetwork.deleteReply(id, replyId) { r ->
+                safely("delete reply answer") {
+                    done(
+                        when (r) {
+                            is PintivResult.Success -> PinsAnswer.Ok(Unit)
+                            is PintivResult.Failure ->
+                                PinsAnswer.Failed(if (r.error.code == "edit_closed") PinsFailure.NOT_FOUND else failure(r.error.kind))
+                        },
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            UiLog.d("delete reply failed: ${t.javaClass.simpleName}")
+            FeedbackFlow.onMain(Runnable { done(PinsAnswer.Failed(PinsFailure.FAILED)) })
         }
     }
 
@@ -82,7 +128,7 @@ internal object NetworkPins : PinsClient {
      * Runs a network call and maps its answer. With [mapOffMain] (a thread's and a reply's dates), the mapping
      * runs on the SDK's background thread and [done] comes back on the main thread.
      */
-    private fun <N, U> call(
+    internal fun <N, U> call(
         start: (dev.pintiv.feedback.net.PintivCallback<N>) -> Unit,
         done: (PinsAnswer<U>) -> Unit,
         mapOffMain: Boolean = false,
@@ -90,22 +136,24 @@ internal object NetworkPins : PinsClient {
     ) {
         try {
             start(dev.pintiv.feedback.net.PintivCallback { result ->
-                fun answerOf(): PinsAnswer<U> = when (result) {
-                    is PintivResult.Success -> try {
-                        PinsAnswer.Ok(map(result.value))
-                    } catch (_: Throwable) {
-                        PinsAnswer.Failed(PinsFailure.FAILED)
+                safely("pins answer") {
+                    fun answerOf(): PinsAnswer<U> = when (result) {
+                        is PintivResult.Success -> try {
+                            PinsAnswer.Ok(map(result.value))
+                        } catch (_: Throwable) {
+                            PinsAnswer.Failed(PinsFailure.FAILED)
+                        }
+                        is PintivResult.Failure -> PinsAnswer.Failed(failure(result.error.kind))
                     }
-                    is PintivResult.Failure -> PinsAnswer.Failed(failure(result.error.kind))
-                }
-                if (mapOffMain && result is PintivResult.Success) {
-                    FeedbackFlow.offMain(Runnable {
+                    if (mapOffMain && result is PintivResult.Success) {
+                        FeedbackFlow.offMain(Runnable {
+                            val answer = answerOf()
+                            FeedbackFlow.onMain(Runnable { safely("pins answer mapped") { done(answer) } })
+                        })
+                    } else {
                         val answer = answerOf()
-                        FeedbackFlow.onMain(Runnable { safely("pins answer") { done(answer) } })
-                    })
-                } else {
-                    val answer = answerOf()
-                    safely("pins answer") { done(answer) }
+                        safely("pins answer done") { done(answer) }
+                    }
                 }
             })
         } catch (t: Throwable) {
@@ -113,6 +161,9 @@ internal object NetworkPins : PinsClient {
             FeedbackFlow.onMain(Runnable { done(PinsAnswer.Failed(PinsFailure.FAILED)) })
         }
     }
+
+    /** The archive routes' `from`: `menu`, `toast` (Undo on the snackbar) or `my_feedback`; anything else goes as `menu`. */
+    fun apiArchiveFrom(from: String): String = if (from == "toast" || from == "my_feedback") from else "menu"
 
     /** `403 feature_off` turns pins off quietly; `404` closes the thread; anything else is the failure state. */
     fun failure(kind: PintivError.Kind): PinsFailure = when (kind) {
@@ -129,7 +180,11 @@ internal object NetworkPins : PinsClient {
                 a.container?.let { c -> dev.pintiv.feedback.core.ScrollAnchor(c, a.scrollX, a.scrollY, a.contentWidth, a.contentHeight) },
             )
         },
+        byline = byline(p.byline),
     )
+
+    /** The server's byline for the UI, as it was sent; null without one. */
+    fun byline(b: SdkByline?): Byline? = b?.let { Byline(it.kind == BylineKind.IDENTIFIED, it.name, it.initial) }
 
     fun author(a: Author): ThreadAuthor = when (a) {
         Author.YOU -> ThreadAuthor.YOU

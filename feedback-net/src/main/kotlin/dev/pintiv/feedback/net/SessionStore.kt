@@ -30,6 +30,9 @@ internal interface SecureStore {
     /** The installation's random ID, made on first use and kept. */
     fun installId(): String
 
+    /** The installation's ID when one was made already, else null: never makes one. */
+    fun peekInstallId(): String? = null
+
     /** Replaces the installation's ID (after `reset()`). */
     fun replaceInstallId(id: String)
 
@@ -66,6 +69,8 @@ internal class MemoryStore(private var id: String = UUID.randomUUID().toString()
 
     override fun installId(): String = id
 
+    override fun peekInstallId(): String? = id
+
     override fun replaceInstallId(id: String) {
         this.id = id
     }
@@ -92,6 +97,14 @@ internal class KeystoreStore(context: Context, private val slot: StoreSlot = Sto
     private val keySession = keys(slot).first
     private val keyInstall = keys(slot).second
 
+    override fun peekInstallId(): String? = synchronized(lock) {
+        try {
+            prefs.getString(keyInstall, null)?.takeIf { INSTALL_ID.matches(it) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     override fun installId(): String = synchronized(lock) {
         val existing = try {
             prefs.getString(keyInstall, null)
@@ -100,6 +113,7 @@ internal class KeystoreStore(context: Context, private val slot: StoreSlot = Sto
         }
         if (existing != null && INSTALL_ID.matches(existing)) return existing
         val id = UUID.randomUUID().toString()
+        // (peekInstallId below reads the same name and never writes.)
         try {
             prefs.edit().putString(keyInstall, id).commit()
         } catch (_: Throwable) {
@@ -272,6 +286,24 @@ public object PintivUiSettings {
         val edit = (context.applicationContext ?: context).getSharedPreferences(KeystoreStore.FILE, Context.MODE_PRIVATE).edit()
         if (value == null) edit.remove(PREFIX + key) else edit.putString(PREFIX + key, value.take(maxChars.coerceIn(0, MAX_VALUE_CHARS)))
         edit.commit()
+    } catch (_: Throwable) {
+        false
+    }
+}
+
+/** `reset()`'s one boolean ([ResetState.KEY]) in the SDK's file. Off the main thread only; never throws. */
+internal object ResetFlagFile {
+    /** The stored value, or null when there is none or it can't be read. */
+    fun read(context: Context): Boolean? = try {
+        val prefs = (context.applicationContext ?: context).getSharedPreferences(KeystoreStore.FILE, Context.MODE_PRIVATE)
+        if (prefs.contains(ResetState.KEY)) prefs.getBoolean(ResetState.KEY, false) else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun write(context: Context, clean: Boolean): Boolean = try {
+        (context.applicationContext ?: context).getSharedPreferences(KeystoreStore.FILE, Context.MODE_PRIVATE)
+            .edit().putBoolean(ResetState.KEY, clean).commit()
     } catch (_: Throwable) {
         false
     }

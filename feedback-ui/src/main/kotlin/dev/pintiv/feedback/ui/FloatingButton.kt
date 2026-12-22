@@ -66,7 +66,10 @@ internal object FloatingButton {
             attach(activity, decor, onClick)
         } catch (t: Throwable) {
             UiLog.w("floating button failed: ${t.javaClass.simpleName}")
-            attached = null
+            // A window added before the error goes too (detach removes it), so nothing of the button is left behind.
+            detach()
+            // The activity's window going away under it is the platform's refusal, not pintiv's error.
+            if (t !is WindowManager.BadTokenException) failed("floating button setup", t)
         }
     }
 
@@ -93,8 +96,15 @@ internal object FloatingButton {
             clipToPadding = false
             setPadding(pad, pad, pad, pad)
         }
-        val button = ButtonView(ctx, FeedbackFlow.host?.theme?.primary ?: dev.pintiv.feedback.PintivTheme.DEFAULT_PRIMARY,
-            FeedbackFlow.host?.theme?.onPrimary ?: 0xFFFFFFFF.toInt())
+        // Branding's accent of the mode pintiv's UI is in (its forced theme, else the app's), from the newest config;
+        // without one, the app's primary (pintiv's blue by default), as before.
+        val brand = BrandingEnvironment.latest().let { b -> b.accent(b.night(BrandingEnvironment.systemNight(ctx))) }
+        val button = if (brand != null) {
+            ButtonView(ctx, brand, BrandColors.onAccent(brand))
+        } else {
+            ButtonView(ctx, FeedbackFlow.host?.theme?.primary ?: dev.pintiv.feedback.PintivTheme.DEFAULT_PRIMARY,
+                FeedbackFlow.host?.theme?.onPrimary ?: 0xFFFFFFFF.toInt())
+        }
         root.addView(button, FrameLayout.LayoutParams(buttonWidth, size))
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -155,7 +165,8 @@ internal object FloatingButton {
                         if (dragging) snap(a, bounds())
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                failed("floating button touch", t)
             }
             true
         }
@@ -194,10 +205,12 @@ internal object FloatingButton {
             duration = 200
             interpolator = DecelerateInterpolator()
             addUpdateListener {
-                val f = it.animatedValue as Float
-                a.lp.x = (startX + (endX - startX) * f).toInt()
-                a.lp.y = (startY + (endY - startY) * f).toInt()
-                if (attached === a) safely("floating button") { a.wm.updateViewLayout(a.root, a.lp) } else cancel()
+                safely("floating button snap") {
+                    val f = it.animatedValue as Float
+                    a.lp.x = (startX + (endX - startX) * f).toInt()
+                    a.lp.y = (startY + (endY - startY) * f).toInt()
+                    if (attached === a) safely("floating button") { a.wm.updateViewLayout(a.root, a.lp) } else cancel()
+                }
             }
             start()
         }
@@ -218,12 +231,13 @@ internal object FloatingButton {
             contentDescription = context.getString(description)
             elevation = context.dpF(6f)
             outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) =
+                override fun getOutline(view: View, outline: Outline) = safely("floating button outline") {
                     outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
             }
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = safely("floating button size") {
             // The glyph 24 dp high, centered (its tip at the bottom).
             val gh = context.dpF(24f)
             val s = gh / PinGlyph.HEIGHT
@@ -235,14 +249,14 @@ internal object FloatingButton {
             glyph.fillType = Path.FillType.EVEN_ODD
         }
 
-        override fun onDraw(canvas: Canvas) {
+        override fun onDraw(canvas: Canvas) = safely("floating button paint") {
             fill.alpha = if (isPressed) 220 else 255
             box.set(0f, 0f, width.toFloat(), height.toFloat())
             canvas.drawRoundRect(box, radius, radius, fill)
             canvas.drawPath(glyph, icon)
         }
 
-        override fun setPressed(pressed: Boolean) {
+        override fun setPressed(pressed: Boolean) = safely("floating button press") {
             super.setPressed(pressed)
             invalidate()
         }

@@ -8,9 +8,27 @@ internal data class PinReply(
     val createdAtMillis: Long?,
     /** Its images' links (your own replies only), at most 3. */
     val imageUrls: List<String> = emptyList(),
+    /** Its reactions, any emoji: those given, in the order first given (👍 is ordinary on a reply). */
+    val reactions: List<ReviewReactionUi> = emptyList(),
+    /** Who wrote it, as the server shows it; null from a server without bylines. */
+    val byline: Byline? = null,
 )
 
-/** A pin's thread (`GET /v1/sdk/feedback/{id}/thread`): never a screenshot, never a name. */
+/**
+ * Who wrote a comment or reply, as the server shows it to this caller (`byline`): [name] and [initial] are shown as
+ * they are (the SDK keeps no naming rules). [identified]: someone the app identified, shown with their initial.
+ */
+internal class Byline(val identified: Boolean, val name: String, val initial: String) {
+    override fun equals(other: Any?): Boolean =
+        other is Byline && other.identified == identified && other.name == name && other.initial == initial
+
+    override fun hashCode(): Int = (identified.hashCode() * 31 + name.hashCode()) * 31 + initial.hashCode()
+
+    // Never the name or the initial: logs carry kinds and counts only.
+    override fun toString(): String = "Byline(identified=$identified)"
+}
+
+/** A pin's thread (`GET /v1/sdk/feedback/{id}/thread`): never a screenshot; a name only as the server's [byline]. */
 internal data class PinThread(
     val id: String,
     val author: ThreadAuthor,
@@ -26,6 +44,10 @@ internal data class PinThread(
     val reactions: List<PinReaction> = emptyList(),
     /** The comment's images' links (your own feedback only), at most 3. */
     val imageUrls: List<String> = emptyList(),
+    /** Every emoji given on the feedback, any emoji, in the order first given (👍 is the upvote). */
+    val emojiReactions: List<ReviewReactionUi> = emptyList(),
+    /** Who wrote the comment, as the server shows it; null from a server without bylines. */
+    val byline: Byline? = null,
 )
 
 /** A status the app's users may see (`config.statuses`), with its color parsed. */
@@ -73,8 +95,28 @@ internal interface PinsClient {
     /** Adds ([on]) or takes back your reaction [key] (`PUT`/`DELETE .../reactions/{key}`) on the feedback [id]. */
     fun react(id: String, key: String, on: Boolean, done: (PinsAnswer<ReactionsState>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
 
+    /**
+     * Adds ([on]) or takes back any one [emoji] (`PUT`/`DELETE .../reactions/{emoji}`) on the feedback [id] ([replyId]
+     * null) or one of its replies; [from]: where it was picked. The answer's [ReactionsState.emoji] is the message's
+     * reactions now (on the feedback, with its upvotes).
+     */
+    fun reactEmoji(id: String, replyId: String?, emoji: String, on: Boolean, from: String?, done: (PinsAnswer<ReactionsState>) -> Unit) =
+        done(PinsAnswer.Failed(PinsFailure.FAILED))
+
     /** One of your images' bytes from its thread link; null when it can't be had (it then shows nothing). */
     fun image(url: String, done: (ByteArray?) -> Unit) = done(null)
+
+    /**
+     * Archives ([on]) your own feedback [id] for you only, or puts it back (`POST`/`DELETE /v1/sdk/me/feedback/{id}/archive`).
+     * [from] is where (`menu`, `toast` or `my_feedback`; the API's `from` takes `menu` or `my_feedback`). One attempt.
+     */
+    fun archive(id: String, on: Boolean, from: String, done: (PinsAnswer<Unit>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
+
+    /** Deletes your own feedback [id] for everyone (`DELETE /v1/sdk/feedback/{id}`). One attempt. */
+    fun deleteFeedback(id: String, done: (PinsAnswer<Unit>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
+
+    /** Deletes your own reply [replyId] on feedback [id] (`DELETE /v1/sdk/feedback/{id}/replies/{replyId}`). One attempt. */
+    fun deleteReply(id: String, replyId: String, done: (PinsAnswer<Unit>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
 }
 
 /** What pin mode needs to know to show pins: the level, whether this install is a tester, the statuses. */
@@ -119,6 +161,16 @@ internal object PinsEnvironment {
         s == null || s.level == PinsLevel.OFF
     } catch (_: Throwable) {
         true
+    }
+
+    /**
+     * The pins client in use (the debug fake's, else the network's), whatever pins' level now: a pin deleted during its
+     * upload is deleted with it once it lands, even after pin mode closed.
+     */
+    fun client(): PinsClient? = try {
+        override?.invoke()?.client ?: NetworkPins
+    } catch (_: Throwable) {
+        null
     }
 
     fun recordFeatureOff(level: PinsLevel) {

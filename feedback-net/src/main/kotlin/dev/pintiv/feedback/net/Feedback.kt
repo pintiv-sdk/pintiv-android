@@ -162,6 +162,10 @@ public class MyFeedbackItem internal constructor(
     public val newReplyCount: Int? = null,
     /** When it was marked fixed, ISO 8601, or null. */
     public val fixedAt: String? = null,
+    /** When the caller archived it, ISO 8601: only on `?archived=true`'s items. */
+    public val archivedAt: String? = null,
+    /** Until when it stays on the caller's archived list, ISO 8601: only on `?archived=true`'s items. */
+    public val listUntil: String? = null,
 ) {
     override fun toString(): String = "MyFeedbackItem($id, replies=$teamReplies, new=$hasNewReply)"
 }
@@ -221,6 +225,8 @@ internal object FeedbackParser {
                         upvoteCount = optCount(o.opt("upvoteCount")),
                         newReplyCount = optCount(o.opt("newReplyCount")),
                         fixedAt = (o.opt("fixedAt") as? String)?.let { ApiClient.clip(it, 64) },
+                        archivedAt = (o.opt("archivedAt") as? String)?.let { ApiClient.clip(it, 64) },
+                        listUntil = (o.opt("listUntil") as? String)?.let { ApiClient.clip(it, 64) },
                     ),
                 )
             }

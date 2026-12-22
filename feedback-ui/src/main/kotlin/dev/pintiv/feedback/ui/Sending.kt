@@ -14,6 +14,18 @@ internal interface FeedbackSender {
     /** Whether it reports "submitted" and "submitFailed" itself (the real network does); else the flow does. */
     val countsItsOwnEvents: Boolean get() = false
 
+    /**
+     * `Pintiv.reset()` reached [submission] before it was sent (held for Undo, or queued): keep it for the person of
+     * [ticket] (sent later as them, quietly). Senders without an outbox drop it.
+     */
+    fun keepForSender(ticket: Int, submission: Submission) = Unit
+
+    /**
+     * Whether it deletes, itself, a report the person withdrew that lands anyway (the network does, on the project and
+     * server it was sent to, and reports it to the outbox's events); else the flow deletes it with the pins client.
+     */
+    val deletesWithdrawnItself: Boolean get() = false
+
     /** Offline: where its sends that found no connection wait ([SendOutcome.SavedOffline]); null: none are saved. */
     val outbox: OutboxAccess? get() = null
 }
@@ -35,7 +47,16 @@ internal sealed class SendOutcome {
      */
     object SavedOffline : SendOutcome()
 
+    /**
+     * Saved on the device as [SavedOffline], but the server answered (`408`, `429` or `5xx` once the retries were spent):
+     * online, so it sends itself in a little while, not "when you're back online".
+     */
+    object SavedLater : SendOutcome()
+
     val isSuccess: Boolean get() = this is Response && status in 200..299
+
+    /** Saved on the device to send itself later ([SavedOffline] or [SavedLater]). */
+    val isSaved: Boolean get() = this == SavedOffline || this == SavedLater
 }
 
 /** One submission as it is sent: the `meta` fields the UI owns and the finished screenshot. */
@@ -47,9 +68,12 @@ internal class Submission(
     val pin: NormalizedPoint?,
     /** The JPEG with every mask painted in, or null for text-only. */
     val screenshotJpeg: ByteArray?,
-    val wantsUpdates: Boolean,
+    /** `meta.updates`: true (asked for them), false (turned off for this feedback) or null (no choice: absent). */
+    val wantsUpdates: Boolean?,
     /** How the screenshot was taken (`meta.capture`), or null. */
     val capture: CaptureFacts? = null,
+    /** The Screenshot privacy level it was masked at (`meta.screenshotHiding`), only with a screenshot. */
+    val screenshotHiding: String? = null,
     /** The screenshot's size in pixels (0 when there's none). */
     val imageWidth: Int = 0,
     val imageHeight: Int = 0,
@@ -143,7 +167,7 @@ internal class SendController(
         setState(
             when {
                 outcome.isSuccess -> SendState.SENT
-                outcome == SendOutcome.SavedOffline -> SendState.SAVED
+                outcome.isSaved -> SendState.SAVED
                 else -> SendState.FAILED
             },
         )

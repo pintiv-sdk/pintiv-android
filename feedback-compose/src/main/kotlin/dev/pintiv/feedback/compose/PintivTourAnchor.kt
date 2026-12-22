@@ -14,6 +14,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
+import dev.pintiv.feedback.core.PintivFailSafe
 import dev.pintiv.feedback.core.PintivTourAnchorTarget
 import dev.pintiv.feedback.core.PintivTourAnchors
 import java.lang.ref.WeakReference
@@ -26,18 +27,26 @@ import java.lang.ref.WeakReference
  *
  * [cornerRadius]: the spotlight's corners (12 dp when null).
  */
-public fun Modifier.pintivTourAnchor(cornerRadius: Dp? = null): Modifier = composed {
-    val view = LocalView.current
-    val density = LocalDensity.current
-    val radiusPx = cornerRadius?.let { with(density) { it.toPx() } }
-    val target = remember(view) { ComposeTourAnchor(view) }
-    target.cornerRadiusPx = radiusPx
-    DisposableEffect(target) {
-        PintivTourAnchors.set(target)
-        onDispose { PintivTourAnchors.clear(target) }
+public fun Modifier.pintivTourAnchor(cornerRadius: Dp? = null): Modifier =
+    PintivFailSafe.value(PintivFailSafe.Part.OTHER, "tour anchor", this) {
+        composed {
+            // The composable reads and effects stay outside a try (Compose doesn't allow one around them); the rest is
+            // guarded: an error leaves the content as it was.
+            val view = LocalView.current
+            val density = LocalDensity.current
+            val target = remember(view) { ComposeTourAnchor(view) }
+            PintivFailSafe.run(PintivFailSafe.Part.OTHER, "tour anchor setup") {
+                target.cornerRadiusPx = cornerRadius?.let { with(density) { it.toPx() } }
+            }
+            DisposableEffect(target) {
+                PintivFailSafe.run(PintivFailSafe.Part.OTHER, "tour anchor set") { PintivTourAnchors.set(target) }
+                onDispose { PintivFailSafe.run(PintivFailSafe.Part.OTHER, "tour anchor clear") { PintivTourAnchors.clear(target) } }
+            }
+            PintivFailSafe.value(PintivFailSafe.Part.OTHER, "tour anchor setup", this) {
+                this.onGloballyPositioned { PintivFailSafe.run(PintivFailSafe.Part.OTHER, "tour anchor position") { target.coordinates = WeakReference(it) } }
+            }
+        }
     }
-    this.onGloballyPositioned { target.coordinates = WeakReference(it) }
-}
 
 /** The modifier's anchor: its node's last placed bounds in the host view's window. */
 internal class ComposeTourAnchor(view: View) : PintivTourAnchorTarget {

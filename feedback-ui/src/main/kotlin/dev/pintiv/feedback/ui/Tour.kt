@@ -352,7 +352,10 @@ internal interface TourEnvironment {
     /** pintiv is configured and enabled (and the remote off switch isn't on). */
     fun allowed(): Boolean
 
-    /** pintiv's own UI is up or about to be: feedback mode, the chooser, the waiting pin, My feedback, the screenshot prompt. */
+    /**
+     * pintiv's own UI is up or about to be: feedback mode, the chooser, the waiting pin, My feedback, the screenshot
+     * feedback prompt.
+     */
     fun pintivUiShowing(): Boolean
 
     /** The project and host now (`key|baseUrl`), which a kept config must match. */
@@ -909,7 +912,9 @@ internal object Tour {
     private fun emit(event: TourEvent) {
         try {
             emitter?.invoke(event)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            // The app's own listener threw (inside `PintivFailSafe.host`): that is the app's, and goes on to it.
+            if (dev.pintiv.feedback.core.PintivFailSafe.isHost(t)) throw t
         }
     }
 
@@ -991,10 +996,6 @@ internal object Tour {
     val isConfigFetchScheduled: Boolean get() = configFetchTimer != null
 
     private inline fun guard(what: String, block: () -> Unit) {
-        try {
-            block()
-        } catch (t: Throwable) {
-            UiLog.w("$what failed: ${t.javaClass.simpleName}")
-        }
+        safely(what, block)
     }
 }

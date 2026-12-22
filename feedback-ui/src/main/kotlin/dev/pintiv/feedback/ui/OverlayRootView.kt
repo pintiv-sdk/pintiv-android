@@ -73,10 +73,24 @@ internal class OverlayRootView(
         fun onCollapse()
         fun onFirstDraw()
         fun signInMethods(): List<SignInMethod>
-        fun showUpdatesRow(): Boolean
+
+        /** How the dock's Updates chip shows (pintiv's sign-in, or the app's identity covering the person). */
+        fun updatesChip(): UpdatesChip
+
+        /** The Updates popover's two lines ("Updates go to …", "From your … account. Tap to turn off."), or null. */
+        fun updatesPopoverText(): Pair<String, String>? = null
+
+        /** A tap on the Updates popover: updates off for this feedback. */
+        fun onUpdatesPopoverTapped() = Unit
+
+        /** A touch outside the Updates popover and its chip: the popover closes, nothing changes. */
+        fun onUpdatesPopoverDismissed() = Unit
 
         /** Pins on for this pin mode (config and level), with its client; null: pins-off pin mode. */
         fun pinsSetup(): PinsSetup?
+
+        /** App Review in pin mode (a tester build with it on), with its client; null: none. */
+        fun reviewSetup(): ReviewSetup? = null
 
         /** The screen's name (`setScreen`), for the pins' query. */
         fun pinsScreen(): String?
@@ -115,6 +129,9 @@ internal class OverlayRootView(
     private var toast: SentToastView? = null
     private var doneBar: DoneBarView? = null
     private var sentMarkers: SentMarkersView? = null
+
+    /** The sent pins' tap targets: one per pin that opens, over its marker, while placing. */
+    private val sentTargets = ArrayList<SentPinTarget>()
     private var shotConfirm: ScreenshotConfirmView? = null
     private var discardDialog: View? = null
 
@@ -136,6 +153,20 @@ internal class OverlayRootView(
 
     /** Pins on: the pins, the filter button and the stepper; null with pins off. */
     var pinsLayer: PinsLayer? = null
+        private set
+
+    /** App Review on (a tester build): the team's review pins, their threads and the open-a-screen tip; else null. */
+    var reviewLayer: ReviewPinsLayer? = null
+        private set
+
+    /** The review pins moved or the tip came or went: the strip and the stepper keep clear of them. */
+    fun reviewLayoutChanged() {
+        val p = pinsLayer
+        if (p != null) p.reposition() else stripObstacles = reviewLayer?.obstacles.orEmpty()
+    }
+
+    /** Sample feedback (a sandbox key only, on screen only): null unless it shows now. */
+    var samplesLayer: SandboxSamplesLayer? = null
         private set
 
     /** The pins' filter button in the strip (pins on), placed by [StripLayout]. */
@@ -185,14 +216,16 @@ internal class OverlayRootView(
         dock.poweredByShown = session.features.poweredBy
         clipChildren = false
         setOnApplyWindowInsetsListener { _, insets ->
-            safe = SafeInsets.of(insets)
-            cutouts = cutoutRects(insets)
-            cornerRadii = cornerRadiiOf(insets)
-            applyInsets()
-            insets
+            safelyOr("sheet insets", insets) {
+                safe = SafeInsets.of(insets)
+                cutouts = cutoutRects(insets)
+                cornerRadii = cornerRadiiOf(insets)
+                applyInsets()
+                insets
+            }
         }
         viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
+            override fun onPreDraw(): Boolean = safelyOr("open first frame", true) {
                 try {
                     viewTreeObserver.removeOnPreDrawListener(this)
                 } catch (_: Throwable) {
@@ -200,19 +233,21 @@ internal class OverlayRootView(
                 if (!reportedFirstDraw) {
                     reportedFirstDraw = true
                     post {
-                        callbacks.onFirstDraw()
-                        if (session.spread && !session.spreadDone && screenshot != null) {
-                            session.spreadDone = true
-                            safely("spread") { startSpread() }
-                        } else {
-                            borderView?.reveal()
+                        safely("open first frame") {
+                            callbacks.onFirstDraw()
+                            if (session.spread && !session.spreadDone && screenshot != null) {
+                                session.spreadDone = true
+                                safely("spread") { startSpread() }
+                            } else {
+                                borderView?.reveal()
+                            }
+                            // The status bar hides once feedback mode shows: hiding it relays out the app's window behind
+                            // too, which shouldn't delay the frozen screen's first frame.
+                            safely("status bar") { applyStatusBar() }
                         }
-                        // The status bar hides once feedback mode shows: hiding it relays out the app's window behind
-                        // too, which shouldn't delay the frozen screen's first frame.
-                        safely("status bar") { applyStatusBar() }
                     }
                 }
-                return true
+                true
             }
         })
         sheet.onDragDown = { dy, done -> safely("sheet drag") { onSheetDrag(dy, done) } }
@@ -220,9 +255,9 @@ internal class OverlayRootView(
         sheet.addOnLayoutChangeListener { _, _, top, _, _, _, oldTop, _, _ ->
             if (top != oldTop) post { safely("sheet top") { updateSheetTop(animate = true) } }
         }
-        dock.onKeyboardSettled = { updateSheetTop(animate = true); placeToast() }
+        dock.onKeyboardSettled = { updateSheetTop(animate = true); placeToast(); placeUpdatesPopover() }
         dock.addOnLayoutChangeListener { _, _, top, _, _, _, oldTop, _, _ ->
-            if (top != oldTop) post { safely("dock top") { updateSheetTop(animate = true); placeToast(); placeAdjustTip() } }
+            if (top != oldTop) post { safely("dock top") { updateSheetTop(animate = true); placeToast(); placeAdjustTip(); placeUpdatesPopover() } }
         }
         render()
     }
@@ -230,6 +265,9 @@ internal class OverlayRootView(
     /** Builds the children for the session's mode, then shows its stage. */
     fun render() {
         tapHintSuppressed = false
+        reviewLayer?.release()
+        reviewLayer = null
+        samplesLayer.also { samplesLayer = null }?.release()
         pinsLayer?.release()
         pinsLayer = null
         removeAllViews()
@@ -246,11 +284,13 @@ internal class OverlayRootView(
         toast = null
         doneBar = null
         sentMarkers = null
+        sentTargets.clear()
         shotConfirm = null
         sheetShown = false
         // The tour's tips go with the old children (a mode change); each is offered once per overlay.
         tapTip = null
         adjustTip = null
+        updatesPopover = null
         if (session.mode == OverlayMode.SCREENSHOT && session.bitmap != null) {
             setBackgroundColor(Color.BLACK)
             setOnClickListener(null)
@@ -337,6 +377,7 @@ internal class OverlayRootView(
         addView(cancel, LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.START))
         val shot = screenshot
         if (shot != null) startPins(shot)
+        shot?.samplesTapInterceptor = { samplesLayer?.handleCanvasTap() == true }
         // pinHere's spread: from the very first frame, nothing of the tint, the border or the strip yet.
         if (shot != null && session.spread && !session.spreadDone && animationsEnabled(context)) {
             shot.setSpread(0f, 0f, 0f)
@@ -582,7 +623,7 @@ internal class OverlayRootView(
         val anim = android.animation.ValueAnimator.ofFloat(0f, end).apply {
             duration = SpreadGeometry.SPREAD_MILLIS
             interpolator = android.view.animation.DecelerateInterpolator(1.5f)
-            addUpdateListener { va -> shot.setSpread(cx, cy, va.animatedValue as Float) }
+            addUpdateListener { va -> safely("open spread animation") { shot.setSpread(cx, cy, va.animatedValue as Float) } }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     safely("spread end") {
@@ -602,9 +643,36 @@ internal class OverlayRootView(
     }
 
     /** A closed flow's overlay, waiting for the app to settle, takes no input: nothing can act on the ended flow. */
-    override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean = if (exiting) true else super.dispatchTouchEvent(ev)
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean =
+        safelyOr("sheet overlay touch", false) {
+            if (exiting) {
+                true
+            } else {
+                // A touch anywhere but the Updates popover and its chip closes the popover (the touch still goes where
+                // it goes).
+                if (ev?.actionMasked == android.view.MotionEvent.ACTION_DOWN && updatesPopover != null) {
+                    safely("updates popover outside") {
+                        if (!hits(updatesPopover, ev) && !hits(dock.updatesChip, ev)) callbacks.onUpdatesPopoverDismissed()
+                    }
+                }
+                super.dispatchTouchEvent(ev)
+            }
+        }
 
-    override fun dispatchKeyEvent(event: android.view.KeyEvent?): Boolean = if (exiting) true else super.dispatchKeyEvent(event)
+    /** Whether [ev] (in this view) falls on [v], shown. */
+    private fun hits(v: View?, ev: android.view.MotionEvent): Boolean {
+        if (v == null || !v.isShown || v.width <= 0) return false
+        val at = IntArray(2)
+        val me = IntArray(2)
+        v.getLocationInWindow(at)
+        getLocationInWindow(me)
+        val x = ev.x + me[0] - at[0]
+        val y = ev.y + me[1] - at[1]
+        return x >= 0 && y >= 0 && x < v.width && y < v.height
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent?): Boolean =
+        safelyOr("sheet overlay key", false) { if (exiting) true else super.dispatchKeyEvent(event) }
 
     /**
      * Whether the status bar should hide now: over the frozen screen (not text-only), on API 30+ only, where the window
@@ -653,6 +721,8 @@ internal class OverlayRootView(
         doneBar?.visibility = if (doneBarOn) VISIBLE else GONE
         // The toast belongs to pin mode between comments: the next pin (and the dock) hides it.
         if (stage != Stage.PLACING) toast?.visibility = GONE
+        // An offline pill showing over the overlay follows the bottom controls (once laid out).
+        post { safely("pill place") { PillPresenter.reposition() } }
         pill?.visibility = if (!doneBarOn && stage == Stage.PLACING && session.pins?.hasPin != true && !tapHintSuppressed && !session.toolboxOpen) VISIBLE else GONE
         updateTapTip(stage)
         promptPointer?.visibility = if (pill?.visibility == VISIBLE && promptPointer?.tag == true) VISIBLE else GONE
@@ -680,11 +750,12 @@ internal class OverlayRootView(
         val dockOn = draft != null && DockRules.dockVisible(stage) && !(session.lowered && stage == Stage.PINNED) && !session.drawingFromDock
         if (draft != null && dockOn) {
             dock.setOffline(Connectivity.isOffline)
-            dock.bind(draft, session.send?.state ?: SendState.IDLE, callbacks.showUpdatesRow(), session.signedIn, session.upvoting, callbacks.drawingOn())
+            dock.bind(draft, session.send?.state ?: SendState.IDLE, callbacks.updatesChip(), session.upvoting, callbacks.drawingOn())
             dock.setSimilar(session.similar?.items.orEmpty(), draft.comment)
         }
         dock.visibility = if (dockOn) VISIBLE else GONE
         sentMarkers?.markers = session.sent
+        syncSentTargets()
         if (page != null) sheet.setPage(page, header = if (page === composer) composer.header else null)
         if (stage != Stage.SIGN_IN) signIn = null
         // Lowered, the bar replaces the sheet, the whole frozen screen and the pin show, and the pin can move.
@@ -701,12 +772,16 @@ internal class OverlayRootView(
 
         // The comment-box tip shows above the dock now (there's no sheet to point at).
         updateAdjustTip(stage, sheetUp = (page != null && stage != Stage.REVIEW && !lowered) || dock.visibility == VISIBLE, lowered = lowered)
+        updateUpdatesPopover()
         // Review covers everything.
         if (stage == Stage.REVIEW) showReview() else hideReview()
         if (stage != Stage.COMPOSING && stage != Stage.SIGN_IN) hideKeyboard()
         updatePinProxy()
         // Others' pins step aside while drawing.
         pinsLayer?.setVisible(stage == Stage.PLACING && !session.toolboxOpen)
+        reviewLayer?.setVisible(stage == Stage.PLACING && !session.toolboxOpen)
+        // Sample feedback: only on a screen with nothing else of pin mode's, and only while placing.
+        safely("samples") { updateSamples() }
         // The tools: in pin mode before a pin (the pencil), and from the dock's Draw chip with a pin down.
         drawingLayer?.setStageAllowsTools((stage == Stage.PLACING && session.pins?.hasPin != true) || session.drawingFromDock, page != null)
         importantForAccessibility = if (shotMode) IMPORTANT_FOR_ACCESSIBILITY_AUTO else IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -740,7 +815,7 @@ internal class OverlayRootView(
         review = v
         v.setSafe(safe)
         addView(v, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        v.post { v.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) }
+        v.post { safely("review a11y") { v.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) } }
     }
 
     private fun hideReview() {
@@ -751,6 +826,9 @@ internal class OverlayRootView(
     }
 
     fun release() {
+        reviewLayer?.release()
+        reviewLayer = null
+        samplesLayer.also { samplesLayer = null }?.release()
         pinsLayer?.release()
         pinsLayer = null
         screenshot?.release()
@@ -809,6 +887,7 @@ internal class OverlayRootView(
         }
         placeTapTip()
         placeAdjustTip()
+        placeUpdatesPopover()
         sheet.setInsets(safe.sheetBottom, safe.left, safe.right)
         // The dock rides on the keyboard (imePadding): above it while it's up, above the navigation bar otherwise.
         (dock.layoutParams as? LayoutParams)?.let {
@@ -838,6 +917,8 @@ internal class OverlayRootView(
         drawingLayer?.setSafe(safe)
         // The stepper and an open thread follow the new size (after this layout pass).
         if (pinsLayer != null) post { safely("pins") { pinsLayer?.reposition() } }
+        if (reviewLayer != null) post { safely("review pins") { reviewLayer?.reposition() } }
+        if (samplesLayer != null) post { safely("samples") { samplesLayer?.reposition() } }
     }
 
     // A function, not a property: render() runs from init, before the class body's later properties are set.
@@ -863,20 +944,33 @@ internal class OverlayRootView(
         // Never with drawings on the frozen screen: leaving would drop them.
         val allowed = GestureRules.dragLeavesToScroll(
             session.stage, session.pins?.hasPin == true, session.toolboxOpen, session.drawing.hasMarks,
-            panelOpen = pinsLayer?.isThreadOpen == true || tapHintSuppressed,
+            panelOpen = pinsLayer?.isThreadOpen == true || reviewLayer?.isThreadOpen == true || samplesLayer?.isCardOpen == true ||
+                tapHintSuppressed,
         )
         return allowed && callbacks.onDragToScroll(at)
     }
 
     private fun startPins(shot: ScreenshotView) {
         try {
-            val setup = callbacks.pinsSetup() ?: return
-            val screen = callbacks.pinsScreen()?.takeIf { it.isNotEmpty() } ?: return
-            pinsLayer = PinsLayer(this, shot, theme, screenTheme, setup, screen, { callbacks.runningVersion() }, callbacks::emit)
+            val setup = callbacks.pinsSetup()
+            val screen = callbacks.pinsScreen()?.takeIf { it.isNotEmpty() }
+            if (setup != null && screen != null) {
+                pinsLayer = PinsLayer(this, shot, theme, screenTheme, setup, screen, { callbacks.runningVersion() }, callbacks::emit)
+                pinsLayer?.onContentChanged = { safely("samples") { updateSamples() } }
+            }
         } catch (t: Throwable) {
-            UiLog.w("pins failed: ${t.javaClass.simpleName}")
+            failed("pins setup", t)
             pinsLayer?.release()
             pinsLayer = null
+        }
+        // App Review's review pins and tip: whatever the pins setting (its own gates), after the numbered pins.
+        try {
+            val review = callbacks.reviewSetup() ?: return
+            reviewLayer = ReviewPinsLayer(this, shot, theme, screenTheme, review, callbacks::emit)
+        } catch (t: Throwable) {
+            failed("review pins setup", t)
+            reviewLayer?.release()
+            reviewLayer = null
         }
     }
 
@@ -892,7 +986,105 @@ internal class OverlayRootView(
     /** `403 feature_off`: pins go quietly, and pin mode is pins-off pin mode. */
     fun onPinsOff() {
         pinsLayer = null
+        syncSentTargets()
         applyInsets()
+        safely("samples") { updateSamples() }
+    }
+
+    // ---- Sample feedback ----
+
+    /**
+     * Shows or hides Sample feedback for what pin mode has on this screen now: pins take the screen at once (the samples
+     * go, their card too); the samples show only once this screen's pins are known to be none, and not beside a comment
+     * already sent in this pin mode. Shown, they hide (and their card closes) outside placing and while drawing.
+     */
+    fun updateSamples() {
+        val setup = session.samples
+        val shot = screenshot
+        val pins = pinsLayer
+        val shows = SandboxSamples.shows(
+            on = setup != null,
+            screenshotMode = shot != null && session.mode == OverlayMode.SCREENSHOT,
+            pinsLoading = pins?.isLoading == true,
+            // App Review's team pins and its tip count as pin mode's own too (they'd share the screen and its bottom).
+            pinsShown = (pins?.pinCount ?: 0) + (reviewLayer?.pinCount ?: 0) + (if (reviewLayer?.isAskShowing == true) 1 else 0),
+            ownSent = session.sent.count { !it.undone },
+            alreadyShown = samplesLayer != null || session.samplesShowing,
+        )
+        if (!shows || setup == null || shot == null) {
+            session.samplesShowing = false
+            val layer = samplesLayer ?: return
+            samplesLayer = null
+            val cardWasOpen = layer.isCardOpen
+            layer.release()
+            if (cardWasOpen) sampleCardToggled(false)
+            return
+        }
+        val layer = samplesLayer ?: SandboxSamplesLayer(
+            this, shot, screenTheme, theme, setup, FeedbackFlow.mainScheduler, callbacks::emit,
+            navBarTop = navBarTopHere(), countsShown = !session.samplesShownCounted,
+        ).also {
+            session.samplesShownCounted = true
+            session.samplesShowing = true
+            samplesLayer = it
+            if (controlsFaded) it.fadeViews().forEach { v -> v.alpha = 0f }
+        }
+        // As designed: the sample pins stay while the person's own comment is written (display only, behind the dock); they
+        // step aside while drawing and outside pin mode's stages.
+        val stage = session.stage
+        val pinMode = stage == Stage.PLACING || stage == Stage.PINNED || stage == Stage.COMPOSING
+        layer.setHidden(!pinMode || session.toolboxOpen || session.drawingFromDock)
+        layer.setComposing(stage != Stage.PLACING)
+    }
+
+    /** Where the app's tab bar's top (read when pin mode opened, on the screen) is in this view, or null. */
+    private fun navBarTopHere(): Float? {
+        val onScreen = session.navBarTopOnScreen ?: return null
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        return onScreen - loc[1]
+    }
+
+    /** Where Sample feedback's views go: over the screenshot and the person's sent pins, under the controls. */
+    fun samplesInsertIndex(): Int {
+        val after = sentMarkers ?: screenshot
+        return if (after != null) indexOfChild(after) + 1 else 0
+    }
+
+    /** A sample card opened or closed: the hint (and the tour's tap tip) hide while one is open. */
+    fun sampleCardToggled(open: Boolean) {
+        setTapHintSuppressed(open || pinsLayer?.isFiltersOpen == true)
+    }
+
+    /** The person's comment went: Sample feedback's 🔥 and sample reply land on it (on screen only). */
+    fun samplesCommentSent(pin: NormalizedPoint?, comment: String) {
+        safely("samples") { samplesLayer?.commentSent(pin, comment) }
+        syncSentTargets()
+    }
+
+    /**
+     * A tap on [sent]'s pin while Sample feedback's "Your feedback" box is that pin's: the box opens again (true), as
+     * it did at Send; false when the box isn't this pin's (its thread opens instead).
+     */
+    fun samplesOpenOwn(sent: SentComment): Boolean = safelyOr("samples own pin open", false) { samplesLayer?.openOwn(sent.pin) == true }
+
+    /** [sent] landed: Sample feedback's "Your feedback" box was its pin's only until now, and closes. */
+    fun samplesOwnLanded(sent: SentComment) {
+        safely("samples") { samplesLayer?.ownLanded(sent.pin) }
+        syncSentTargets()
+    }
+
+    /** [sent] was deleted before it landed: its "Your feedback" box goes, as after Undo. */
+    fun samplesSentGone(sent: SentComment) {
+        safely("samples") { if (samplesLayer?.isOwnPin(sent.pin) == true) samplesCommentUndone() else updateSamples() }
+    }
+
+    /** The comment came back (Undo, or a failure put it back): its sample card and timed reply go. */
+    fun samplesCommentUndone() {
+        safely("samples") {
+            samplesLayer?.commentUndone()
+            updateSamples()
+        }
     }
 
     /** Places a 48 dp target so its 36 dp shape covers [visual] (view pixels), from the top left whatever the direction. */
@@ -958,6 +1150,24 @@ internal class OverlayRootView(
 
     fun hideToast() {
         toast?.visibility = GONE
+        safely("pill place") { PillPresenter.reposition() }
+    }
+
+    /**
+     * The tops (px, in this view) of the controls showing at the bottom now: the Sent toast (with its Undo) when it
+     * sits at the bottom, the Done bar and the dock. The offline pills go above them ([PillPlacement]).
+     */
+    fun bottomControlTops(): List<Int> {
+        val out = ArrayList<Int>(3)
+        fun add(v: View?) {
+            if (v == null || v.visibility != VISIBLE || v.height <= 0) return
+            // Its laid-out place, never a frame of an animation (a slide in or out): where it ends up.
+            out.add(v.top)
+        }
+        toast?.let { t -> if (((t.layoutParams as? LayoutParams)?.gravity ?: 0) and Gravity.BOTTOM == Gravity.BOTTOM) add(t) }
+        add(doneBar)
+        add(dock)
+        return out
     }
 
     val isToastShown: Boolean get() = toast?.visibility == VISIBLE
@@ -984,11 +1194,61 @@ internal class OverlayRootView(
             t.layoutParams = lp
         }
         if (doneBar?.visibility == VISIBLE && (doneBar?.height ?: 0) == 0) post { safely("toast") { placeToast() } }
+        // An offline pill showing over the overlay moves above the toast and the Done bar (once they're laid out).
+        safely("pill place") { PillPresenter.reposition() }
+        post { safely("pill place") { PillPresenter.reposition() } }
     }
 
-    /** The sent pins changed (a send, an Undo). */
+    /** The sent pins that can be tapped now (debug API). */
+    val sentPinTargets: Int get() = sentTargets.size
+
+    /** The sent pins changed (a send, an Undo, a delete or an archive). */
     fun refreshSentMarkers() {
         sentMarkers?.markers = session.sent
+        syncSentTargets()
+    }
+
+    /**
+     * One tap target per sent pin that opens ([InstantPins.opens]), while placing and not drawing (as the pins): a tap
+     * opens its thread (or Sample feedback's "Your feedback" box), and TalkBack reaches it as a pin.
+     */
+    private fun syncSentTargets() {
+        val markers = sentMarkers
+        val want = if (markers != null && screenshot != null && session.stage == Stage.PLACING && !session.toolboxOpen) {
+            // Only where a tap does something: with pins on (its thread), or its Sample feedback box.
+            session.sent.filter { InstantPins.opens(it) && (pinsLayer != null || samplesLayer?.isOwnPin(it.pin) == true) }
+        } else {
+            emptyList()
+        }
+        if (sentTargets.map { it.sent } != want) {
+            sentTargets.forEach { removeView(it) }
+            sentTargets.clear()
+            if (markers == null) return
+            val at = indexOfChild(markers) + 1
+            for ((i, sent) in want.withIndex()) {
+                val t = SentPinTarget(context, sent) { safely("sent pin") { FeedbackFlow.sentPinTapped(session, sent) } }
+                addView(t, at + i, LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.LEFT))
+                sentTargets.add(t)
+            }
+        }
+        placeSentTargets()
+    }
+
+    /** The targets follow their markers (zoom, pan, the shift above the dock). */
+    private fun placeSentTargets() {
+        val shot = screenshot ?: return
+        for (t in sentTargets) {
+            val p = t.sent.pin
+            val at = if (p != null) shot.normalizedToView(p.x, p.y) else null
+            if (at == null) {
+                t.visibility = GONE
+                continue
+            }
+            t.visibility = VISIBLE
+            t.translationX = at.first - dp(24)
+            // The marker's circle sits above its tip (see SentMarkersView).
+            t.translationY = at.second - dpF(14f) - dp(24)
+        }
     }
 
     /** Puts the pin back at [p] (Undo brings the comment back where it was). */
@@ -1022,7 +1282,7 @@ internal class OverlayRootView(
         v.translationZ = dpF(32f)
         shotConfirm = v
         addView(v, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        v.post { v.card.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) }
+        v.post { safely("confirm dialog a11y") { v.card.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) } }
     }
 
     /** Closes the confirm (back: the default, Keep it). True when it was open. */
@@ -1042,6 +1302,7 @@ internal class OverlayRootView(
             "dockSend" -> dock.send
             "dockScreenshot" -> dock.screenshotChip
             "dockUpdates" -> dock.updatesChip
+            "dockUpdatesPopover" -> updatesPopover
             "dockImages" -> dock.imagesChip
             "dockDraw" -> dock.drawChip
             "dockMore" -> dock.moreChip
@@ -1086,9 +1347,11 @@ internal class OverlayRootView(
             val text = context.getString(R.string.pintiv_pin_placed, percent(n.x), percent(n.y))
             pinProxy?.let { proxy ->
                 proxy.post {
-                    @Suppress("DEPRECATION")
-                    proxy.announceForAccessibility(text)
-                    if (isNew) proxy.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                    safely("pin a11y") {
+                        @Suppress("DEPRECATION")
+                        proxy.announceForAccessibility(text)
+                        if (isNew) proxy.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                    }
                 }
             }
         }
@@ -1108,8 +1371,11 @@ internal class OverlayRootView(
         drawingLayer?.onScreenshotMoved()
         // The sent pins move with the frozen screen (zoom, pan, the shift above the dock).
         sentMarkers?.invalidate()
+        placeSentTargets()
         updatePinProxy()
         pinsLayer?.reposition()
+        reviewLayer?.reposition()
+        samplesLayer?.reposition()
     }
 
     /** A finger is down to drop or drag the pin: ×, the pins' controls and the hint fade, so any spot can be pinned. */
@@ -1122,6 +1388,11 @@ internal class OverlayRootView(
     override fun onFingerUp() = fadeControls(1f)
 
     private fun fadeControls(to: Float) {
+        // Sample feedback's label fades too (it takes no touches either way).
+        samplesLayer?.fadeViews()?.forEach { v ->
+            v.animate().cancel()
+            if (!animationsEnabled(context)) v.alpha = to else v.animate().alpha(to).setDuration(if (to == 0f) 120 else 200).start()
+        }
         for (v in listOfNotNull(cancel, pill, tapTip) + extraFadeViews()) {
             // Faded, they take no touches: a second finger near a corner reaches the screenshot (a pinch), not them.
             if (v !== pill && v !== tapTip) v.isClickable = to > 0f
@@ -1222,6 +1493,16 @@ internal class OverlayRootView(
             if (alias != null) return dockControlCenterOnScreen(alias)
         }
         if (name.startsWith("pins.")) return pinsLayer?.controlCenterOnScreen(name.removePrefix("pins."))
+        // A comment sent in this pin mode, by its order (from 0): its pin's tap target.
+        if (name.startsWith("sentPin.")) {
+            val t = name.removePrefix("sentPin.").toIntOrNull()?.let { sentTargets.getOrNull(it) } ?: return null
+            if (!t.isShown || t.width == 0) return null
+            val loc = IntArray(2)
+            t.getLocationOnScreen(loc)
+            return intArrayOf(loc[0] + t.width / 2, loc[1] + t.height / 2)
+        }
+        if (name.startsWith("review.")) return reviewLayer?.controlCenterOnScreen(name.removePrefix("review."))
+        if (name.startsWith("samples.")) return samplesLayer?.controlCenterOnScreen(name.removePrefix("samples."))
         if (name == "pencil" || name.startsWith("draw") || name.startsWith("color.")) return drawingLayer?.controlCenterOnScreen(name)
         if (name == "poweredBy") return composer.poweredBy.takeIf { it.isShown && it.width > 0 }?.let { v ->
             val loc = IntArray(2)
@@ -1424,6 +1705,73 @@ internal class OverlayRootView(
         setTip(tip, p.left, p.top, Math.round(p.width), p.pointerX)
     }
 
+    /** The Updates popover ("Updates go to …"), above the dock and pointing at the Updates chip; null when not on show. */
+    var updatesPopover: UpdatesPopoverView? = null
+        private set
+
+    /**
+     * Shows the Updates popover while the session asks for it and its chip shows in the dock; removes it otherwise.
+     * Excluded from capture: the email never reaches a screenshot.
+     */
+    private fun updateUpdatesPopover() {
+        val text = if (session.updatesPopover) callbacks.updatesPopoverText() else null
+        val wanted = text != null && dock.visibility == VISIBLE && dock.chipsShown && dock.updatesChip.visibility == VISIBLE
+        val existing = updatesPopover
+        if (!wanted || text == null) {
+            if (existing != null) {
+                removeTip(existing)
+                updatesPopover = null
+            }
+            return
+        }
+        val v = existing ?: run {
+            val (bubble, onBubble) = tipColors()
+            UpdatesPopoverView(context, bubble, onBubble) { callbacks.onUpdatesPopoverTapped() }.also {
+                it.elevation = dpF(4f)
+                it.visibility = INVISIBLE
+                addView(it, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
+                updatesPopover = it
+            }
+        }
+        v.bind(text.first, text.second)
+        // Placed once the dock (and its chips) are laid out.
+        post { safely("updates popover") { placeUpdatesPopover() } }
+    }
+
+    /** Puts the Updates popover above the dock, its pointer on the Updates chip, inside the screen's margins. */
+    private fun placeUpdatesPopover() {
+        val v = updatesPopover ?: return
+        val chip = dock.updatesChip
+        if (width <= 0 || height <= 0 || dock.height <= 0 || chip.width <= 0) return
+        val density = resources.displayMetrics.density
+        val maxW = TourLayout.maxWidth(width.toFloat(), safe.left.toFloat(), safe.right.toFloat(), density)
+        val w = minOf(Math.round(UpdatesRules.POPOVER_WIDTH_DP * density), Math.round(maxW)).coerceAtLeast(dp(120))
+        val bh = v.bubbleHeightFor(w).toFloat()
+        val me = IntArray(2)
+        val at = IntArray(2)
+        getLocationInWindow(me)
+        chip.getLocationInWindow(at)
+        val chipX = at[0] - me[0] + chip.width / 2f
+        dock.getLocationInWindow(at)
+        val dockTop = (at[1] - me[1]).toFloat()
+        val topLimit = (lastStrip?.cancel?.bottom ?: 0f) + dpF(8f)
+        val p = TourLayout.aboveSheet(
+            dockTop, chipX, w.toFloat(), bh, width.toFloat(),
+            safe.left.toFloat(), safe.top.toFloat(), safe.right.toFloat(), topLimit, density,
+        )
+        (v.layoutParams as? LayoutParams)?.let {
+            val pw = Math.round(p.width)
+            if (it.width != pw) {
+                it.width = pw
+                v.layoutParams = it
+            }
+        }
+        v.translationX = p.left
+        v.translationY = p.top
+        v.pointerX = p.pointerX
+        if (v.visibility != VISIBLE) v.visibility = VISIBLE
+    }
+
     /** The comment-box tip above the dock, its pointer at the comment field. */
     private fun placeAdjustTipAboveDock(tip: TourBubbleView) {
         if (width <= 0 || height <= 0 || dock.height <= 0) return
@@ -1487,12 +1835,12 @@ internal class CancelButton(context: Context, theme: PintivTheme, onClick: () ->
         // The shadow follows the 36 dp circle, not the 48 dp touch target.
         outlineProvider = object : android.view.ViewOutlineProvider() {
             override fun getOutline(view: View, outline: android.graphics.Outline) =
-                outline.setOval(inset, inset, view.width - inset, view.height - inset)
+                safely("cancel outline") { outline.setOval(inset, inset, view.width - inset, view.height - inset) }
         }
         contentDescription = context.getString(R.string.pintiv_cancel_description)
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClick() }
+        setOnClickListener(safeClick("cancel tap") { onClick() })
     }
 }
 
@@ -1513,13 +1861,15 @@ internal class PinAccessibilityView(context: Context, private val shot: Screensh
     override fun onTouchEvent(event: android.view.MotionEvent?): Boolean = false
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        for ((id, label) in ACTIONS) {
-            info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, context.getString(label)))
+        safely("pin proxy accessibility") {
+            super.onInitializeAccessibilityNodeInfo(info)
+            for ((id, label) in ACTIONS) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, context.getString(label)))
+            }
         }
     }
 
-    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = safelyOr("pin proxy accessibility action", false) {
         val step = PinState.STEP
         when (action) {
             R.id.pintiv_action_move_up -> shot.stepPin(0f, -step)
@@ -1527,9 +1877,9 @@ internal class PinAccessibilityView(context: Context, private val shot: Screensh
             R.id.pintiv_action_move_left -> shot.stepPin(-step, 0f)
             R.id.pintiv_action_move_right -> shot.stepPin(step, 0f)
             R.id.pintiv_action_remove_pin -> shot.removePinByAccessibility()
-            else -> return super.performAccessibilityAction(action, arguments)
+            else -> return@safelyOr super.performAccessibilityAction(action, arguments)
         }
-        return true
+        true
     }
 
     private companion object {
@@ -1581,8 +1931,8 @@ internal class SheetView(context: Context, theme: PintivTheme) : LinearLayout(co
     private val dragSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
 
     /** A drag that starts on the handle or the heading (above the scrolling page) moves the sheet down. */
-    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
-        if (onDragDown == null) return super.onInterceptTouchEvent(ev)
+    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean = safelyOr("sheet intercept touch", false) {
+        if (onDragDown == null) return@safelyOr super.onInterceptTouchEvent(ev)
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 dragDownY = ev.rawY
@@ -1591,14 +1941,14 @@ internal class SheetView(context: Context, theme: PintivTheme) : LinearLayout(co
             }
             android.view.MotionEvent.ACTION_MOVE -> if (dragFromTop && !draggingDown && ev.rawY - dragDownY > dragSlop) {
                 draggingDown = true
-                return true
+                return@safelyOr true
             }
         }
-        return super.onInterceptTouchEvent(ev)
+        super.onInterceptTouchEvent(ev)
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean = safelyOr("sheet touch", true) {
         val cb = onDragDown
         if (cb != null) {
             when (ev.actionMasked) {
@@ -1611,17 +1961,17 @@ internal class SheetView(context: Context, theme: PintivTheme) : LinearLayout(co
                     if (!draggingDown && ev.rawY - dragDownY > dragSlop) draggingDown = true
                     if (draggingDown) {
                         cb(ev.rawY - dragDownY, false)
-                        return true
+                        return@safelyOr true
                     }
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> if (draggingDown) {
                     draggingDown = false
                     cb(if (ev.actionMasked == android.view.MotionEvent.ACTION_UP) ev.rawY - dragDownY else 0f, true)
-                    return true
+                    return@safelyOr true
                 }
             }
         }
-        return super.onTouchEvent(ev)
+        super.onTouchEvent(ev)
     }
 
     init {
@@ -1639,19 +1989,22 @@ internal class SheetView(context: Context, theme: PintivTheme) : LinearLayout(co
             contentDescription = context.getString(R.string.pintiv_sheet_handle)
             accessibilityDelegate = object : AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    if (onLowerAction != null) {
-                        info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pintiv_action_lower, context.getString(R.string.pintiv_action_lower)))
+                    safely("sheet handle accessibility") {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        if (onLowerAction != null) {
+                            info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pintiv_action_lower, context.getString(R.string.pintiv_action_lower)))
+                        }
                     }
                 }
 
-                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                    if (action == R.id.pintiv_action_lower) {
-                        onLowerAction?.invoke()
-                        return true
+                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean =
+                    safelyOr("sheet handle accessibility action", false) {
+                        if (action == R.id.pintiv_action_lower) {
+                            onLowerAction?.invoke()
+                            return@safelyOr true
+                        }
+                        super.performAccessibilityAction(host, action, args)
                     }
-                    return super.performAccessibilityAction(host, action, args)
-                }
             }
         }
         handleView = handle
@@ -1700,9 +2053,14 @@ internal class SheetView(context: Context, theme: PintivTheme) : LinearLayout(co
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val avail = MeasureSpec.getSize(heightMeasureSpec)
-        val cap = if (avail > 0) minOf(avail, maxHeightPx) else maxHeightPx
-        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+        try {
+            val avail = MeasureSpec.getSize(heightMeasureSpec)
+            val cap = if (avail > 0) minOf(avail, maxHeightPx) else maxHeightPx
+            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+        } catch (t: Throwable) {
+            setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+            failed("sheet measure", t)
+        }
     }
 
     fun setInsets(bottom: Int, left: Int, right: Int) {
@@ -1782,7 +2140,7 @@ internal class LoweredBar(
     }
     val continueButton = PintivButton(context, theme, ButtonKind.FILLED, R.string.pintiv_lowered_continue, 40, Type.LABEL_LARGE).apply {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        setOnClickListener { onContinue() }
+        setOnClickListener(safeClick("sheet continue tap") { onContinue() })
     }
     private var downY = 0f
     private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
@@ -1806,21 +2164,24 @@ internal class LoweredBar(
         texts.addView(preview)
         addView(texts, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(16) })
         addView(continueButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        setOnClickListener { onContinue() }
+        setOnClickListener(safeClick("sheet lowered bar tap") { onContinue() })
         accessibilityDelegate = object : AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, info)
-                info.className = android.widget.Button::class.java.name
-                info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pintiv_action_expand, context.getString(R.string.pintiv_action_expand)))
+                safely("sheet lowered bar accessibility") {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = android.widget.Button::class.java.name
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pintiv_action_expand, context.getString(R.string.pintiv_action_expand)))
+                }
             }
 
-            override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
-                if (action == R.id.pintiv_action_expand) {
-                    onContinue()
-                    return true
+            override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean =
+                safelyOr("sheet lowered bar accessibility action", false) {
+                    if (action == R.id.pintiv_action_expand) {
+                        onContinue()
+                        return@safelyOr true
+                    }
+                    super.performAccessibilityAction(host, action, args)
                 }
-                return super.performAccessibilityAction(host, action, args)
-            }
         }
     }
 
@@ -1835,22 +2196,22 @@ internal class LoweredBar(
         }
     }
 
-    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
+    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean = safelyOr("sheet lowered bar intercept touch", false) {
         if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) downY = ev.rawY
-        if (ev.actionMasked == android.view.MotionEvent.ACTION_MOVE && downY - ev.rawY > slop) return true
-        return super.onInterceptTouchEvent(ev)
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_MOVE && downY - ev.rawY > slop) return@safelyOr true
+        super.onInterceptTouchEvent(ev)
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean = safelyOr("sheet lowered bar touch", true) {
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> downY = ev.rawY
             android.view.MotionEvent.ACTION_MOVE -> if (downY - ev.rawY > slop * 3) {
                 downY = -Float.MAX_VALUE / 2
                 onDragUp()
-                return true
+                return@safelyOr true
             }
         }
-        return super.onTouchEvent(ev)
+        super.onTouchEvent(ev)
     }
 }

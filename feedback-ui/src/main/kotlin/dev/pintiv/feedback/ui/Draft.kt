@@ -64,6 +64,11 @@ internal class Draft(
     val scope: String? = null,
     /** How the screenshot was taken, or null (text-only, or unknown). */
     val capture: CaptureFacts? = null,
+    /**
+     * The Screenshot privacy level the screenshot was masked at (`standard`, `secure_fields_only` or `none`), sent as
+     * `meta.screenshotHiding` with it; null when there's no screenshot.
+     */
+    val screenshotHiding: String? = null,
 ) {
     var comment: String = ""
         set(value) {
@@ -104,6 +109,25 @@ internal class Draft(
                 changed()
             }
         }
+
+    /**
+     * A person the app identified, whose update emails its identity covers: their choice for this feedback (false:
+     * turned off in the Updates popover; true: turned back on; null: none, on by default). Sent as `meta.updates`
+     * ([UpdatesRules.submissionUpdates]): part of the body. Made only while the app's identity covers them.
+     */
+    var updatesChoice: Boolean? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                changed()
+            }
+        }
+
+    /**
+     * Whose choice [updatesChoice] is: [UpdatesRules.ownerKey] of the email the app's identity covered when it was made
+     * (a salted hash, never the email itself). Memory only, never logged.
+     */
+    var updatesChoiceFor: String? = null
     private val masks = ArrayList<NormalizedRect>()
 
     /**

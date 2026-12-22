@@ -1,4 +1,4 @@
-@file:OptIn(PintivDebugApi::class)
+@file:OptIn(PintivDebugApi::class, PintivCaptureInternalApi::class)
 
 package dev.pintiv.feedback.core
 
@@ -13,6 +13,8 @@ public class CaptureOptions private constructor(
     /** Which capture path to use. Only the samples' measurements choose one; the SDK always uses [CapturePath.AUTO]. */
     @property:PintivDebugApi
     public val path: CapturePath,
+    /** What capture hides: [ScreenshotHiding.STANDARD] unless pintiv's own feedback flow sets the project's level. */
+    internal val hiding: ScreenshotHiding = ScreenshotHiding.STANDARD,
 ) {
     @OptIn(PintivDebugApi::class)
     @JvmOverloads
@@ -33,6 +35,14 @@ public class CaptureOptions private constructor(
         jpegQuality: Int = 80,
         timeoutMillis: Long = 3_000,
     ) : this(maxLongEdge, jpegQuality, timeoutMillis, path)
+
+    /**
+     * pintiv's own feedback flow only: the same options at the project's Screenshot privacy level ([hiding]). Apps
+     * don't use it: their captures always hide at [ScreenshotHiding.STANDARD].
+     */
+    @PintivCaptureInternalApi
+    public fun withScreenshotHiding(hiding: ScreenshotHiding): CaptureOptions =
+        CaptureOptions(maxLongEdge, jpegQuality, timeoutMillis, path, hiding)
 }
 
 /** Debug only: the capture paths, for the samples' measurements. Apps don't choose one. */
@@ -57,7 +67,7 @@ public enum class WindowMethod { PIXEL_COPY_VIEW, PIXEL_COPY_WINDOW, VIEW_DRAW }
 
 /** Why a capture returned no screenshot. The feedback flow goes on text-only. */
 public enum class UnavailableReason {
-    /** [PintivSettings.isCaptureEnabled] is false. */
+    /** [PintivSettings.isCaptureEnabled] is false, or pintiv caught an error of its own in this process ([PintivFailSafe.isTripped]). */
     DISABLED,
 
     /** Another capture is running. */

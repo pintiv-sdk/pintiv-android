@@ -71,6 +71,10 @@ internal object EntryFlow {
     val myFeedbackSavedCards: Int get() = myFeedback?.savedCardsShown ?: 0
     val myFeedbackSavedHeader: String? get() = myFeedback?.savedHeaderText
     val isMyFeedbackDiscardAsking: Boolean get() = myFeedback?.isSavedDiscardAsking == true
+    val isMyFeedbackArchivedOpen: Boolean get() = myFeedback?.isArchivedOpen == true
+    val myFeedbackArchivedCount: Int get() = myFeedback?.archivedCount ?: -1
+    val myFeedbackItemCount: Int get() = myFeedback?.itemCount ?: -1
+    val myFeedbackRestoreFailures: Int get() = myFeedback?.restoreFailuresShown ?: 0
 
     fun myFeedbackPillText(): String? = chooser?.myFeedbackPillText()
 
@@ -156,6 +160,8 @@ internal object EntryFlow {
             UiLog.w("chooser failed: ${t.javaClass.simpleName}")
             chooser = null
             chooserActivity = null
+            // The activity's window went away meanwhile (a token race) stays quiet; anything else is pintiv's own.
+            if (t !is android.view.WindowManager.BadTokenException) failed("chooser show", t)
             return false
         }
         h.emit(PintivEvent.CHOOSER_SHOWN, openProperties(entry))
@@ -164,9 +170,11 @@ internal object EntryFlow {
         if (withMyFeedback) {
             try {
                 FeaturesEnvironment.client.myFeedback { answer ->
-                    val d = chooser
-                    if (d !== dialog || answer !is PinsAnswer.Ok) return@myFeedback
-                    d.setMyFeedbackPill(replyPill(d.context, MyFeedbackRow.newReplies(answer.value)))
+                    safely("chooser my feedback pill") {
+                        val d = chooser
+                        if (d !== dialog || answer !is PinsAnswer.Ok) return@myFeedback
+                        d.setMyFeedbackPill(replyPill(d.context, MyFeedbackRow.newReplies(answer.value)))
+                    }
                 }
             } catch (_: Throwable) {
             }
@@ -189,6 +197,7 @@ internal object EntryFlow {
         val d = MyFeedbackDialog(
             activity, h.theme, ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)), features, { appVersion },
             emit = { h.emit(it) },
+            emitWith = { e, p -> h.emit(e, p) },
             onClosed = {
                 myFeedback = null
                 h.onStateChanged()
@@ -200,6 +209,7 @@ internal object EntryFlow {
         } catch (t: Throwable) {
             UiLog.w("my feedback failed: ${t.javaClass.simpleName}")
             myFeedback = null
+            if (t !is android.view.WindowManager.BadTokenException) failed("my feedback show", t)
             return
         }
         h.emit(PintivEvent.MY_FEEDBACK_OPENED)
@@ -338,7 +348,7 @@ internal object EntryFlow {
         val afterSendTip = justSent && !scrollHint && Tour.shouldShow(TourTip.AFTER_SEND)
         justSent = false
         PickScreenPin.show(
-            activity, h.theme, ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)),
+            activity, BrandingEnvironment.apply(h.theme, ChooserPalette.isNight(activity)), ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)),
             hintVisible = pick.hintVisible || afterSendTip,
             afterSendTip = afterSendTip,
             onTourTipDone = { Tour.done(TourTip.AFTER_SEND) },
@@ -434,9 +444,13 @@ internal object EntryFlow {
      * (`chooser_dismissed`) and "Go to the screen" ends (`pick_screen_cancelled {sent}`).
      */
     fun endAll() {
-        closeChooser()
-        myFeedback?.closeQuietly()
+        // Both windows go first, each on its own: a failing teardown never leaves a pintiv dialog on screen.
+        val d = chooser
+        val wasOpen = d != null && safelyOr("chooser close", false) { d.closeQuietly() }
+        val m = myFeedback
         myFeedback = null
+        safely("my feedback close") { m?.closeQuietly() }
+        if (d != null) chooserClosed(if (wasOpen) PintivEvent.CHOOSER_DISMISSED else null)
         endPick()
     }
 

@@ -1,62 +1,158 @@
 package dev.pintiv.feedback.ui
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
- * The approved pin: a teardrop with a speech-bubble glyph cut out, its tip marking the spot, in the
- * theme's primary color with a white edge and a soft shadow. 27 × 32 dp at scale 1.
+ * The dropped pin (the design's "Feedback pin"): two layers, each casting the design's shadow. Underneath, a white
+ * backing: the teardrop filled white with a white edge [PinLook.EDGE] outside it. On top, the pin in [primary] with its
+ * speech bubble cut out, so the bubble shows the white backing, not the screen, on any background. Its tip marks the
+ * spot. 27 × 32 dp at scale 1 ([sizeDp] scales all of it). The floating button's mark and the logo keep their
+ * see-through bubble: they don't draw through this.
  */
 internal class PinDrawing(context: Context, primary: Int, sizeDp: Float = 32f) {
     val height: Float = context.dpF(sizeDp)
     val width: Float = height * PinGlyph.WIDTH / PinGlyph.HEIGHT
+    /** Pixels per design unit (the design is 32 units high). */
+    private val unit = height / PinGlyph.HEIGHT
     private val outline = Path()
     private val outer = Path()
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = primary; style = Paint.Style.FILL }
-    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val backing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFFFFFFF.toInt()
+        // The stroke's outer half is the edge; its inner half and the fill are the backing.
         style = Paint.Style.FILL_AND_STROKE
-        strokeWidth = context.dpF(4f) * sizeDp / 32f
+        strokeWidth = PinLook.edgeStrokePx(unit)
         strokeJoin = Paint.Join.ROUND
     }
-    private val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x4D040838
-        style = Paint.Style.FILL_AND_STROKE
-        strokeWidth = context.dpF(4f) * sizeDp / 32f
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val shadowOffset = context.dpF(1.5f) * sizeDp / 32f
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply { color = PinLook.SHADOW_COLOR }
+    private val shadowDy = PinLook.SHADOW_DY * unit
+    /** The pin with its edge and shadows, about the tip: the group a fade draws into. */
+    private val groupBounds = RectF()
+    /** The two layers' blurred shadows (the backing's, the pin's), made at the first draw; a null one isn't drawn. */
+    private var shadows: Array<PinShadow?>? = null
 
     init {
         // The glyph's tip at (0, 0), scaled from the design's units to pixels.
         val m = Matrix()
         m.setTranslate(-PinGlyph.TIP_X, -PinGlyph.TIP_Y)
-        m.postScale(height / PinGlyph.HEIGHT, height / PinGlyph.HEIGHT)
+        m.postScale(unit, unit)
         PinGlyph.path().transform(m, outline)
         PinGlyph.outerPath().transform(m, outer)
+        outer.computeBounds(groupBounds, true)
+        val box = PinLook.shadowBox(groupBounds.left, groupBounds.top, groupBounds.right, groupBounds.bottom, backing.strokeWidth, PinLook.shadowSigmaPx(unit))
+        groupBounds.set(box[0].toFloat(), box[1].toFloat(), (box[0] + box[2]).toFloat(), (box[1] + box[3]).toFloat() + shadowDy)
     }
 
     /** Draws the pin with its tip at ([x], [y]), scaled by [scale] about the tip. */
     fun draw(canvas: Canvas, x: Float, y: Float, scale: Float, alpha: Float) {
         if (scale <= 0f || alpha <= 0f) return
         val a = (alpha.coerceIn(0f, 1f) * 255).toInt()
-        canvas.save()
+        val s = shadows ?: arrayOf(PinShadow.of(outer, backing.strokeWidth, unit), PinShadow.of(outline, 0f, unit)).also { shadows = it }
+        val count = canvas.save()
         canvas.translate(x, y)
         canvas.scale(scale, scale)
-        canvas.save()
-        canvas.translate(0f, shadowOffset)
-        shadow.alpha = a * 0x4D / 255
-        canvas.drawPath(outer, shadow)
-        canvas.restore()
-        edge.alpha = a
-        fillPaint.alpha = a
-        // White underneath (its stroke is the edge, and it shows through the glyph), then the even-odd primary fill.
-        canvas.drawPath(outer, edge)
+        // A fade (the drop) fades the pin as one piece, as the design's component would: the layers at full strength
+        // in a layer drawn at [a], so the backing never shows through a half-clear pin.
+        if (PinLook.fadesAsGroup(a)) canvas.saveLayerAlpha(groupBounds, a)
+        shadowPaint.alpha = PinLook.SHADOW_ALPHA
+        // As the design stacks them: the backing's shadow, the backing, the pin's shadow (it shades the top of the
+        // bubble a little), the pin.
+        s[0]?.draw(canvas, shadowDy, shadowPaint)
+        canvas.drawPath(outer, backing)
+        s[1]?.draw(canvas, shadowDy, shadowPaint)
         canvas.drawPath(outline, fillPaint)
-        canvas.restore()
+        canvas.restoreToCount(count)
+    }
+}
+
+/**
+ * One layer's drop shadow, blurred once into a small alpha-only bitmap and drawn with the shadow's color: blur mask
+ * filters only draw on the GPU from Android 9, and this looks the same from Android 7 on. About 20 KB at 32 dp on a
+ * 3x screen; two per [PinDrawing].
+ */
+internal class PinShadow private constructor(private val mask: Bitmap, private val left: Float, private val top: Float) {
+    fun draw(canvas: Canvas, dy: Float, paint: Paint) {
+        if (!mask.isRecycled) canvas.drawBitmap(mask, left, top + dy, paint)
+    }
+
+    companion object {
+        /**
+         * The blurred shadow of [path] (filled, and stroked [stroke] wide when it's above 0), at [unit] pixels a design
+         * unit; null when it can't be made (out of memory, say): the pin then draws without it.
+         */
+        fun of(path: Path, stroke: Float, unit: Float): PinShadow? = try {
+            val sigma = PinLook.shadowSigmaPx(unit)
+            val bounds = RectF()
+            path.computeBounds(bounds, true)
+            val box = PinLook.shadowBox(bounds.left, bounds.top, bounds.right, bounds.bottom, stroke, sigma)
+            val mask = Bitmap.createBitmap(box[2], box[3], Bitmap.Config.ALPHA_8)
+            // Drawn pixel for pixel: a software canvas (a host window without hardware acceleration) would otherwise
+            // scale it from the device's first density to the window's (after a Display size change).
+            mask.density = Bitmap.DENSITY_NONE
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF000000.toInt()
+                style = if (stroke > 0f) Paint.Style.FILL_AND_STROKE else Paint.Style.FILL
+                strokeWidth = stroke
+                strokeJoin = Paint.Join.ROUND
+                PinLook.blurRadiusPx(sigma)?.let { maskFilter = BlurMaskFilter(it, BlurMaskFilter.Blur.NORMAL) }
+            }
+            val c = Canvas(mask)
+            c.translate(-box[0].toFloat(), -box[1].toFloat())
+            c.drawPath(path, paint)
+            PinShadow(mask, box[0].toFloat(), box[1].toFloat())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
+
+/** The dropped pin's measures from the design's "Feedback pin", in design units (dp on the 32 dp pin), and their math. Pure, for JVM tests. */
+internal object PinLook {
+    /** The white edge outside the pin (the design's 2 px outside stroke). */
+    const val EDGE: Float = 2f
+    /** The shadow's color, #040838, drawn at [SHADOW_ALPHA] (30 %). */
+    const val SHADOW_COLOR: Int = 0xFF040838.toInt()
+    const val SHADOW_ALPHA: Int = 0x4D
+    /** The shadow's offset down. */
+    const val SHADOW_DY: Float = 2f
+    /** The design's blur (Figma's radius, which is twice the Gaussian's sigma, as in CSS). */
+    const val SHADOW_BLUR: Float = 4f
+
+    /** The backing's stroke at [unit] pixels a design unit: its outer half is the [EDGE], the inner half under the pin. */
+    fun edgeStrokePx(unit: Float): Float = EDGE * 2f * unit
+
+    /** Whether a draw at [alpha] (0 to 255) fades the pin as one group (only when it isn't fully opaque). */
+    fun fadesAsGroup(alpha: Int): Boolean = alpha < 255
+
+    /** The Gaussian's sigma in pixels at [unit] pixels a design unit. */
+    fun shadowSigmaPx(unit: Float): Float = SHADOW_BLUR / 2f * unit
+
+    /**
+     * BlurMaskFilter's radius for [sigma]: Android turns a radius r into sigma 0.57735 r + 0.5. Null when [sigma] is
+     * too small for that (half a pixel or less): the shadow is then drawn sharp.
+     */
+    fun blurRadiusPx(sigma: Float): Float? = ((sigma - 0.5f) / 0.57735f).takeIf { it > 0f }
+
+    /**
+     * The shadow bitmap's box for a path with these bounds, stroked [stroke] wide, blurred by [sigma]: whole pixels
+     * (left, top, width, height), with room for half the stroke and three sigmas of blur on every side.
+     */
+    fun shadowBox(left: Float, top: Float, right: Float, bottom: Float, stroke: Float, sigma: Float): IntArray {
+        val pad = stroke / 2f + ceil(3f * sigma) + 1f
+        val l = floor(left - pad).toInt()
+        val t = floor(top - pad).toInt()
+        val r = ceil(right + pad).toInt()
+        val b = ceil(bottom + pad).toInt()
+        return intArrayOf(l, t, (r - l).coerceAtLeast(1), (b - t).coerceAtLeast(1))
     }
 }
 

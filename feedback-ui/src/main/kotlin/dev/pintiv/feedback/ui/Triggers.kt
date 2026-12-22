@@ -31,12 +31,12 @@ import java.lang.ref.WeakReference
 import kotlin.math.sqrt
 
 /**
- * The screenshot prompt and shake.
+ * The screenshot feedback prompt and shake.
  *
- * - **Screenshot prompt** (`screenshotPrompt`), Android 14 and later only: `Activity.ScreenCaptureCallback`, registered
- *   while each activity is started (the `DETECT_SCREEN_CAPTURE` permission is a normal one: no prompt). After a system
- *   screenshot, a dark banner offers to send this screen for 6 seconds; Send takes pintiv's own masked capture (never
- *   the gallery: nothing here reads the system's screenshot). Older versions: nothing.
+ * - **Screenshot feedback prompt** (`screenshotPrompt`), Android 14 and later only: `Activity.ScreenCaptureCallback`,
+ *   registered while each activity is started (the `DETECT_SCREEN_CAPTURE` permission is a normal one: no prompt).
+ *   After a system screenshot, a dark banner offers to send this screen for 6 seconds; Send takes pintiv's own masked
+ *   capture (never the gallery: nothing here reads the system's screenshot). Older versions: nothing.
  * - **Shake** (`shake`): the accelerometer listener is registered only while an activity is resumed (the app in the
  *   foreground) and only when the config in memory turns shake on for this install; a shake opens feedback.
  *
@@ -78,7 +78,7 @@ internal object Triggers {
     const val BANNER_MILLIS: Long = 6_000
     const val SHAKE_COOLDOWN_MILLIS: Long = 1_500
 
-    // ---- Screenshot prompt ----
+    // ---- Screenshot feedback prompt ----
 
     private val callbacks = HashMap<Activity, Any>()
 
@@ -87,7 +87,9 @@ internal object Triggers {
         if (callbacks.containsKey(activity)) return
         try {
             val ref = WeakReference(activity)
-            val cb = Activity.ScreenCaptureCallback { main.post { safely("screen captured") { ref.get()?.let { onScreenCaptured(it) } } } }
+            val cb = Activity.ScreenCaptureCallback {
+                safely("screen captured") { main.post { safely("screen captured") { ref.get()?.let { onScreenCaptured(it) } } } }
+            }
             activity.registerScreenCaptureCallback(activity.mainExecutor, cb)
             callbacks[activity] = cb
         } catch (t: Throwable) {
@@ -173,7 +175,7 @@ internal object Triggers {
         }
         main.postDelayed({ safely("prompt timeout") { removeBanner(dismissed = true, gen) } }, BANNER_MILLIS)
         // The thumbnail: pintiv's own masked capture, small, in memory only.
-        PintivCapture.capture(activity) { result ->
+        PintivCapture.capture(activity, ScreenshotHidingEnvironment.options(ScreenshotHidingEnvironment.level())) { result ->
             safely("prompt thumbnail") {
                 if (result !is CaptureResult.Success) return@safely
                 val jpeg = result.jpeg
@@ -285,11 +287,15 @@ internal object Triggers {
             card.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             send.apply {
                 setText(R.string.pintiv_prompt_send)
-                style(Type.LABEL_LARGE, Color.WHITE)
+                // Branding's accent of the mode (pintiv's blue without), from the newest config: not an open yet.
+                val fill = BrandingEnvironment.latest().let { b ->
+                    b.accent(b.night(BrandingEnvironment.systemNight(context))) ?: PintivTheme.DEFAULT_PRIMARY
+                }
+                style(Type.LABEL_LARGE, BrandColors.onAccent(fill))
                 gravity = Gravity.CENTER
                 minHeight = dp(40)
                 setPadding(dp(18), 0, dp(18), 0)
-                background = ripple(rounded(PintivTheme.DEFAULT_PRIMARY, dpF(20f)), rounded(Color.BLACK, dpF(20f)), 0x33FFFFFF)
+                background = ripple(rounded(fill, dpF(20f)), rounded(Color.BLACK, dpF(20f)), 0x33FFFFFF)
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { safely("prompt send") { onSend() } }
@@ -363,20 +369,39 @@ internal object Triggers {
         val ctx = appContext ?: return
         shakeMemoryLoading = true
         val key = shakeKey()
-        val posted = FeedbackFlow.offMainPosted(Runnable {
-            @OptIn(dev.pintiv.feedback.net.PintivInternalApi::class)
-            val off = dev.pintiv.feedback.net.PintivUiSettings.read(ctx, key) == "1"
-            FeedbackFlow.onMain(Runnable {
-                shakeOffRemembered = off
-                shakeMemoryLoading = false
-                refreshShake()
-            })
-        })
+        // On the short-lived settings thread (the tour's), never pintiv's background thread: that one starts only
+        // when feedback first opens or a trigger needs it. The launch's read
+        // ([shakeMemoryLaunchRead]) may land first: the later answer is dropped.
+        val posted = SettingsThread.execute("shake memory") { readShakeMemory(ctx, key) }
         if (!posted) {
             // Couldn't read it: as with nothing remembered.
             shakeMemoryLoading = false
             shakeOffRemembered = false
         }
+    }
+
+    /**
+     * The launch's read of whether shake is off, for the tour's read of the same file just after launch (on its
+     * thread): made on the main thread at configure, with this project's key; null when it has been read already.
+     */
+    fun shakeMemoryLaunchRead(context: Context): (() -> Unit)? {
+        if (shakeOffRemembered != null) return null
+        val ctx = context.applicationContext ?: context
+        val key = shakeKey()
+        return { readShakeMemory(ctx, key) }
+    }
+
+    /** The settings thread: reads the remembered "shake off" under [key]; memory takes it on the main thread. */
+    private fun readShakeMemory(ctx: Context, key: String) {
+        @OptIn(dev.pintiv.feedback.net.PintivInternalApi::class)
+        val off = dev.pintiv.feedback.net.PintivUiSettings.read(ctx, key) == "1"
+        FeedbackFlow.onMain(Runnable {
+            // Another project since (its own read follows), or read already: nothing to take.
+            if (key != shakeKey() || shakeOffRemembered != null) return@Runnable
+            shakeOffRemembered = off
+            shakeMemoryLoading = false
+            refreshShake()
+        })
     }
 
     /** Remembers this config's answer for the next launch (off the main thread, only when it changed). */
@@ -385,10 +410,10 @@ internal object Triggers {
         shakeOffRemembered = off
         val ctx = appContext ?: return
         val key = shakeKey()
-        FeedbackFlow.offMain(Runnable {
+        SettingsThread.execute("shake memory write") {
             @OptIn(dev.pintiv.feedback.net.PintivInternalApi::class)
             dev.pintiv.feedback.net.PintivUiSettings.write(ctx, key, if (off) "1" else null)
-        })
+        }
     }
 
     fun onActivityPaused(activity: Activity) {

@@ -1,4 +1,5 @@
 @file:JvmName("PintivMasking")
+@file:OptIn(PintivDebugApi::class)
 
 package dev.pintiv.feedback.core
 
@@ -15,14 +16,16 @@ import android.view.View
  */
 public var View.pintivMasked: Boolean?
     get() = getTag(R.id.pintiv_masked) as? Boolean
-    set(value) = setTag(R.id.pintiv_masked, value)
+    set(value) = PintivFailSafe.run(PintivFailSafe.Part.MASK, "mask flag") { setTag(R.id.pintiv_masked, value) }
 
 /**
  * Marks a window's root view as pintiv's own (its feedback UI, for example), so captures leave that window out.
  */
 public var View.pintivExcludedFromCapture: Boolean
     get() = getTag(R.id.pintiv_excluded_from_capture) == true
-    set(value) = setTag(R.id.pintiv_excluded_from_capture, if (value) true else null)
+    set(value) = PintivFailSafe.run(PintivFailSafe.Part.CAPTURE, "capture exclusion flag") {
+        setTag(R.id.pintiv_excluded_from_capture, if (value) true else null)
+    }
 
 /**
  * Finds masks inside a view the view walk can't see into, such as a Compose host view.

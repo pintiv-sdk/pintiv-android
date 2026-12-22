@@ -17,6 +17,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // An Android API newer than minSdk (24) without a version check fails the build: lint's NewApi is an error, and
+    // any lint error stops it. Android 7 crashed on exactly that.
+    lint {
+        error += "NewApi"
+        abortOnError = true
+    }
 }
 
 kotlin {
@@ -40,4 +47,8 @@ dependencies {
     compileOnly("androidx.compose.ui:ui")
     // `Modifier.pintivFeedbackButton` only (its `clickable`): Material apps have Foundation already; compileOnly as UI.
     compileOnly("androidx.compose.foundation:foundation")
+    // Tests only: the Compose tap source's state rules on the JVM, against the same Compose UI.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation(platform("androidx.compose:compose-bom:2026.06.01"))
+    testImplementation("androidx.compose.ui:ui")
 }

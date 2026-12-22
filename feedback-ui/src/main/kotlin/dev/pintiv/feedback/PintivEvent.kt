@@ -114,7 +114,10 @@ public enum class PintivEvent(
     /** The filters' Show row (All or Mine) changed, when applied (property: `scope`, `all` or `mine`). */
     PINS_SCOPE_CHANGED("pinsScopeChanged"),
 
-    /** The filters were applied ("Show N pins"; property: `count`, the filters that are on). */
+    /**
+     * The filters were applied ("Show N pins"). Properties: `count`, the filters that are on, and `filters`, which ones
+     * (`show`, `appVersion`, `when`, `status`, `type`).
+     */
     PINS_FILTERS_APPLIED("pinsFiltersApplied"),
 
     /** The pintiv pin ("Go to the screen") was dragged to a side (property: `side`, `left` or `right`). */
@@ -159,7 +162,7 @@ public enum class PintivEvent(
     /** An item of My feedback was opened (its thread). */
     MY_FEEDBACK_ITEM_OPENED("myFeedbackItemOpened"),
 
-    /** The screenshot prompt's banner showed after a system screenshot (Android 14 and later). */
+    /** The screenshot feedback prompt's banner showed after a system screenshot (Android 14 and later). */
     SCREENSHOT_PROMPT_SHOWN("screenshotPromptShown"),
 
     /** The banner's Send was tapped. */
@@ -203,8 +206,11 @@ public enum class PintivEvent(
 
     /**
      * A saved report was deleted unsent, once per report. Property: `reason`: `age` (7 days), `limit` (10 reports or
-     * 50 MB, the oldest goes), `signOut` (`Pintiv.reset()`), `hostChange` (another API host) or `refused` (the server
-     * refused it on resend, or its screenshot file was gone).
+     * 50 MB, the oldest goes), `signOut` (no longer sent: neither `Pintiv.reset()` nor signing out deletes saved
+     * reports), `hostChange` (another API host), `refused` (the server
+     * refused it on resend), `unreadable` (deleted unread: its file couldn't be decoded, its screenshot or an image was
+     * gone or the wrong size, or its name was unexpected) or `userChanged` (at 7 days, never sent: the identified user
+     * who made it wasn't identified again on this install).
      */
     SAVED_REPORT_EXPIRED("savedReportExpired"),
 
@@ -213,11 +219,17 @@ public enum class PintivEvent(
 
     /**
      * A comment was sent from the field. Properties: `charsBucket` (its length as a bucket, never the text),
-     * `screenshot` (`kept`, `removed` or `none`), `imagesCount` (0 to 3), `drew` and `updates`.
+     * `screenshot` (`kept`, `removed` or `none`), `imagesCount` (0 to 3), `drew` and `updates` (update emails on: signed
+     * in for them, or covered by the app's identity and left on).
      */
     COMMENT_SENT("commentSent"),
 
-    /** Undo on the Sent toast: the comment came back to the field, and nothing was sent. */
+    /**
+     * Undo on the Sent toast: the comment came back to the field, and nothing was sent. Also Delete on a just-sent pin
+     * before anything of it reached the server (during the hold, taken out of the queue or the outbox unsent, or an
+     * upload that ended without reaching it): the pin goes and nothing was sent. One that landed (before the
+     * Delete, or anyway, and was then deleted on the server) is [COMMENT_DELETED] instead.
+     */
     COMMENT_UNDONE("commentUndone"),
 
     /** Images were added to the comment. Properties: `source` (`picker`) and `count`, how many at once. */
@@ -241,11 +253,99 @@ public enum class PintivEvent(
     /** A thread opened. Property: `from`, `pin_mode`. */
     THREAD_OPENED("threadOpened"),
 
-    /** A reaction was added on a piece of feedback. Property: `emoji`, its fixed key (`eyes`, `heart`, `tada`, `joy`; 👍 is the upvote, reported as [PIN_UPVOTED]). */
+    /**
+     * A reaction was added, once the server took it. Properties: `emoji`, the fixed key of the five older reactions
+     * (`thumbs_up`, `eyes`, `heart`, `tada`, `joy`) or any other emoji itself (🔥, as iOS sends it; 👍 on the feedback is the
+     * upvote, reported as [PIN_UPVOTED]); `target`, what was reacted to (`feedback`, `reply` or `team_reply`); and
+     * `from`, where it was picked (`chip`, `picker`, `frequent`, `search` or `long_press`).
+     */
     REACTION_ADDED("reactionAdded"),
 
-    /** A reaction was taken back. Property: `emoji`. */
+    /** A reaction was taken back. Properties: `emoji`, `target` and `from`. */
     REACTION_REMOVED("reactionRemoved"),
+
+    /** The full emoji picker opened (a reaction's +). Property: `target`, `feedback`, `reply` or `team_reply`. */
+    EMOJI_PICKER_OPENED("emojiPickerOpened"),
+
+    /**
+     * A search in the full emoji picker settled (half a second without a change, or the picker closing). Property:
+     * `count`, the emoji it found. Never the text searched for.
+     */
+    EMOJI_SEARCHED("emojiSearched"),
+
+    /**
+     * The person archived their own feedback, for them only (the thread's ⋮ menu), once the server took it. Property:
+     * `from`, `menu`.
+     */
+    FEEDBACK_ARCHIVED("feedbackArchived"),
+
+    /**
+     * The person put their archived feedback back, once the server took it. Property: `from`, `toast` (Undo on the
+     * "Archived" snackbar) or `my_feedback` (Restore in My feedback › Archived).
+     */
+    FEEDBACK_RESTORED("feedbackRestored"),
+
+    /** The person deleted their own feedback, or one of their own replies, once the server took it. */
+    COMMENT_DELETED("commentDeleted"),
+
+    /**
+     * App Review (tester builds only): a screen's masked image was saved for this build. Never the image, its text or
+     * the screen's name.
+     */
+    BUILD_REVIEW_CAPTURE_SAVED("buildReviewCaptureSaved"),
+
+    /**
+     * App Review (tester builds only): a screen wasn't saved. Property: `reason`, `lowData` (Data Saver is on),
+     * `excludedScreen`, `captureFailed` (no masked image could be made, a `FLAG_SECURE` window included; no image is
+     * sent then), `screenChanged`, `limit`
+     * (the server's limits) or `refused` (the server's setting, plan or build checks).
+     */
+    BUILD_REVIEW_CAPTURE_SKIPPED("buildReviewCaptureSkipped"),
+
+    /**
+     * Sample feedback showed in pin mode: 3 sample pins, on screen only, while the project has a sandbox key and no
+     * test feedback yet. Once per pin mode, when they actually show.
+     */
+    SANDBOX_SAMPLES_SHOWN("sandboxSamplesShown"),
+
+    /** A sample's thread opened (property: `sample`, 1 to 3). On screen only. */
+    SANDBOX_SAMPLE_OPENED("sandboxSampleOpened"),
+
+    /** The sample reply showed on the person's own feedback after Send (on screen only). */
+    SANDBOX_SAMPLE_REPLY_SHOWN("sandboxSampleReplyShown"),
+
+    /**
+     * App Review in pin mode (tester builds only): the tip "Your team asked you to open …" showed. No properties: never
+     * the screen or the tip's text.
+     */
+    BUILD_REVIEW_ASK_SHOWN("buildReviewAskShown"),
+
+    /** App Review in pin mode: the tip's "Got it" (it stays hidden for this build). No properties. */
+    BUILD_REVIEW_ASK_DISMISSED("buildReviewAskDismissed"),
+
+    /** App Review in pin mode: one of the team's review pins was opened (its thread). No properties: never its text or a name. */
+    BUILD_REVIEW_TEAM_PIN_OPENED("buildReviewTeamPinOpened"),
+
+    /**
+     * "Is this fixed for you?" showed: a fix for feedback this person sent shipped, and the server asked them once
+     * whether it's fixed for them. Never the comment.
+     */
+    REPORTER_ASK_SHOWN("reporterAskShown"),
+
+    /**
+     * The person answered "Is this fixed for you?". Property: `answer`, `fixed` ("Yes, it's fixed") or `still_happening`
+     * (sent with "Send to the team"). Never the text they typed or the screen attached.
+     */
+    REPORTER_ASK_ANSWERED("reporterAskAnswered"),
+
+    /** The person put "Is this fixed for you?" off: Not now, ✕, a tap outside the card or back. */
+    REPORTER_ASK_DISMISSED("reporterAskDismissed"),
+
+    /** The Updates popover showed ("Updates go to …"), for a person the app identified with an email. Never the email. */
+    UPDATES_POPOVER_SHOWN("updatesPopoverShown"),
+
+    /** Update emails turned on or off for the feedback being written. Properties: `on`, `via`. Never the email or a name. */
+    UPDATES_TOGGLED("updatesToggled"),
 }
 
 /**
@@ -274,7 +374,11 @@ public class PintivEventProperties internal constructor(
     public val tip: String? = null,
     /** `savedReportSent`: how long the report waited on the device, in seconds. */
     public val waitSeconds: Long? = null,
-    /** `savedReportExpired`: why it was deleted unsent (`age`, `limit`, `signOut`, `hostChange` or `refused`). */
+    /**
+     * `savedReportExpired`: why it was deleted unsent (`age`, `limit`, `signOut`, `hostChange`, `refused`, `unreadable`
+     * or `userChanged`). `buildReviewCaptureSkipped`: why a screen wasn't saved (`lowData`, `excludedScreen`,
+     * `captureFailed`, `screenChanged`, `limit` or `refused`).
+     */
     public val reason: String? = null,
     /** `commentSent`: the comment's length as a bucket (`1-19`, `20-49`, `50-99`, `100-199`, `200+`), never the text. */
     public val charsBucket: String? = null,
@@ -284,11 +388,14 @@ public class PintivEventProperties internal constructor(
     public val imagesCount: Int? = null,
     /** `commentSent`: anything was drawn on the screenshot. */
     public val drew: Boolean? = null,
-    /** `commentSent`: the person asked for updates. */
+    /** `commentSent`: update emails are on for it (signed in for them, or covered by the app's identity and left on). */
     public val updates: Boolean? = null,
     /** `imageAttached`: where the images came from (`picker`). */
     public val source: String? = null,
-    /** `screenshotRemoveCancelled`: how the screenshot was kept (`keep` or `hide_part`). */
+    /**
+     * `screenshotRemoveCancelled`: how the screenshot was kept (`keep` or `hide_part`). `updatesToggled`: `app` (the
+     * app's identity covers the person's update emails: the Updates popover) or `pintiv` (pintiv's own sign-in).
+     */
     public val via: String? = null,
     /**
      * `opened`, `chooserShown` and `pickScreenShown`: whether a named Send feedback button opened feedback
@@ -296,29 +403,60 @@ public class PintivEventProperties internal constructor(
      * anonymous usage counts don't carry it.
      */
     public val placementNamed: Boolean? = null,
-    /** `reactionAdded`, `reactionRemoved`: the reaction's fixed key, never an emoji a person typed. */
+    /**
+     * `reactionAdded`, `reactionRemoved`: the fixed key of one of the five older reactions, or any other emoji itself
+     * (only one the server took as a reaction, never text a person typed).
+     */
     public val emoji: String? = null,
-    /** `threadOpened`: where it opened from (`pin_mode`). */
+    /**
+     * `threadOpened`: where it opened from (`pin_mode`). `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
+     * `my_feedback`. `reactionAdded`, `reactionRemoved`: where the reaction was picked (`chip`, `picker`, `frequent`,
+     * `search` or `long_press`).
+     */
     public val from: String? = null,
+    filters: List<String>? = null,
+    /**
+     * `reactionAdded`, `reactionRemoved` and `emojiPickerOpened`: what was reacted to: `feedback`, `reply` (an app user's
+     * or a tester's reply) or `team_reply` (the team's reply). In pintiv's usage counts as `on`.
+     */
+    public val target: String? = null,
+    /** `sandboxSampleOpened`: which sample's thread opened, 1 to 3. */
+    public val sample: Int? = null,
+    /** `clusterExpanded`: the pins in the bubble that spread out. The iOS SDK sends it; this SDK has no bubbles yet. */
+    public val size: Int? = null,
+    /** `reporterAskAnswered`: `fixed` or `still_happening`. Never the text. */
+    public val answer: String? = null,
+    /** `updatesToggled`: whether update emails are now on for the feedback being written. */
+    public val on: Boolean? = null,
 ) {
+    /**
+     * `pinsFiltersApplied`: the filters that differ from their defaults, by name, in this order: `show` (Mine),
+     * `appVersion`, `when`, `status`, `type`. Never a version, a status or text. At most five, one per row; kept as given, as the iOS SDK keeps it
+     * (the SDK alone makes the list), read-only.
+     */
+    public val filters: List<String>? = filters?.let { java.util.Collections.unmodifiableList(ArrayList(it)) }
+
     override fun equals(other: Any?): Boolean =
         other is PintivEventProperties && other.count == count && other.scope == scope && other.sent == sent &&
             other.tool == tool && other.entry == entry && other.haptics == haptics && other.side == side && other.tip == tip &&
             other.waitSeconds == waitSeconds && other.reason == reason && other.charsBucket == charsBucket &&
             other.screenshot == screenshot && other.imagesCount == imagesCount && other.drew == drew &&
             other.updates == updates && other.source == source && other.via == via && other.placementNamed == placementNamed &&
-            other.emoji == emoji && other.from == from
+            other.emoji == emoji && other.from == from && other.filters == filters && other.target == target &&
+            other.sample == sample && other.size == size && other.answer == answer && other.on == on
 
     override fun hashCode(): Int = ((((((((count ?: -1) * 31 + (scope?.hashCode() ?: 0)) * 31 + (sent ?: -1)) * 31 +
         (tool?.hashCode() ?: 0)) * 31 + (entry?.hashCode() ?: 0)) * 31 + (haptics?.hashCode() ?: 0)) * 31 + (side?.hashCode() ?: 0)) * 31 +
         (tip?.hashCode() ?: 0)) * 31 + (waitSeconds?.hashCode() ?: 0) * 17 + (reason?.hashCode() ?: 0) +
         31 * java.util.Objects.hash(charsBucket, screenshot, imagesCount, drew, updates, source, via) +
-        (placementNamed?.hashCode() ?: 0) * 13 + java.util.Objects.hash(emoji, from) * 7
+        (placementNamed?.hashCode() ?: 0) * 13 + java.util.Objects.hash(emoji, from) * 7 +
+        java.util.Objects.hash(filters, target, sample, size) * 11 + (answer?.hashCode() ?: 0) * 5 + (on?.hashCode() ?: 0) * 3
 
     override fun toString(): String =
         "PintivEventProperties(count=$count, scope=$scope, sent=$sent, tool=$tool, entry=$entry, haptics=$haptics, side=$side, tip=$tip, " +
             "waitSeconds=$waitSeconds, reason=$reason, charsBucket=$charsBucket, screenshot=$screenshot, imagesCount=$imagesCount, " +
-            "drew=$drew, updates=$updates, source=$source, via=$via, placementNamed=$placementNamed, emoji=$emoji, from=$from)"
+            "drew=$drew, updates=$updates, source=$source, via=$via, placementNamed=$placementNamed, emoji=$emoji, from=$from, " +
+            "filters=$filters, target=$target, sample=$sample, size=$size, answer=$answer, on=$on)"
 
     public companion object {
         /** No properties. */

@@ -41,9 +41,14 @@ internal class PinFiltersSheet(
     /** The sheet stops below the status bar's strip (56 dp under the safe top) and scrolls inside. */
     private val sheet = object : LinearLayout(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val avail = MeasureSpec.getSize(heightMeasureSpec)
-            val max = if (avail > 0) (avail - insets.top - dp(56)).coerceAtLeast(minOf(avail, dp(240))) else Int.MAX_VALUE
-            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(max, MeasureSpec.AT_MOST))
+            try {
+                val avail = MeasureSpec.getSize(heightMeasureSpec)
+                val max = if (avail > 0) (avail - insets.top - dp(56)).coerceAtLeast(minOf(avail, dp(240))) else Int.MAX_VALUE
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(max, MeasureSpec.AT_MOST))
+            } catch (t: Throwable) {
+                setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+                failed("pins filters sheet measure", t)
+            }
         }
     }
     private val scroll = ScrollView(context)
@@ -102,7 +107,7 @@ internal class PinFiltersSheet(
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         reset.apply {
             setText(R.string.pintiv_reset)
-            style(Type.LABEL_LARGE, theme.primary)
+            style(Type.LABEL_LARGE, BrandingEnvironment.accentText(theme))
             gravity = Gravity.CENTER
             minHeight = dp(48)
             setPadding(dp(12), 0, dp(12), 0)
@@ -220,7 +225,7 @@ internal class PinFiltersSheet(
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (tag != null) row.addView(TextView(context).apply { style(Type.BODY_SMALL, theme.onSurfaceVariant); text = tag; importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO })
         row.accessibilityDelegate = object : View.AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) = safely("pins filters version a11y") {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.isCheckable = true
                 info.isChecked = checked

@@ -160,11 +160,13 @@ internal class DrawingLayer(
     private fun buildNext() {
         next.apply {
             setText(R.string.pintiv_draw_next)
-            style(Type.LABEL_BUTTON, 0xFFFFFFFF.toInt())
+            // Branding's accent of the mode (pintiv's blue without), with white or near-black text on it.
+            val fill = BrandingEnvironment.pinFill(BrandingEnvironment.isNight(context), PintivTheme.DEFAULT_PRIMARY)
+            style(Type.LABEL_BUTTON, BrandColors.onAccent(fill))
             gravity = Gravity.CENTER
             setPadding(dp(20), 0, dp(20), 0)
             minHeight = dp(56)
-            background = ripple(rounded(PintivTheme.DEFAULT_PRIMARY, dpF(28f)), rounded(0xFF000000.toInt(), dpF(28f)), 0x33FFFFFF)
+            background = ripple(rounded(fill, dpF(28f)), rounded(0xFF000000.toInt(), dpF(28f)), 0x33FFFFFF)
             elevation = dpF(4f)
             isClickable = true
             isFocusable = true
@@ -226,9 +228,14 @@ internal class DrawingLayer(
         colors.visibility = if (open && model.tool.hasColors) VISIBLE else GONE
         // Once something is drawn, Next shows (also after × folds the tools back: the drawings stay).
         next.visibility = if (stageAllowsTools && model.hasMarks && !sheetUp) VISIBLE else GONE
+        // The selected tool: Branding's accent of the mode (pintiv's blue without); its icon near-black on a light accent.
+        val accent = BrandingEnvironment.pinFill(BrandingEnvironment.isNight(context), PintivTheme.DEFAULT_PRIMARY)
+        val onAccent = BrandColors.onAccent(accent)
         for ((t, b) in toolButtons) {
             val selected = t == model.tool
-            b.background = ripple(if (selected) oval(PintivTheme.DEFAULT_PRIMARY) else null, oval(0xFF000000.toInt()), 0x33FFFFFF)
+            b.background = ripple(if (selected) oval(accent) else null, oval(0xFF000000.toInt()), 0x33FFFFFF)
+            val tint = selectedIconTint(t, selected, onAccent)
+            if (tint != null) b.setColorFilter(tint, android.graphics.PorterDuff.Mode.SRC_IN) else b.clearColorFilter()
             b.isSelected = selected
         }
         for ((c, v) in colorButtons) v.background = ColorDot(c.argb, c == model.color, dpF(1f))
@@ -252,14 +259,16 @@ internal class DrawingLayer(
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        super.onLayout(changed, left, top, right, bottom)
-        // A narrow screen: Next goes above the bar's end rather than over it.
-        if (next.visibility == VISIBLE && toolbar.visibility == VISIBLE && next.left < toolbar.right + dp(8)) {
-            val lp = next.layoutParams as? LayoutParams ?: return
-            val raised = safe.bottom + dp(16) + dp(64)
-            if (lp.bottomMargin != raised) {
-                lp.bottomMargin = raised
-                post { safely("next layout") { next.layoutParams = lp } }
+        safely("drawing controls layout") {
+            super.onLayout(changed, left, top, right, bottom)
+            // A narrow screen: Next goes above the bar's end rather than over it.
+            if (next.visibility == VISIBLE && toolbar.visibility == VISIBLE && next.left < toolbar.right + dp(8)) {
+                val lp = next.layoutParams as? LayoutParams ?: return@safely
+                val raised = safe.bottom + dp(16) + dp(64)
+                if (lp.bottomMargin != raised) {
+                    lp.bottomMargin = raised
+                    post { safely("next layout") { next.layoutParams = lp } }
+                }
             }
         }
     }
@@ -297,8 +306,8 @@ internal class DrawingLayer(
         }
 
         @SuppressLint("ClickableViewAccessibility")
-        override fun onTouchEvent(e: MotionEvent): Boolean {
-            if (!session.toolboxOpen || !stageAllowsTools) return false
+        override fun onTouchEvent(e: MotionEvent): Boolean = safelyOr("drawing touch", false) {
+            if (!session.toolboxOpen || !stageAllowsTools) return@safelyOr false
             try {
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -340,10 +349,10 @@ internal class DrawingLayer(
                     }
                 }
             } catch (t: Throwable) {
-                UiLog.w("drawing touch failed: ${t.javaClass.simpleName}")
+                failed("drawing touch", t)
             }
             invalidate()
-            return true
+            true
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -433,7 +442,7 @@ internal class DrawingLayer(
         private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE7C14A.toInt() }
         override fun getIntrinsicWidth() = w
         override fun getIntrinsicHeight() = h
-        override fun draw(canvas: Canvas) {
+        override fun draw(canvas: Canvas) = safely("drawing highlight icon draw") {
             val b = bounds
             val l = b.left + (b.width() - w) / 2f
             val t = b.top + (b.height() - h) / 2f
@@ -452,7 +461,7 @@ internal class DrawingLayer(
         private val slash = StrokeIconDrawable(context, StrokeIcon.SLASH, 14f, INK)
         override fun getIntrinsicWidth() = s
         override fun getIntrinsicHeight() = s
-        override fun draw(canvas: Canvas) {
+        override fun draw(canvas: Canvas) = safely("drawing hide icon draw") {
             val b = bounds
             val l = b.left + (b.width() - s) / 2f
             val t = b.top + (b.height() - s) / 2f
@@ -469,7 +478,7 @@ internal class DrawingLayer(
     /** A color choice: a filled dot, with a white ring when selected. */
     private class ColorDot(private val color: Int, private val selected: Boolean, private val px: Float) : android.graphics.drawable.Drawable() {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        override fun draw(canvas: Canvas) {
+        override fun draw(canvas: Canvas) = safely("drawing color dot draw") {
             val b = bounds
             val cx = b.exactCenterX()
             val cy = b.exactCenterY()
@@ -490,3 +499,11 @@ internal class DrawingLayer(
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 }
+
+/**
+ * The selected drawing tool's icon tint on the accent: near-black on a light accent ([onAccent] not white), for the
+ * one-color stroke icons (arrow, box, pen); null keeps the icon's own colors (white on pintiv's blue or a dark accent,
+ * and Highlight's and Hide's two-tone drawings, which a single tint would flatten).
+ */
+internal fun selectedIconTint(tool: DrawTool, selected: Boolean, onAccent: Int): Int? =
+    if (selected && onAccent != BrandColors.WHITE && tool != DrawTool.HIGHLIGHT && tool != DrawTool.HIDE) onAccent else null

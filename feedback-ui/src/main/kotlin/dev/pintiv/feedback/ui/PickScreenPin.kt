@@ -293,17 +293,19 @@ internal object PickScreenPin {
         pin.setOnClickListener { safely("pick pin") { if (attached?.flight == null) onTap() } }
         // TalkBack: move it to either side, as a drag would.
         pin.accessibilityDelegate = object : View.AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) = safely("pick pin a11y") {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 val other = if (onLeft) R.id.pintiv_action_move_right else R.id.pintiv_action_move_left
                 val label = if (onLeft) R.string.pintiv_pick_move_right else R.string.pintiv_pick_move_left
                 info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(other, ctx.getString(label)))
             }
 
-            override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean = when (action) {
-                R.id.pintiv_action_move_left -> moveTo(PickPinSide.LEFT)
-                R.id.pintiv_action_move_right -> moveTo(PickPinSide.RIGHT)
-                else -> super.performAccessibilityAction(host, action, args)
+            override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean = safelyOr("pick pin a11y action", false) {
+                when (action) {
+                    R.id.pintiv_action_move_left -> moveTo(PickPinSide.LEFT)
+                    R.id.pintiv_action_move_right -> moveTo(PickPinSide.RIGHT)
+                    else -> super.performAccessibilityAction(host, action, args)
+                }
             }
         }
         val closeLp = LinearLayout.LayoutParams(ctx.dp(PickPinLayout.CLOSE_TARGET_DP), ctx.dp(PickPinLayout.CLOSE_TARGET_DP))
@@ -483,17 +485,19 @@ internal object PickScreenPin {
             duration = FLIGHT_MILLIS
             interpolator = android.view.animation.PathInterpolator(0.05f, 0.7f, 0.1f, 1f)
             addUpdateListener { va ->
-                val f = va.animatedValue as Float
-                val p = PickPinFlight.at(start, target, f)
-                flyer.translationX = p[0]
-                flyer.translationY = p[1]
-                flyer.scaleX = p[2] / pw
-                flyer.scaleY = p[3] / ph
+                safely("pick flight frame") {
+                    val f = va.animatedValue as Float
+                    val p = PickPinFlight.at(start, target, f)
+                    flyer.translationX = p[0]
+                    flyer.translationY = p[1]
+                    flyer.scaleX = p[2] / pw
+                    flyer.scaleY = p[3] / ph
+                }
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 private var cancelled = false
                 override fun onAnimationCancel(animation: android.animation.Animator) {
-                    cancelled = true
+                    safely("pick flight") { cancelled = true }
                 }
 
                 override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -551,9 +555,9 @@ internal object PickScreenPin {
         /** A gesture that started after the landing: one that began during the flight is ignored to its end. */
         private var downSeen = false
 
-        override fun onTouch(v: View, e: android.view.MotionEvent): Boolean {
+        override fun onTouch(v: View, e: android.view.MotionEvent): Boolean = safelyOr("pick pin drag", true) {
             if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) downSeen = a.flight == null
-            if (a.flight != null || !downSeen) return true
+            if (a.flight != null || !downSeen) return@safelyOr true
             when (e.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     downX = e.rawX
@@ -582,7 +586,9 @@ internal object PickScreenPin {
                         a.pinParams.y = (startY + dy).toInt()
                         try {
                             a.wm.updateViewLayout(a.pinRoot, a.pinParams)
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            // The window went away meanwhile ("not attached to window manager") stays quiet.
+                            if (t !is IllegalArgumentException) failed("pick pin drag", t)
                         }
                     }
                 }
@@ -612,7 +618,7 @@ internal object PickScreenPin {
                     }
                 }
             }
-            return true
+            true
         }
     }
 
@@ -636,7 +642,7 @@ internal object PickScreenPin {
             elevation = context.dpF(2f)
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) =
-                    outline.setOval(inset, inset, view.width - inset, view.height - inset)
+                    safely("pick pin close outline") { outline.setOval(inset, inset, view.width - inset, view.height - inset) }
             }
             isClickable = true
             isFocusable = true
@@ -658,13 +664,13 @@ internal object PickScreenPin {
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
-        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = safely("pick pin hint layout") {
             path.reset()
             path.moveTo(0f, 0f); path.lineTo(w.toFloat(), 0f); path.lineTo(w / 2f, h.toFloat()); path.close()
         }
 
         override fun onDraw(canvas: Canvas) {
-            canvas.drawPath(path, paint)
+            safely("pick pin hint draw") { canvas.drawPath(path, paint) }
         }
     }
 }

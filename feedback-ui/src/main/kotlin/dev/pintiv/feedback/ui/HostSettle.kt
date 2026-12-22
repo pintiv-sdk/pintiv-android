@@ -68,14 +68,14 @@ internal object HostSettle {
                             Step.WAIT -> choreographer.postFrameCallback(this)
                         }
                     } catch (t: Throwable) {
-                        UiLog.w("exit wait: ${t.javaClass.simpleName}")
+                        failed("exit wait frame", t)
                         finish()
                     }
                 }
             }
             choreographer.postFrameCallback(callback)
         } catch (t: Throwable) {
-            UiLog.w("exit wait: ${t.javaClass.simpleName}")
+            failed("exit wait", t)
             finish()
         }
     }

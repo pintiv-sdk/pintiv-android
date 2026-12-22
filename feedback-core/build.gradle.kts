@@ -27,6 +27,13 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = false
     }
+
+    // An Android API newer than minSdk (24) without a version check fails the build: lint's NewApi is an error, and
+    // any lint error stops it. Android 7 crashed on exactly that.
+    lint {
+        error += "NewApi"
+        abortOnError = true
+    }
 }
 
 kotlin {

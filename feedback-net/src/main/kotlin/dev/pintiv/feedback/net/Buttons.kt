@@ -14,7 +14,7 @@ public class SdkButtons internal constructor(
     public val default: ButtonSettings,
     /** Named buttons that set at least one field apart from [default], by name (at most [ButtonsParser.MAX_PLACEMENTS]). */
     public val placements: Map<String, ButtonOverride>,
-    /** The ideas board link Ask first offers ([EntryParser.isValidLink]), or null. */
+    /** The ideas board's URL (the dashboard's Ideas board URL) that Ask first offers as "Explore ideas", or null. */
     public val boardUrl: String?,
 ) {
     // Never the names or the link: logs carry kinds and counts only.
@@ -42,7 +42,7 @@ public enum class ButtonWhere(public val wire: String) {
 @PintivInternalApi
 public class ButtonSettings internal constructor(
     public val where: ButtonWhere,
-    /** Show the short menu ("Point at the app", "Open your ideas board") first. */
+    /** Show the short menu ("Point out something", "Explore ideas") first. */
     public val askFirst: Boolean,
 ) {
     override fun equals(other: Any?): Boolean = other is ButtonSettings && other.where == where && other.askFirst == askFirst

@@ -66,7 +66,7 @@ internal object SubmissionBuilder {
         val type = d.type
         val pin = d.pin
         val screenId = d.screenId
-        val wantsUpdates = d.wantsUpdates
+        val wantsUpdates = UpdatesRules.submissionUpdates(d.updatesChoice, d.wantsUpdates)
         val source = d.screenshotJpeg
         val cached = d.finalJpeg
         val masks = ArrayList(d.paintedMasks)
@@ -78,6 +78,7 @@ internal object SubmissionBuilder {
         fun build(jpeg: ByteArray?) = Submission(
             key, comment, type, screenId, if (jpeg != null) pin else null, jpeg, wantsUpdates,
             capture = if (jpeg != null) d.capture else null,
+            screenshotHiding = if (jpeg != null) d.screenshotHiding else null,
             imageWidth = if (jpeg != null) d.imageWidth else 0,
             imageHeight = if (jpeg != null) d.imageHeight else 0,
             scope = scope,

@@ -24,7 +24,7 @@ public object PintivTour {
      * `Modifier.pintivTourAnchor()` from `com.pintiv:pintiv-compose`.
      */
     @JvmStatic
-    public fun anchor(view: View?) {
+    public fun anchor(view: View?): Unit = safely("tour anchor") {
         val ref = view?.let { WeakReference(it) }
         onMain {
             val v = ref?.get()

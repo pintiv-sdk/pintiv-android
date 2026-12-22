@@ -37,7 +37,7 @@ internal enum class PinsSince(val days: Int?) {
     }
 }
 
-/** One pin as the overlay shows it: `GET /v1/sdk/pins`'s pin, never an author or a screenshot. */
+/** One pin as the overlay shows it: `GET /v1/sdk/pins`'s pin, never a screenshot; its author only as the server's [byline]. */
 internal data class PinItem(
     val id: String,
     val number: Int,
@@ -54,6 +54,8 @@ internal data class PinItem(
     val preview: String,
     /** What it points at in the view tree, when it was sent with an anchor. */
     val anchor: dev.pintiv.feedback.core.PinAnchor? = null,
+    /** Who wrote it, as the server shows it (until its thread is in); null from a server without bylines. */
+    val byline: Byline? = null,
 )
 
 /**
@@ -104,6 +106,19 @@ internal data class PinFilters(
             (if (since != PinsSince.ALL_TIME) 1 else 0) +
             (if (statusIds.isNotEmpty()) 1 else 0) +
             (if (types.isNotEmpty()) 1 else 0)
+
+    /**
+     * The rows that differ from their defaults, by name, as `pinsFiltersApplied`'s `filters` reports them (the iOS SDK's
+     * names and order): `show` (Mine), `appVersion`, `when`, `status`, `type`. As many as [badgeCount]; never a value.
+     */
+    val changedFilters: List<String>
+        get() = buildList {
+            if (scope != PinsScope.ALL) add("show")
+            if (versions != defaultVersions) add("appVersion")
+            if (since != PinsSince.ALL_TIME) add("when")
+            if (statusIds.isNotEmpty()) add("status")
+            if (types.isNotEmpty()) add("type")
+        }
 
     /**
      * Whether a pin passes, by the rules the server applies (for "Show N pins" and a page already loaded). `since` and
@@ -359,10 +374,21 @@ internal sealed class PinsUiEvent {
     object Unupvoted : PinsUiEvent()
     object ReplySent : PinsUiEvent()
     data class ScopeChanged(val scope: PinsScope) : PinsUiEvent()
-    data class FiltersApplied(val count: Int) : PinsUiEvent()
+    /** [filters]: the rows that differ from their defaults, by name ([PinFilters.changedFilters]). */
+    data class FiltersApplied(val count: Int, val filters: List<String>) : PinsUiEvent()
     object ScreenshotRemoved : PinsUiEvent()
 
+    /**
+     * A reaction the server took ([on]: added), other than 👍 on the feedback (the upvote): [key], the five's fixed key
+     * or any other emoji itself; [target], `feedback`, `reply` or `team_reply`; [from], where it was picked (sent on an
+     * added one only, as iOS does).
+     */
+    data class Reacted(val key: String, val on: Boolean, val target: String = REACTION_TARGET_FEEDBACK, val from: String? = null) : PinsUiEvent()
+
     companion object {
+        /** `target` for a reaction on the feedback itself. */
+        const val REACTION_TARGET_FEEDBACK: String = "feedback"
+
         fun mapped(e: PinsUiEvent): Pair<PintivEvent, PintivEventProperties> = when (e) {
             is Shown -> PintivEvent.PINS_SHOWN to PintivEventProperties(count = e.count.coerceAtLeast(0))
             Opened -> PintivEvent.PIN_OPENED to PintivEventProperties.NONE
@@ -371,8 +397,10 @@ internal sealed class PinsUiEvent {
             Unupvoted -> PintivEvent.PIN_UNUPVOTED to PintivEventProperties.NONE
             ReplySent -> PintivEvent.PIN_REPLY_SENT to PintivEventProperties.NONE
             is ScopeChanged -> PintivEvent.PINS_SCOPE_CHANGED to PintivEventProperties(scope = e.scope.wire)
-            is FiltersApplied -> PintivEvent.PINS_FILTERS_APPLIED to PintivEventProperties(count = e.count.coerceAtLeast(0))
+            is FiltersApplied -> PintivEvent.PINS_FILTERS_APPLIED to PintivEventProperties(count = e.count.coerceAtLeast(0), filters = e.filters)
             ScreenshotRemoved -> PintivEvent.SCREENSHOT_REMOVED to PintivEventProperties.NONE
+            is Reacted -> (if (e.on) PintivEvent.REACTION_ADDED else PintivEvent.REACTION_REMOVED) to
+                PintivEventProperties(emoji = e.key, target = e.target, from = if (e.on) e.from else null)
         }
     }
 }
@@ -386,6 +414,14 @@ internal object AuthorLabels {
         // The comment's author is `tester` or `you`; anything else reads as a tester.
         else -> R.string.pintiv_author_a_tester
     }
+
+    /** The comment's author as the server shows it (`byline.name`); from a server without bylines, [commentLabel]. */
+    fun commentName(author: ThreadAuthor, byline: Byline?, label: (Int) -> String): String =
+        byline?.name ?: label(commentLabel(author))
+
+    /** A reply's author as the server shows it (`byline.name`); from a server without bylines, [replyLabel]. */
+    fun replyName(author: ThreadAuthor, byline: Byline?, label: (Int) -> String): String =
+        byline?.name ?: label(replyLabel(author))
 
     fun replyLabel(author: ThreadAuthor): Int = when (author) {
         ThreadAuthor.YOU -> R.string.pintiv_author_you

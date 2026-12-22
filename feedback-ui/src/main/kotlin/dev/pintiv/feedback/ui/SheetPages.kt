@@ -78,7 +78,7 @@ internal class SignInView(
     private val google: PintivButton = PintivButton(context, theme, ButtonKind.OUTLINED, dev.pintiv.feedback.ui.R.string.pintiv_signin_google, 56, Type.LABEL_BUTTON)
     private val divider = LinearLayout(context)
     private val fieldLabel = TextView(context)
-    val field = EditText(context)
+    val field = EditText(context).also { BrandingEnvironment.tintField(it, theme) }
     private val errorText = TextView(context)
     val primary = PintivButton(context, theme, ButtonKind.FILLED, dev.pintiv.feedback.ui.R.string.pintiv_signin_email_code, 56, Type.LABEL_BUTTON)
     private val other = PintivButton(context, theme, ButtonKind.TEXT, dev.pintiv.feedback.ui.R.string.pintiv_signin_other_email)
@@ -138,8 +138,10 @@ internal class SignInView(
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
-                    if (errorText.visibility == VISIBLE) errorText.visibility = GONE
-                    refreshPrimary()
+                    safely("sign in field") {
+                        if (errorText.visibility == VISIBLE) errorText.visibility = GONE
+                        refreshPrimary()
+                    }
                 }
             })
         }
@@ -231,8 +233,10 @@ internal class SignInView(
         }
         field.setAccessibilityDelegate(object : AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
-                super.onInitializeAccessibilityNodeInfo(host, info)
-                AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text, fieldLabel.text)
+                safely("sign in field accessibility") {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text, fieldLabel.text)
+                }
             }
         })
         refreshPrimary()

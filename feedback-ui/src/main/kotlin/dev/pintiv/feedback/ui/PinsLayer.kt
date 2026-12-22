@@ -56,18 +56,39 @@ internal class PinsLayer(
     /** Where each pin goes now: on screen, or off screen as an edge marker. Same order as [pins]. */
     private var placements: List<PinPlacement> = emptyList()
     private var placedFor: Pair<Int, Int>? = null
-    private val edgeAbove = EdgeMarkerView(context, screenTheme, above = true) { safely("edge") { openEdge(above = true) } }
-    private val edgeBelow = EdgeMarkerView(context, screenTheme, above = false) { safely("edge") { openEdge(above = false) } }
+    private val edgeAbove = EdgeMarkerView(context, screenTheme, above = true) { safely("pins edge above") { openEdge(above = true) } }
+    private val edgeBelow = EdgeMarkerView(context, screenTheme, above = false) { safely("pins edge below") { openEdge(above = false) } }
     private var selected: Int = -1
     private var thread: PinThreadCard? = null
+
+    /** The comment sent in this pin mode whose thread is open (its pin is the sent marker, not in [pins]), or null. */
+    private var openSent: SentComment? = null
+
+    /** The first few threads on screen, fetched when pin mode opens, so they open with their replies at once. */
+    private val prefetch = ThreadPrefetch(clock)
     private var filtersSheet: PinFiltersSheet? = null
     private var shownCounted = false
     private var request = 0
     private var active = true
     private var visible = true
 
-    val filterButton = FilterButton(context, screenTheme) { safely("filters") { openFilters() } }
-    val stepper = StepperView(context, screenTheme, { safely("step") { step(false) } }, { safely("step") { step(true) } })
+    /** This screen's pins aren't known yet: the first answer (or failure) hasn't come. Sample feedback waits for it. */
+    var isLoading: Boolean = true
+        private set
+
+    /** The pins on this screen changed, or a fetch ended (the overlay rechecks Sample feedback). */
+    var onContentChanged: (() -> Unit)? = null
+
+    val filterButton = FilterButton(context, screenTheme) { safely("pins filters open") { openFilters() } }
+
+    /** A thread or the filters are about to open: App Review's thread closes (one thread at a time). */
+    var onThreadOpening: (() -> Unit)? = null
+
+    /** App Review's thread opens: this one closes. */
+    fun closeThreadForReview() = closeThread()
+
+    private val ownTap: (Float, Float) -> Boolean = { _, _ -> onEmptyTap() }
+    val stepper = StepperView(context, screenTheme, { safely("pins step back") { step(false) } }, { safely("pins step next") { step(true) } })
 
     init {
         root.stripFilter = filterButton
@@ -81,7 +102,7 @@ internal class PinsLayer(
             listOfNotNull(root.stripFilter, stepper.takeIf { it.visibility == View.VISIBLE }) +
                 listOf(edgeAbove, edgeBelow).filter { it.visibility == View.VISIBLE }
         }
-        shot.tapInterceptor = { _, _ -> onEmptyTap() }
+        shot.tapInterceptor = ownTap
         filterButton.setCount(filters.badgeCount)
         // The session's choices (memory, restored from saved state after process death), then the pins. Posted, so
         // the app's version (read on the background thread at open) is usually known by then.
@@ -119,8 +140,10 @@ internal class PinsLayer(
     fun release() {
         active = false
         request++
+        prefetch.clear()
         countRunnable?.let { root.removeCallbacks(it) }
         closeThread()
+        hideSnackbar()
         closeFilters(apply = false)
         markers.forEach { root.removeView(it) }
         markers = emptyList()
@@ -130,7 +153,8 @@ internal class PinsLayer(
         root.stripFilter = null
         root.stripObstacles = emptyList()
         root.extraFadeViews = { listOfNotNull(root.stripFilter) }
-        shot.tapInterceptor = null
+        // App Review's layer may wrap it: only this layer's own goes (the wrapper then finds this one inactive).
+        if (shot.tapInterceptor === ownTap) shot.tapInterceptor = null
     }
 
     // ---- Loading ----
@@ -139,13 +163,14 @@ internal class PinsLayer(
         val id = ++request
         val req = PinsRequest.of(screen, filters, clock())
         try {
-            setup.client.pins(req) { answer -> safely("pins") { if (active && id == request) onPins(answer) } }
+            setup.client.pins(req) { answer -> safely("pins answer shown") { if (active && id == request) onPins(answer) } }
         } catch (t: Throwable) {
             UiLog.d("pins failed: ${t.javaClass.simpleName}")
         }
     }
 
     private fun onPins(answer: PinsAnswer<PinsPage>) {
+        isLoading = false
         when (answer) {
             is PinsAnswer.Ok -> {
                 versionsSeen = answer.value.versions
@@ -153,6 +178,11 @@ internal class PinsLayer(
             }
             is PinsAnswer.Failed -> if (answer.failure == PinsFailure.FEATURE_OFF) featureOff() else UiLog.d("pins: ${answer.failure}")
         }
+        if (active) contentChanged()
+    }
+
+    private fun contentChanged() {
+        safely("pins content") { onContentChanged?.invoke() }
     }
 
     private fun featureOff() {
@@ -161,37 +191,63 @@ internal class PinsLayer(
         root.onPinsOff()
     }
 
-    private fun showPins(list: List<PinItem>) {
-        closeThread()
+    private fun showPins(list: List<PinItem>, keepThread: Boolean = false) {
+        // An answer that only adds or takes away another pin (Undo, an archive or delete answered later) keeps the
+        // thread that's open now, and its menu or dialog.
+        val openId = pins.getOrNull(selected)?.id
+        // A sent pin's thread isn't one of these pins: a new list never closes it.
+        val keep = (openSent != null && thread != null) ||
+            (keepThread && thread != null && openId != null && list.take(MAX_PINS).any { it.id == openId })
+        if (!keep) closeThread()
         markers.forEach { root.removeView(it) }
         pins = list.take(MAX_PINS).sortedBy { it.number }
         markers = pins.mapIndexed { i, p ->
             PinMarkerView(context, screenTheme, p, setup.statuses).also { m ->
-                m.setOnClickListener { safely("pin") { openThread(i) } }
-                m.onOpenAction = { safely("pin") { openThread(i) } }
+                m.setOnClickListener { safely("pin marker tap") { openThread(i) } }
+                m.onOpenAction = { safely("pin marker open action") { openThread(i) } }
                 m.visibility = if (visible) View.VISIBLE else View.GONE
                 // Under the strip and the stepper, over the screenshot.
                 root.addView(m, root.indexOfChild(shot) + 1 + i, FrameLayout.LayoutParams(m.targetPx, m.targetPx, Gravity.TOP or Gravity.LEFT))
             }
         }
-        selected = -1
+        selected = if (keep) pins.indexOfFirst { it.id == openId } else -1
         stepper.visibility = if (visible && pins.isNotEmpty()) View.VISIBLE else View.GONE
-        stepper.set(-1, pins.size)
+        stepper.set(selected, pins.size)
         resolvePlacements()
         reposition()
         if (!shownCounted) {
             shownCounted = true
             emit(PintivEvent.PINS_SHOWN, PintivEventProperties(count = pins.size))
+            // Pin mode opened on these pins: the first few on screen have their threads fetched ahead.
+            fetchAhead()
+        }
+        if (!isLoading) contentChanged()
+    }
+
+    /** Fetches the threads of the first [InstantPins.PREFETCH_COUNT] pins on screen (quietly; a failure keeps nothing). */
+    private fun fetchAhead() {
+        val ids = InstantPins.prefetchIds(pins) { i -> placements.getOrNull(i).let { it == null || it is PinPlacement.OnScreen } }
+        for (id in prefetch.begin(ids)) {
+            try {
+                setup.client.thread(id) { answer -> safely("thread ahead") { if (active) prefetch.arrived(id, answer) } }
+            } catch (t: Throwable) {
+                UiLog.d("thread ahead failed: ${t.javaClass.simpleName}")
+                prefetch.arrived(id, PinsAnswer.Failed(PinsFailure.FAILED))
+            }
         }
     }
 
     /** The pins and the controls follow the screenshot (zoom, pan, the sheet's shift, a size change). */
     fun reposition() {
         if (!active) return
+        // App Review's tip steps aside while this layer's thread or filters are open (before the stepper reads its top).
+        root.reviewLayer?.updateAsk()
         // A size change (rotation, a resize) places the pins again from the view tree.
         val size = root.width to root.height
         if (placedFor != null && placedFor != size && pins.isNotEmpty()) resolvePlacements()
         val obstacles = ArrayList<Box>(markers.size)
+        // App Review's team pins: the strip, the stepper and the edge markers keep clear of them too.
+        root.reviewLayer?.let { obstacles.addAll(it.obstacles) }
         for ((i, m) in markers.withIndex()) {
             val at = pointOf(i)
             if (at == null) {
@@ -268,7 +324,8 @@ internal class PinsLayer(
             val ew = edgeBelow.measuredWidth
             val eh = edgeBelow.measuredHeight
             // Above the stepper when it shows, else 16 dp above the safe area's bottom.
-            val stepperTop = if (stepper.visibility == View.VISIBLE && stepper.measuredHeight > 0) stepper.translationY else (h - safe.bottom - root.dp(8)).toFloat()
+            val floor = minOf((h - safe.bottom - root.dp(8)).toFloat(), root.reviewLayer?.askTop?.let { it - root.dp(8) } ?: Float.MAX_VALUE)
+            val stepperTop = if (stepper.visibility == View.VISIBLE && stepper.measuredHeight > 0) stepper.translationY else floor
             val top = stepperTop - root.dp(8) - eh
             val left = (w - ew) / 2f
             val placed = PinsWin.slide(Box(left, top, left + ew, top + eh), obstacles, bounds(top, eh), PinsWin.Axis.HORIZONTAL)
@@ -305,7 +362,9 @@ internal class PinsLayer(
         }
         val sh = stepper.measuredHeight
         val safe = root.safeInsets
-        val top = (h - safe.bottom - root.dp(16) - sh).toFloat()
+        // Above App Review's tip while it shows.
+        val floor = root.reviewLayer?.askTop ?: (h - safe.bottom).toFloat()
+        val top = minOf((h - safe.bottom).toFloat(), floor) - root.dp(16) - sh
         val left = (w - sw) / 2f
         val box = Box(left, top, left + sw, top + sh)
         // Pins win: the stepper slides along the bottom edge to the nearest clear spot.
@@ -338,6 +397,7 @@ internal class PinsLayer(
 
     private fun openThread(index: Int, counted: Boolean = true) {
         val pin = pins.getOrNull(index) ?: return
+        onThreadOpening?.invoke()
         closeThread()
         selected = index
         stepper.set(index, pins.size)
@@ -345,40 +405,129 @@ internal class PinsLayer(
         // and iOS count it).
         if (counted) emit(PintivEvent.PIN_OPENED, PintivEventProperties.NONE)
         emit(PintivEvent.THREAD_OPENED, PintivEventProperties(from = "pin_mode"))
+        val card = showCard(pin, null)
+        loadThread(card, pin.id, attempt = 1, sent = null)
+    }
+
+    /**
+     * A comment sent in this pin mode was tapped (its marker): its thread opens at once from its own words, with ⋮
+     * (Archive, Delete), during its hold, its upload or after; once it has landed, the server's copy fills in quietly.
+     * Counted as any pin opened from pin mode.
+     */
+    fun openSent(sent: SentComment) {
+        if (!active || !visible || !InstantPins.opens(sent)) return
+        val pin = InstantPins.pinOf(sent) ?: return
+        onThreadOpening?.invoke()
+        closeThread()
+        openSent = sent
+        emit(PintivEvent.PIN_OPENED, PintivEventProperties.NONE)
+        emit(PintivEvent.THREAD_OPENED, PintivEventProperties(from = "pin_mode"))
+        val card = showCard(pin, sent)
+        card.bindThread(InstantPins.threadOf(sent, pin.id))
+        // Its server copy (replies, reactions, status) once it has landed: now, or when it lands while this is open.
+        InstantPins.withServerId(sent) { id ->
+            if (id != null && thread === card && active) loadThread(card, id, attempt = 1, sent = sent)
+        }
+    }
+
+    /** The thread card for [pin] ([sent]: a comment sent in this pin mode), added and placed. */
+    private fun showCard(pin: PinItem, sent: SentComment?): PinThreadCard {
+        // Each action stays with the card it was made on (a sent pin's may wait for its ID after the card closed).
+        var self: PinThreadCard? = null
+        val mine: () -> PinThreadCard? = { self?.takeIf { thread === it } }
         val card = PinThreadCard(context, sheetTheme, pin, setup.statuses, PinThreadCard.Actions(
-            upvote = { up, before -> upvote(pin, up, before) },
-            reply = { text, done -> reply(pin, text, done) },
+            reply = { text, done -> withId(pin, sent, { if (mine() != null) done(null) }) { p -> reply(p, text, done, self) } },
             close = { closeThread() },
-            react = { key, on, before -> react(pin, key, on, before) },
-            image = { url, done -> setup.client.image(url) { bytes -> safely("thread image") { if (active) done(bytes) } } },
+            // A reaction always hears back (its chip waits for it): refused, put back, when a sent pin never lands.
+            react = { key, emoji, on, from, done -> withId(pin, sent, { done(null) }) { p -> react(p, key, emoji, on, from, done, self) } },
+            openPicker = { key -> openPicker(pin, key) },
+            image = { url, done ->
+                val local = InstantPins.localImageIndex(url)
+                if (local != null) {
+                    done(sent?.images?.getOrNull(local))
+                } else {
+                    setup.client.image(url) { bytes -> safely("thread photo answer") { if (active) done(bytes) } }
+                }
+            },
+            more = { anchor, replyId -> openMenu(pin, anchor, replyId) },
         ))
+        self = card
         thread = card
         // Above the pins, the stepper and the hint (they have elevation of their own).
         card.translationZ = card.dpF(16f)
         root.setTapHintSuppressed(true)
         root.addView(card, FrameLayout.LayoutParams(card.cardWidth(root.width), FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.LEFT))
-        card.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) card.post { safely("thread") { placeThread(card) } } }
+        card.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob ->
+            safely("thread layout") { if (b - t != ob - ot) card.post { safely("thread place") { placeThread(card) } } }
+        }
         reposition()
         card.post { safely("thread a11y") { card.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED) } }
-        val id = pin.id
-        setup.client.thread(id) { answer ->
-            safely("thread") {
-                if (thread !== card || !active) return@safely
-                when (answer) {
-                    is PinsAnswer.Ok -> card.bindThread(answer.value)
-                    is PinsAnswer.Failed -> when (answer.failure) {
-                        PinsFailure.NOT_FOUND -> removePin(id)
-                        PinsFailure.FEATURE_OFF -> featureOff()
-                        PinsFailure.FAILED -> card.showLoadFailed()
-                    }
+        return card
+    }
+
+    /**
+     * Runs [action] with [pin] as the server knows it: as it is, or for a comment sent in this pin mode, with its server
+     * ID (now, or once it lands; [failed] when it never does).
+     */
+    private fun withId(pin: PinItem, sent: SentComment?, failed: () -> Unit, action: (PinItem) -> Unit) {
+        if (sent == null) return action(pin)
+        InstantPins.withServerId(sent) { id ->
+            safely("sent pin action") { if (id == null || !active) failed() else action(pin.copy(id = id)) }
+        }
+    }
+
+    /**
+     * Fills [card] with the thread [id] (the copy fetched ahead, at once, or the server's): nothing shows while it
+     * loads; a first failure shows nothing and tries again quietly at the person's next touch on the card; a second
+     * shows today's line. A comment sent in this pin mode ([sent]) keeps its own words on any failure.
+     */
+    private fun loadThread(card: PinThreadCard, id: String, attempt: Int, sent: SentComment?) {
+        val answered: (PinsAnswer<PinThread>) -> Unit = { answer ->
+            safely("thread answer") {
+                if (thread === card && active) onThreadAnswer(card, id, answer, attempt, sent)
+            }
+        }
+        if (attempt == 1 && sent == null) {
+            when (val o = prefetch.open(id, answered)) {
+                is ThreadPrefetch.Opened.Ready -> return card.bindThread(o.thread)
+                ThreadPrefetch.Opened.Waiting -> return card.speakLoadingSoon()
+                ThreadPrefetch.Opened.Miss -> Unit
+            }
+        }
+        if (!card.isLoaded) card.speakLoadingSoon()
+        try {
+            setup.client.thread(id, answered)
+        } catch (t: Throwable) {
+            UiLog.d("thread failed: ${t.javaClass.simpleName}")
+            answered(PinsAnswer.Failed(PinsFailure.FAILED))
+        }
+    }
+
+    private fun onThreadAnswer(card: PinThreadCard, id: String, answer: PinsAnswer<PinThread>, attempt: Int, sent: SentComment?) {
+        when (answer) {
+            is PinsAnswer.Ok -> card.bindThread(answer.value)
+            is PinsAnswer.Failed -> when {
+                answer.failure == PinsFailure.FEATURE_OFF -> featureOff()
+                // Just landed (the server may not list it yet), or gone: its own words stay; nothing more.
+                sent != null -> UiLog.d("sent pin thread: ${answer.failure}")
+                answer.failure == PinsFailure.NOT_FOUND -> removePin(id)
+                InstantPins.loadFailed(attempt) == InstantPins.LoadFailed.QUIET -> {
+                    UiLog.d("thread: failed once, quiet")
+                    card.onActed = { safely("thread retry") { if (thread === card && active) loadThread(card, id, attempt + 1, null) } }
                 }
+                else -> card.showLoadFailed()
             }
         }
     }
 
     private fun placeThread(card: PinThreadCard) {
-        if (pins.getOrNull(selected) == null) return
-        val at = threadPoint(selected) ?: return
+        val sent = openSent
+        val at = if (sent != null) {
+            sentPoint(sent) ?: return
+        } else {
+            if (pins.getOrNull(selected) == null) return
+            threadPoint(selected) ?: return
+        }
         val w = root.width.takeIf { it > 0 } ?: return
         val h = root.height.takeIf { it > 0 } ?: return
         val safe = root.safeInsets
@@ -388,7 +537,11 @@ internal class PinsLayer(
         val side = root.dp(16)
         val left = (at.first - cw / 2f).coerceIn((safe.left + side).toFloat(), (w - safe.right - side - cw).toFloat().coerceAtLeast((safe.left + side).toFloat()))
         val below = at.second + gap
-        val maxBottom = (h - safe.bottom - root.dp(8)).toFloat()
+        // Above the stepper when it shows (it steps from thread to thread, so it stays reachable: a thread with replies,
+        // each with its reactions row, reaches lower than before), else 8 dp above the safe area's bottom.
+        val floor = (h - safe.bottom - root.dp(8)).toFloat()
+        val stepperTop = if (stepper.visibility == View.VISIBLE && stepper.measuredHeight > 0) stepper.translationY - root.dp(8) else floor
+        val maxBottom = ThreadPlacement.maxBottom(floor, stepperTop, at.second + gap + root.dp(160))
         val top = if (below + ch <= maxBottom || at.second < h / 2f) below else at.second - gap - ch
         card.translationX = left
         card.translationY = top.coerceAtLeast((safe.top + root.dp(8)).toFloat())
@@ -397,9 +550,28 @@ internal class PinsLayer(
         card.maxHeightPx = ((if (top >= at.second) maxBottom - top else at.second - gap - safe.top - root.dp(8)).toInt()).coerceAtLeast(root.dp(160))
     }
 
+    /** Where a sent comment's marker is drawn (its circle's center, above the tip), or null. */
+    private fun sentPoint(sent: SentComment): Pair<Float, Float>? {
+        val p = sent.pin ?: return null
+        val at = shot.normalizedToView(p.x, p.y) ?: return null
+        return at.first to at.second - root.dpF(14f)
+    }
+
+    /** Whether the thread open now is [sent]'s. */
+    fun isSentOpen(sent: SentComment): Boolean = thread != null && openSent === sent
+
+    /** [sent] went back into the field (Undo, a failure): its thread, if open, closes. */
+    fun closeSentThread(sent: SentComment) {
+        if (openSent === sent) closeThread()
+    }
+
     private fun closeThread() {
+        picker.close()
+        closeMenu()
+        closeDeleteDialog()
         val card = thread ?: return
         thread = null
+        openSent = null
         card.hideKeyboard()
         root.removeView(card)
         root.setTapHintSuppressed(filtersSheet != null)
@@ -411,70 +583,121 @@ internal class PinsLayer(
     }
 
     private fun removePin(id: String) {
-        closeThread()
-        showPinsQuietly(pins.filter { it.id != id })
+        // Its own thread closes; another pin's, opened meanwhile, stays.
+        if (pins.getOrNull(selected)?.id == id) closeThread()
+        showPinsQuietly(pins.filter { it.id != id }, keepThread = true)
     }
 
-    private fun showPinsQuietly(list: List<PinItem>) {
+    private fun showPinsQuietly(list: List<PinItem>, keepThread: Boolean = false) {
         val counted = shownCounted
         shownCounted = true
-        showPins(list)
+        showPins(list, keepThread)
         shownCounted = counted || shownCounted
     }
 
     /**
-     * The upvote toggle: the card shows the change at once and takes no other tap until the server answers. The event
-     * counts only an upvote the server accepted; a failure puts back the state from before the tap.
+     * A reaction on the pin's feedback ([key] [MessageReactions.FEEDBACK]) or one of its replies, added ([on]) or taken
+     * back: the card shows it at once, [done] gets the message's reactions the server answered (null: refused, put back).
+     * The routes stay as they were: 👍 on the feedback is the upvote (`.../upvote`, counted as `pinUpvoted` alone, never
+     * as a reaction); the five on the feedback go by their old keys; any other emoji, and every reply's, by the emoji
+     * itself. Counted only once the server took it: the five's keys, any other emoji itself, with `target` and `from`.
      */
-    private fun upvote(pin: PinItem, up: Boolean, before: UpvoteState) {
-        val card = thread ?: return
-        setup.client.upvote(pin.id, up) { answer ->
-            safely("upvote") {
-                if (!active) return@safely
-                if (thread === card) card.upvoteDone()
-                when (answer) {
-                    is PinsAnswer.Ok -> {
-                        emit(if (up) PintivEvent.PIN_UPVOTED else PintivEvent.PIN_UNUPVOTED, PintivEventProperties.NONE)
-                        // 👍 is the upvote: counted as pinUpvoted alone, never as a reaction (the API's contract).
-                        pins = pins.map { if (it.id == pin.id) it.copy(upvotes = answer.value.upvotes, upvoted = answer.value.upvoted) else it }
-                        if (thread === card) card.setUpvote(answer.value.upvotes, answer.value.upvoted)
+    private fun react(
+        pin: PinItem, key: String, emoji: String, on: Boolean, from: String?, done: (List<ReviewReactionUi>?) -> Unit,
+        owner: PinThreadCard? = thread,
+    ) {
+        // The card it was made on (a sent pin's may answer after its card closed: still sent, still counted).
+        val card = owner ?: return done(null)
+        val replyId = key.takeIf { it != MessageReactions.FEEDBACK }
+        val target = if (replyId == null) PinsUiEvent.REACTION_TARGET_FEEDBACK else ReviewReactions.target(card.replyAuthor(replyId) ?: ThreadAuthor.TESTER)
+        val five = if (replyId == null) ReviewReactions.keyOf(emoji) else null
+        fun failed(f: PinsFailure) {
+            done(null)
+            when (f) {
+                PinsFailure.NOT_FOUND -> removePin(pin.id)
+                PinsFailure.FEATURE_OFF -> featureOff()
+                PinsFailure.FAILED -> Unit
+            }
+        }
+        fun upvotes(upvotes: Int, upvoted: Boolean) {
+            pins = pins.map { if (it.id == pin.id) it.copy(upvotes = upvotes, upvoted = upvoted) else it }
+        }
+        when {
+            five == ReactionRules.UPVOTE -> setup.client.upvote(pin.id, on) { answer ->
+                safely("pin upvote answer") {
+                    if (!active) return@safely done(null)
+                    when (answer) {
+                        is PinsAnswer.Ok -> {
+                            emit(if (on) PintivEvent.PIN_UPVOTED else PintivEvent.PIN_UNUPVOTED, PintivEventProperties.NONE)
+                            upvotes(answer.value.upvotes, answer.value.upvoted)
+                            done(MessageReactions.withUpvotes(card.given(key), answer.value.upvotes, answer.value.upvoted))
+                        }
+                        is PinsAnswer.Failed -> failed(answer.failure)
                     }
-                    is PinsAnswer.Failed -> when (answer.failure) {
-                        PinsFailure.NOT_FOUND -> removePin(pin.id)
-                        PinsFailure.FEATURE_OFF -> featureOff()
-                        PinsFailure.FAILED -> if (thread === card) card.setUpvote(before.upvotes, before.upvoted)
+                }
+            }
+            five != null -> setup.client.react(pin.id, five, on) { answer ->
+                safely("thread reaction answer") {
+                    if (!active) return@safely done(null)
+                    when (answer) {
+                        is PinsAnswer.Ok -> {
+                            val (event, properties) = PinsUiEvent.mapped(PinsUiEvent.Reacted(five, on, target, from))
+                            emit(event, properties)
+                            val v = answer.value
+                            upvotes(v.upvotes, v.upvoted)
+                            // The five's route answers with the five only: the other emoji stay as they were.
+                            val answered = v.emoji.ifEmpty { ReactionRules.emojiOf(v.reactions) }
+                            done(MessageReactions.withUpvotes(MessageReactions.mergedFive(card.given(key), answered), v.upvotes, v.upvoted))
+                        }
+                        is PinsAnswer.Failed -> failed(answer.failure)
+                    }
+                }
+            }
+            else -> setup.client.reactEmoji(pin.id, replyId, emoji, on, from) { answer ->
+                safely("thread reaction emoji answer") {
+                    if (!active) return@safely done(null)
+                    when (answer) {
+                        is PinsAnswer.Ok -> {
+                            val (event, properties) = PinsUiEvent.mapped(PinsUiEvent.Reacted(ReviewReactions.eventEmoji(emoji), on, target, from))
+                            emit(event, properties)
+                            val v = answer.value
+                            if (replyId == null) {
+                                upvotes(v.upvotes, v.upvoted)
+                                done(MessageReactions.withUpvotes(v.emoji, v.upvotes, v.upvoted))
+                            } else {
+                                done(v.emoji)
+                            }
+                        }
+                        is PinsAnswer.Failed -> failed(answer.failure)
                     }
                 }
             }
         }
     }
 
-    /** A reaction other than 👍: counted only once the server took it; a refusal puts back the chips from before. */
-    private fun react(pin: PinItem, key: String, on: Boolean, before: List<PinReaction>) {
+    /** A message's + : `emojiPickerOpened`, then the full picker; a pick there reacts as a chip would. */
+    private fun openPicker(pin: PinItem, key: String) {
         val card = thread ?: return
-        setup.client.react(pin.id, key, on) { answer ->
-            safely("reaction") {
-                if (!active) return@safely
-                when (answer) {
-                    is PinsAnswer.Ok -> {
-                        emit(if (on) PintivEvent.REACTION_ADDED else PintivEvent.REACTION_REMOVED, PintivEventProperties(emoji = key))
-                        pins = pins.map { if (it.id == pin.id) it.copy(upvotes = answer.value.upvotes, upvoted = answer.value.upvoted) else it }
-                        if (thread === card) card.reactionDone(answer.value, before)
-                    }
-                    is PinsAnswer.Failed -> when (answer.failure) {
-                        PinsFailure.NOT_FOUND -> removePin(pin.id)
-                        PinsFailure.FEATURE_OFF -> featureOff()
-                        PinsFailure.FAILED -> if (thread === card) card.reactionDone(null, before)
-                    }
-                }
-            }
-        }
+        if (!active) return
+        val target = if (key == MessageReactions.FEEDBACK) PinsUiEvent.REACTION_TARGET_FEEDBACK else ReviewReactions.target(card.replyAuthor(key) ?: ThreadAuthor.TESTER)
+        emit(PintivEvent.EMOJI_PICKER_OPENED, PintivEventProperties(target = target))
+        card.hideKeyboard()
+        picker.open(
+            isMine = { emoji -> card.isMine(key, emoji) },
+            onPick = { emoji, from -> safely("thread reaction emoji pick") { if (active && thread === card && pins.any { it.id == pin.id }) card.pickFromPicker(key, emoji, from) } },
+            onSearched = { count -> if (active) emit(PintivEvent.EMOJI_SEARCHED, PintivEventProperties(count = count)) },
+        )
     }
 
-    private fun reply(pin: PinItem, text: String, done: (PinReply?) -> Unit) {
-        val card = thread
+    private val picker by lazy { EmojiPickerHost(root, sheetTheme) { root.safeInsets } }
+
+    /** The full emoji picker open now (debug API and device tests). */
+    val emojiPicker: EmojiPickerSheet? get() = picker.current
+
+    private fun reply(pin: PinItem, text: String, done: (PinReply?) -> Unit, from: PinThreadCard? = thread) {
+        val card = from
         setup.client.reply(pin.id, text) { answer ->
-            safely("reply") {
+            safely("thread reply answer") {
                 if (!active) return@safely
                 when (answer) {
                     is PinsAnswer.Ok -> {
@@ -492,11 +715,372 @@ internal class PinsLayer(
         }
     }
 
+    // ---- Archive and Delete on your own feedback ----
+
+    private var menu: OwnMenuView? = null
+    private var deleteDialog: DeleteDialogView? = null
+    private var snackbar: SentToastView? = null
+    private var snackbarHide: Runnable? = null
+
+    /** An archive or delete waiting for the server: the menu takes no other pick meanwhile (Delete goes once). */
+    private var ownBusy = false
+
+    /** The pin archived last, while its Undo can still bring it back. */
+    private var archived: PinItem? = null
+
+    /** The comment sent in this pin mode archived last (from its marker's thread), while its Undo can bring it back. */
+    private var archivedSent: SentComment? = null
+
+    /** The ⋮ on [pin]'s feedback (reply ID null) or on one of your replies: the menu under it. */
+    private fun openMenu(pin: PinItem, anchor: View, replyId: String?) {
+        if (!active || menu != null || deleteDialog != null || ownBusy) return
+        val items = OwnActions.items(mine = true, reply = replyId != null)
+        val card = thread ?: return
+        card.showActionFailed(null)
+        replyId?.let { card.showReplyDeleteFailed(it, false) }
+        val m = OwnMenuView(context, sheetTheme, items, onPick = { item ->
+            closeMenu()
+            when (item) {
+                OwnActions.Item.ARCHIVE -> archive(pin)
+                OwnActions.Item.DELETE -> askDelete(pin, replyId)
+            }
+        }, onDismiss = { closeMenu() })
+        menu = m
+        m.translationZ = m.dpF(28f)
+        hideBehind()
+        root.addView(m, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        m.post { safely("thread own menu place") { if (menu === m) { m.placeUnder(anchor, root.dp(8)); m.focusFirst() } } }
+    }
+
+    private fun closeMenu() {
+        val m = menu ?: return
+        menu = null
+        root.removeView(m)
+        if (deleteDialog == null) showBehind()
+    }
+
+    /** While the menu or Delete's question shows, TalkBack reaches only it (as a Material menu or dialog). */
+    private var hiddenBehind: List<Pair<View, Int>> = emptyList()
+
+    private fun hideBehind() {
+        if (hiddenBehind.isNotEmpty()) return
+        hiddenBehind = (0 until root.childCount).map { root.getChildAt(it) }
+            .filter { it.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
+            .map { it to it.importantForAccessibility }
+        for ((v, _) in hiddenBehind) v.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    private fun showBehind() {
+        for ((v, mode) in hiddenBehind) v.importantForAccessibility = mode
+        hiddenBehind = emptyList()
+    }
+
+    /** Archive: hidden for you only. The thread closes, your pin leaves your screen, and the snackbar offers Undo. */
+    private fun archive(pin: PinItem) {
+        val card = thread ?: return
+        if (ownBusy) return
+        openSent?.let { return archiveSent(it, card) }
+        ownBusy = true
+        setup.client.archive(pin.id, true, OwnActions.FROM_MENU) { answer ->
+            safely("pin archive answer") {
+                ownBusy = false
+                // Counted once the server took it, even when pin mode closed meanwhile.
+                if (answer is PinsAnswer.Ok) emit(PintivEvent.FEEDBACK_ARCHIVED, PintivEventProperties(from = OwnActions.FROM_MENU))
+                if (!active) return@safely
+                when (answer) {
+                    is PinsAnswer.Ok -> {
+                        archived = pin
+                        archivedSent = null
+                        removePin(pin.id)
+                        root.announceForAccessibility(context.getString(R.string.pintiv_archived_spoken))
+                        showSnackbar()
+                    }
+                    // Any failure, or no connection: the thread stays, with the line under the comment.
+                    is PinsAnswer.Failed -> if (thread === card) card.showActionFailed(archive = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Archive on a comment sent in this pin mode: its pin leaves your screen at once and the snackbar offers Undo, as
+     * any of your pins; the archive itself goes once it has landed (counted then, as ever). A refusal brings the pin
+     * back quietly.
+     */
+    private fun archiveSent(sent: SentComment, card: PinThreadCard) {
+        if (sent.serverId != null) {
+            ownBusy = true
+            val id = sent.serverId ?: return
+            setup.client.archive(id, true, OwnActions.FROM_MENU) { answer ->
+                safely("instant pin archive answer") {
+                    ownBusy = false
+                    if (answer is PinsAnswer.Ok) emit(PintivEvent.FEEDBACK_ARCHIVED, PintivEventProperties(from = OwnActions.FROM_MENU))
+                    if (!active) return@safely
+                    if (answer is PinsAnswer.Ok) {
+                        sent.archived = true
+                        sentArchivedShown(sent)
+                    } else if (thread === card) {
+                        card.showActionFailed(archive = true)
+                    }
+                }
+            }
+            return
+        }
+        // Saved on the device (or landed without an ID): it can't be archived from here; today's failure line.
+        if (!InstantPins.mayLand(sent.state)) return card.showActionFailed(archive = true)
+        // Not landed yet: hidden now, archived once it lands.
+        sent.archivePending = true
+        sentArchivedShown(sent)
+        InstantPins.withServerId(sent) { id ->
+            safely("instant pin archive landed") {
+                if (!sent.archivePending) return@safely
+                sent.archivePending = false
+                if (id == null) {
+                    // It never landed (saved on the device, or refused): back on the screen as it was.
+                    FeedbackFlow.sentChanged(sent)
+                    return@safely
+                }
+                setup.client.archive(id, true, OwnActions.FROM_MENU) { answer ->
+                    safely("instant pin archive later") {
+                        if (answer is PinsAnswer.Ok) {
+                            emit(PintivEvent.FEEDBACK_ARCHIVED, PintivEventProperties(from = OwnActions.FROM_MENU))
+                            sent.archived = true
+                        }
+                        FeedbackFlow.sentChanged(sent)
+                    }
+                }
+            }
+        }
+    }
+
+    /** A sent comment's pin left the screen for an archive: the thread closes, TalkBack says so, the snackbar shows. */
+    private fun sentArchivedShown(sent: SentComment) {
+        if (openSent === sent) closeThread()
+        archived = null
+        archivedSent = sent
+        FeedbackFlow.sentChanged(sent)
+        root.announceForAccessibility(context.getString(R.string.pintiv_archived_spoken))
+        showSnackbar()
+    }
+
+    /** Undo on a sent comment's archive: before it landed, the archive never goes; after, it's taken back (as ever). */
+    private fun undoArchiveSent(sent: SentComment) {
+        hideSnackbar()
+        archivedSent = null
+        if (sent.archivePending) {
+            sent.archivePending = false
+            FeedbackFlow.sentChanged(sent)
+            return
+        }
+        val id = sent.serverId ?: return
+        setup.client.archive(id, false, OwnActions.FROM_TOAST) { answer ->
+            safely("instant pin undo archive answer") {
+                if (answer is PinsAnswer.Ok) {
+                    emit(PintivEvent.FEEDBACK_RESTORED, PintivEventProperties(from = OwnActions.FROM_TOAST))
+                    sent.archived = false
+                    FeedbackFlow.sentChanged(sent)
+                } else if (active && archivedSent == null && archived == null && snackbar == null) {
+                    archivedSent = sent
+                    showSnackbar()
+                }
+            }
+        }
+    }
+
+    /** "Archived. It's in My feedback › Archived." with Undo, for 5 seconds (as a Material snackbar). */
+    private fun showSnackbar() {
+        hideSnackbar()
+        val t = SentToastView(context, screenTheme, onUndo = { undoArchive() }, onDismiss = { hideSnackbar() })
+        t.message.setText(R.string.pintiv_archived_snackbar)
+        t.undo.contentDescription = context.getString(R.string.pintiv_archived_undo_description)
+        t.dismiss.visibility = View.GONE
+        // Undo is accent-colored text on the dark bar (no filled chip), the accent lightened until it reads on it.
+        t.undo.background = ripple(null, rounded(Color.BLACK, t.dpF(10f)), 0x33FFFFFF)
+        t.undo.setTextColor(OwnActions.undoColor(screenTheme.primary, screenTheme.inverseSurface))
+        // The message takes what's left beside Undo (it wraps at large font sizes; Undo keeps its 64 × 48 dp).
+        t.message.layoutParams = android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = t.dp(8) }
+        t.translationZ = t.dpF(20f)
+        snackbar = t
+        val safe = root.safeInsets
+        root.addView(t, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = safe.bottom + root.dp(80)
+            leftMargin = safe.left + root.dp(16)
+            rightMargin = safe.right + root.dp(16)
+        })
+        val hide = Runnable { safely("pin archived snackbar hide") { hideSnackbar() } }
+        snackbarHide = hide
+        root.postDelayed(hide, OwnActions.snackbarMillis(accessibilityOn()))
+    }
+
+    private fun hideSnackbar() {
+        snackbarHide?.let { root.removeCallbacks(it) }
+        snackbarHide = null
+        val t = snackbar ?: return
+        snackbar = null
+        root.removeView(t)
+    }
+
+    private fun accessibilityOn(): Boolean = try {
+        (context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager)?.isTouchExplorationEnabled == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Undo: the archive is taken back (`DELETE …/archive`) and the pin comes back. When that fails (no connection),
+     * the snackbar comes back with Undo for another try; the feedback stays archived meanwhile.
+     */
+    private fun undoArchive() {
+        archivedSent?.let { return undoArchiveSent(it) }
+        val pin = archived ?: return hideSnackbar()
+        hideSnackbar()
+        archived = null
+        setup.client.archive(pin.id, false, OwnActions.FROM_TOAST) { answer ->
+            safely("pin undo archive answer") {
+                if (answer is PinsAnswer.Ok) emit(PintivEvent.FEEDBACK_RESTORED, PintivEventProperties(from = OwnActions.FROM_TOAST))
+                if (!active) return@safely
+                if (answer is PinsAnswer.Ok) {
+                    showPinsQuietly(OwnActions.withPin(pins, pin), keepThread = true)
+                } else {
+                    UiLog.d("undo archive: ${(answer as PinsAnswer.Failed).failure}")
+                    if (archived == null && snackbar == null) {
+                        archived = pin
+                        showSnackbar()
+                    }
+                }
+            }
+        }
+    }
+
+    /** Delete asks first (a dialog): the feedback ([replyId] null) or your reply. */
+    private fun askDelete(pin: PinItem, replyId: String?) {
+        if (!active || deleteDialog != null) return
+        val d = DeleteDialogView(context, sheetTheme, reply = replyId != null) { yes ->
+            closeDeleteDialog()
+            if (yes) delete(pin, replyId)
+        }
+        deleteDialog = d
+        d.translationZ = d.dpF(32f)
+        hideBehind()
+        root.addView(d, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        d.focusTitle()
+    }
+
+    private fun closeDeleteDialog() {
+        val d = deleteDialog ?: return
+        deleteDialog = null
+        root.removeView(d)
+        if (menu == null) showBehind()
+    }
+
+    /**
+     * Delete, for everyone, before or after a team reply. The feedback: the thread closes and the pin goes, and
+     * TalkBack says "Deleted". A reply: it leaves the thread. A failure leaves everything and says so.
+     */
+    private fun delete(pin: PinItem, replyId: String?) {
+        val card = thread ?: return
+        if (ownBusy) return
+        val sent = openSent
+        if (sent != null && replyId == null) return deleteSent(sent, card)
+        if (sent != null) {
+            // A reply on a landed sent pin: on its server ID.
+            val id = sent.serverId ?: return card.showReplyDeleteFailed(replyId ?: return, true)
+            return delete(pin.copy(id = id), replyId, card)
+        }
+        delete(pin, replyId, card)
+    }
+
+    /**
+     * Delete on a comment sent in this pin mode: landed, it's deleted on the server as any of your pins; before, it
+     * goes from the screen at once and [FeedbackFlow.deleteSent] makes sure it's never sent (or, if it lands anyway,
+     * deleted then).
+     */
+    private fun deleteSent(sent: SentComment, card: PinThreadCard) {
+        val id = sent.serverId
+        if (id == null) {
+            if (!FeedbackFlow.deleteSent(sent)) return card.showActionFailed(archive = false)
+            closeThread()
+            root.announceForAccessibility(context.getString(R.string.pintiv_deleted_spoken))
+            return
+        }
+        ownBusy = true
+        setup.client.deleteFeedback(id) { answer ->
+            safely("instant pin delete answer") {
+                ownBusy = false
+                if (answer is PinsAnswer.Ok) emit(PintivEvent.COMMENT_DELETED, PintivEventProperties.NONE)
+                if (answer is PinsAnswer.Ok || (answer as? PinsAnswer.Failed)?.failure == PinsFailure.NOT_FOUND) {
+                    sent.deleted = true
+                    FeedbackFlow.sentChanged(sent)
+                }
+                if (!active) return@safely
+                if (answer is PinsAnswer.Ok) {
+                    if (openSent === sent) closeThread()
+                    root.announceForAccessibility(context.getString(R.string.pintiv_deleted_spoken))
+                } else if (thread === card && (answer as? PinsAnswer.Failed)?.failure != PinsFailure.NOT_FOUND) {
+                    card.showActionFailed(archive = false)
+                } else if (openSent === sent) {
+                    closeThread()
+                }
+            }
+        }
+    }
+
+    private fun delete(pin: PinItem, replyId: String?, card: PinThreadCard) {
+        ownBusy = true
+        val done: (PinsAnswer<Unit>) -> Unit = { answer ->
+            safely("pin delete answer") {
+                ownBusy = false
+                // Counted once the server took it, even when pin mode closed meanwhile.
+                if (answer is PinsAnswer.Ok) emit(PintivEvent.COMMENT_DELETED, PintivEventProperties.NONE)
+                if (!active) return@safely
+                when (answer) {
+                    is PinsAnswer.Ok -> {
+                        if (replyId == null) {
+                            removePin(pin.id)
+                            root.announceForAccessibility(context.getString(R.string.pintiv_deleted_spoken))
+                        } else {
+                            pins = pins.map { if (it.id == pin.id) it.copy(replies = (it.replies - 1).coerceAtLeast(0)) else it }
+                            if (thread === card) card.removeReply(replyId)
+                        }
+                    }
+                    is PinsAnswer.Failed -> if (thread === card) {
+                        if (replyId == null) {
+                            card.showActionFailed(archive = false)
+                        } else {
+                            card.showReplyDeleteFailed(replyId, true)
+                            // Closed for good (the team acted since: 409 edit_closed; or it's gone): its ⋮ goes, so the
+                            // line isn't an invitation to retry what will be refused again.
+                            if (answer.failure == PinsFailure.NOT_FOUND) card.closeReply(replyId)
+                        }
+                    }
+                }
+            }
+        }
+        if (replyId == null) setup.client.deleteFeedback(pin.id, done) else setup.client.deleteReply(pin.id, replyId, done)
+    }
+
+    /** Back: the emoji picker, the dialog (as Cancel) or the menu closes first. True when one was open. */
+    fun onBack(): Boolean {
+        if (picker.close()) return true
+        if (deleteDialog != null) {
+            closeDeleteDialog()
+            return true
+        }
+        if (menu != null) {
+            closeMenu()
+            return true
+        }
+        return false
+    }
+
     // ---- Filters ----
 
     private fun openFilters() {
         if (filtersSheet != null || !active) return
+        onThreadOpening?.invoke()
         closeThread()
+        // A Sample feedback card (a screen with no pins) closes too: the sheet takes the screen.
+        root.samplesLayer?.closeCard()
         val sheet = PinFiltersSheet(context, sheetTheme, filters, versionsSeen, setup.statuses, object : PinFiltersSheet.Listener {
             override fun onChanged(draft: PinFilters, done: (Int?) -> Unit) = count(draft, done)
             override fun onApply(draft: PinFilters) = closeFilters(apply = true, draft = draft)
@@ -521,7 +1105,7 @@ internal class PinsLayer(
         val id = ++countRequest
         // Debounced: a run of chip taps asks once (300 ms after the last), never one request per tap.
         root.removeCallbacks(countRunnable)
-        countRunnable = Runnable { safely("pins count") { if (active && id == countRequest) countNow(id, draft, done) } }
+        countRunnable = Runnable { safely("pins count wait") { if (active && id == countRequest) countNow(id, draft, done) } }
         root.postDelayed(countRunnable, COUNT_DEBOUNCE_MILLIS)
     }
 
@@ -529,7 +1113,7 @@ internal class PinsLayer(
 
     private fun countNow(id: Int, draft: PinFilters, done: (Int?) -> Unit) {
         setup.client.pins(PinsRequest.of(screen, draft, clock())) { answer ->
-            safely("pins count") {
+            safely("pins count answer") {
                 if (!active || id != countRequest) return@safely
                 when (answer) {
                     is PinsAnswer.Ok -> {
@@ -560,7 +1144,8 @@ internal class PinsLayer(
         PinsSessionStore.save(draft, clock(), FeedbackFlow.scope)
         filterButton.setCount(draft.badgeCount)
         if (draft.scope != before.scope) emit(PintivEvent.PINS_SCOPE_CHANGED, PintivEventProperties(scope = draft.scope.wire))
-        emit(PintivEvent.PINS_FILTERS_APPLIED, PintivEventProperties(count = draft.badgeCount))
+        val (event, properties) = PinsUiEvent.mapped(PinsUiEvent.FiltersApplied(draft.badgeCount, draft.changedFilters))
+        emit(event, properties)
         val cached = lastDraftPage
         if (cached != null && cached.first == draft) {
             request++
@@ -577,6 +1162,27 @@ internal class PinsLayer(
     val isThreadOpen: Boolean get() = thread != null
     val isFiltersOpen: Boolean get() = filtersSheet != null
     val isReplyFailed: Boolean get() = thread?.isReplyFailed == true
+    val isMenuOpen: Boolean get() = menu != null
+    val isDeleteAsking: Boolean get() = deleteDialog != null
+    val snackbarText: String? get() = snackbar?.message?.text?.toString()
+    val threadFailureText: String? get() = thread?.actionFailureText
+    val threadReplyCount: Int get() = thread?.replyCount ?: -1
+
+    /** The open thread's status line ("Couldn't load this thread."), or null when none shows (never "Loading…"). */
+    val threadStatusText: String? get() = thread?.statusText
+
+    /** The open thread's comment as shown, or null. */
+    val threadCommentText: String? get() = thread?.commentText
+
+    /** Whether the open thread is a comment sent in this pin mode (its marker's). */
+    val isSentThreadOpen: Boolean get() = thread != null && openSent != null
+
+    /** How many threads were fetched ahead and are kept now. */
+    val prefetchedCount: Int get() = prefetch.size
+    fun threadReplyFailure(index: Int): String? = thread?.replyFailureText(index)
+    fun threadReplyHasMore(index: Int): Boolean = thread?.replyHasMore(index) == true
+    val threadHasMore: Boolean get() = thread?.hasMore == true
+    val pinIds: List<String> get() = pins.map { it.id }
 
     fun controlCenterOnScreen(name: String): IntArray? {
         val v: View = when {
@@ -591,6 +1197,11 @@ internal class PinsLayer(
             }
             name.startsWith("filters") -> filtersSheet?.control(name.removePrefix("filters"))
             name.startsWith("thread") -> thread?.control(name.removePrefix("thread"))
+            name == "menuArchive" -> menu?.row(OwnActions.Item.ARCHIVE)
+            name == "menuDelete" -> menu?.row(OwnActions.Item.DELETE)
+            name == "deleteCancel" -> deleteDialog?.cancel
+            name == "deleteConfirm" -> deleteDialog?.delete
+            name == "snackbarUndo" -> snackbar?.undo
             else -> null
         } ?: return null
         if (!v.isShown || v.width == 0) return null
@@ -602,11 +1213,17 @@ internal class PinsLayer(
     /** Debug API: types a reply into the open thread's field. */
     fun typeReply(text: String): Boolean = thread?.typeReply(text) ?: false
 
+    /** Debug API: the open thread's nth reply's reactions shown, as "key:count:mine". */
+    fun threadReplyReactions(index: Int): List<String> = thread?.let { t -> t.replyId(index)?.let { t.reactionsShown(it) } }.orEmpty()
+
     /** Debug API: the open thread's reactions shown, as "key:count:mine". */
     val threadReactions: List<String> get() = thread?.reactionsShown.orEmpty()
 
     /** Debug API: a reaction chip's TalkBack label in the open thread. */
     fun threadChipDescription(key: String): String? = thread?.chipDescription(key)
+
+    /** The open thread's authors as shown (debug API). */
+    fun threadAuthors(): List<String> = thread?.authorsShown.orEmpty()
 
     companion object {
         const val MAX_PINS: Int = 50
@@ -655,7 +1272,7 @@ internal class PinMarkerView(
             context.getString(R.string.pintiv_pin_number_description, pin.number, about)
         }
         outlineProvider = object : android.view.ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: android.graphics.Outline) {
+            override fun getOutline(view: View, outline: android.graphics.Outline) = safely("pin marker outline") {
                 val c = targetPx / 2
                 val r = Math.round(radius)
                 outline.setOval(c - r, c - r, c + r, c + r)
@@ -667,31 +1284,34 @@ internal class PinMarkerView(
     fun visualBox(cx: Float, cy: Float): Box = Box(cx - radius - dpF(2f), cy - radius - dpF(2f), cx + radius + dpF(2f), cy + radius + dpF(2f))
 
     override fun onDraw(canvas: Canvas) {
-        val c = width / 2f
-        val cy = height / 2f
-        if (isSelectedPin) {
-            fill.color = theme.primary
-            text.color = theme.onPrimary
-        } else {
-            fill.color = Color.WHITE
-            text.color = theme.primary
+        safely("pin marker draw") {
+            val c = width / 2f
+            val cy = height / 2f
+            if (isSelectedPin) {
+                fill.color = theme.primary
+                text.color = theme.onPrimary
+            } else {
+                fill.color = Color.WHITE
+                // A Branding accent as the number on white: made readable (4.5:1); pintiv's blue as it is.
+                text.color = BrandingEnvironment.onWhite(theme.primary)
+            }
+            ring.color = theme.primary
+            if (pin.mine) {
+                // Yours: pintiv's mark, white on brand blue (the design's rule); selected, a brand ring around it.
+                val r = radius.toInt()
+                mark.setBounds((c - r).toInt(), (cy - r).toInt(), (c + r).toInt(), (cy + r).toInt())
+                mark.draw(canvas)
+                if (isSelectedPin) canvas.drawCircle(c, cy, radius + ring.strokeWidth, ring)
+                return@safely
+            }
+            canvas.drawCircle(c, cy, radius, fill)
+            canvas.drawCircle(c, cy, radius - ring.strokeWidth / 2f, ring)
+            val label = pin.number.toString()
+            canvas.drawText(label, c, cy - (text.descent() + text.ascent()) / 2f, text)
         }
-        ring.color = theme.primary
-        if (pin.mine) {
-            // Yours: pintiv's mark, white on brand blue (the design's rule); selected, a brand ring around it.
-            val r = radius.toInt()
-            mark.setBounds((c - r).toInt(), (cy - r).toInt(), (c + r).toInt(), (cy + r).toInt())
-            mark.draw(canvas)
-            if (isSelectedPin) canvas.drawCircle(c, cy, radius + ring.strokeWidth, ring)
-            return
-        }
-        canvas.drawCircle(c, cy, radius, fill)
-        canvas.drawCircle(c, cy, radius - ring.strokeWidth / 2f, ring)
-        val label = pin.number.toString()
-        canvas.drawText(label, c, cy - (text.descent() + text.ascent()) / 2f, text)
     }
 
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) = safely("pin marker a11y") {
         super.onInitializeAccessibilityNodeInfo(info)
         info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, context.getString(R.string.pintiv_pin_open_action)))
     }
@@ -714,7 +1334,7 @@ internal class FilterButton(context: Context, private val theme: PintivTheme, on
             elevation = dpF(2f)
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) =
-                    outline.setOval(inset, inset, view.width - inset, view.height - inset)
+                    safely("pins filter button outline") { outline.setOval(inset, inset, view.width - inset, view.height - inset) }
             }
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
@@ -738,7 +1358,7 @@ internal class FilterButton(context: Context, private val theme: PintivTheme, on
         })
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClick() }
+        setOnClickListener(safeClick("pins filter button tap") { onClick() })
         setCount(0)
     }
 
@@ -799,7 +1419,7 @@ internal class StepperView(context: Context, theme: PintivTheme, onPrevious: () 
             isFocusable = true
             contentDescription = context.getString(desc)
             background = ripple(null, rounded(Color.BLACK, context.dpF(20f)), withAlpha(theme.inverseOnSurface, 0.2f))
-            setOnClickListener { onClick() }
+            setOnClickListener(safeClick("pins stepper tap") { onClick() })
         }
     }
 }
@@ -829,7 +1449,7 @@ internal class EdgeMarkerView(context: Context, theme: PintivTheme, private val 
         elevation = dpF(3f)
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClick() }
+        setOnClickListener(safeClick("pins edge marker tap") { onClick() })
     }
 
     fun setCount(n: Int) {
@@ -839,7 +1459,7 @@ internal class EdgeMarkerView(context: Context, theme: PintivTheme, private val 
         contentDescription = context.getString(if (above) R.string.pintiv_edge_above_description else R.string.pintiv_edge_below_description, n)
     }
 
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) = safely("pins edge marker a11y") {
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = android.widget.Button::class.java.name
         info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, context.getString(R.string.pintiv_edge_open)))

@@ -35,7 +35,10 @@ internal object SheetTheme {
      * The sheet's theme: [DARK] at night when the app kept pintiv's default colors (with the app's own dims, when it
      * changed them), else the app's [theme].
      */
-    fun of(theme: PintivTheme, night: Boolean): PintivTheme = when {
+    fun of(theme: PintivTheme, night: Boolean): PintivTheme = BrandingEnvironment.apply(unbranded(theme, night), night)
+
+    /** [of] without Branding's accent. */
+    fun unbranded(theme: PintivTheme, night: Boolean): PintivTheme = when {
         !night || !isDefault(theme) -> theme
         theme.scrimDim == PintivTheme.DEFAULT.scrimDim && theme.screenshotDim == PintivTheme.DEFAULT.screenshotDim &&
             theme.pinPlacedDim == PintivTheme.DEFAULT.pinPlacedDim -> DARK
@@ -49,11 +52,16 @@ internal object SheetTheme {
         )
     }
 
-    /** Whether [theme] is the dark sheet's (its colors), whatever its dims. */
-    fun isDark(theme: PintivTheme): Boolean = theme.primary == DARK.primary && theme.surface == DARK.surface
+    /** Whether [theme] is the dark sheet's (its surfaces), whatever its dims and its accent (Branding's). */
+    fun isDark(theme: PintivTheme): Boolean =
+        theme.surface == DARK.surface && theme.onSurface == DARK.onSurface && theme.outlineVariant == DARK.outlineVariant
 
-    /** The pin's color on the sheet's pages (the thumbnail, review): pintiv blue on the dark sheet, as on the screen. */
-    fun pinColor(theme: PintivTheme): Int = if (isDark(theme)) PintivTheme.DEFAULT_PRIMARY else theme.primary
+    /**
+     * The pin's color on the sheet's pages (the thumbnail, review): the dark mode's Branding accent on the dark sheet,
+     * else pintiv blue, as on the screen; the light theme's primary otherwise.
+     */
+    fun pinColor(theme: PintivTheme): Int =
+        if (isDark(theme)) BrandingEnvironment.pinFill(true, PintivTheme.DEFAULT_PRIMARY) else theme.primary
 
     fun of(theme: PintivTheme, context: Context): PintivTheme = of(theme, ChooserPalette.isNight(context))
 
@@ -72,6 +80,15 @@ internal object SheetTheme {
     }
 
     /** A destructive text button's color ("Remove anyway"): Material 3's error tone, light or dark. */
+    /**
+     * The avatar of someone the app identified (their initial): the design's warm disc, apart from the accent the
+     * caller and the team use. Not branded. As iOS.
+     */
+    fun identifiedAvatar(theme: PintivTheme): Int = if (isDark(theme)) 0xFF5C3A1A.toInt() else 0xFFFDE2C8.toInt()
+
+    /** The initial on [identifiedAvatar]. */
+    fun onIdentifiedAvatar(theme: PintivTheme): Int = if (isDark(theme)) 0xFFFDE2C8.toInt() else 0xFF040838.toInt()
+
     fun errorText(theme: PintivTheme): Int = if (isDark(theme)) 0xFFF2B8B5.toInt() else 0xFFB3261E.toInt()
 
     /** The touch ripple on the sheet: on-surface at 12%, visible on the light and the dark sheet. */

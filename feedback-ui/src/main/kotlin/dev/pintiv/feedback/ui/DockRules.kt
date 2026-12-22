@@ -135,9 +135,44 @@ internal class SentComment(
     val pin: NormalizedPoint?,
     /** The draft as sent, until it's uploaded (or saved), then dropped. */
     var draft: Draft?,
+    /** When Send was tapped (wall clock): its thread's age before the server's copy is known. */
+    val sentAtMillis: Long = System.currentTimeMillis(),
 ) {
     var state: HoldState = HoldState.HOLDING
-    val undone: Boolean get() = state == HoldState.UNDONE
+
+    /** Gone from the screen: undone during its hold, or deleted by the person (see [deleted]). */
+    val undone: Boolean get() = state == HoldState.UNDONE || deleted
+
+    /** Its idempotency key: the outbox knows a saved copy by it (Delete takes that copy out). */
+    val key: String? = draft?.idempotencyKey
+
+    /** Its own words for its thread before it lands: never logged, and dropped with the session. */
+    val comment: String = draft?.comment.orEmpty()
+    val type: FeedbackType? = draft?.type
+
+    /** Its images (the draft's own bytes, not copied), for its thread until its upload ends; then dropped. */
+    var images: List<ByteArray> = draft?.images?.map { it.jpeg }.orEmpty()
+
+    /** The feedback's ID on the server once it landed (a 2xx with an ID); its real thread opens from then on. */
+    var serverId: String? = null
+
+    /** The person deleted it before it landed: it's hidden now, never sent again, and deleted once it lands. */
+    var deleted: Boolean = false
+
+    /** The person archived it before it landed: it's hidden now and archived once it lands (Undo takes that back). */
+    var archivePending: Boolean = false
+
+    /** The device was offline when Send was tapped: a saved upload says so; online, it's retried quietly. */
+    var offlineAtSend: Boolean = false
+
+    /** Archived (for you only) from its thread: its pin leaves your screen until Undo. */
+    var archived: Boolean = false
+
+    /** Whether its pin shows on the frozen screen: not undone, deleted or archived. */
+    val shown: Boolean get() = !undone && !archived && !archivePending
+
+    /** What waits for its server ID (a reply, a reaction, an archive): called with the ID, or null when it never lands. */
+    val whenLanded: MutableList<(String?) -> Unit> = ArrayList()
 
     /** Ends the hold (the timer); null once released. */
     var release: Runnable? = null
@@ -147,6 +182,9 @@ internal class SentComment(
 
     /** Whether its sender counts "submitted" and "submitFailed" itself. */
     var countsItself: Boolean = false
+
+    /** Whether its sender deletes it itself when it lands after the person deleted it (the network does). */
+    var deletesItself: Boolean = false
 
     /** The session it was sent from (its UI); weak, so a closed session is never kept alive by its uploads. */
     var owner: java.lang.ref.WeakReference<Session>? = null

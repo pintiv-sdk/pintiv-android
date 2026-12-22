@@ -23,13 +23,13 @@ import dev.pintiv.feedback.net.SavedReport
 /**
  * My feedback's saved reports: "Waiting to send · N", then a card per report saved offline, newest first, each
  * with its masked thumbnail (decoded off the main thread, kept in memory only), the "Waiting to send" chip and age,
- * the comment, "Sends when you're back online" and Discard (asked first). Reloads when the outbox's revision changes
- * while the sheet shows. Main thread, except decoding.
+ * the comment, "We'll send it when you're back online" and Discard (asked first). Reloads when the outbox's revision
+ * changes while the sheet shows. Main thread, except decoding.
  */
 internal class SavedReportsSection(
     private val context: Context,
     private val palette: ChooserPalette,
-    /** Where the "Discard this report?" question shows (the sheet's root, over everything). */
+    /** Where the "Discard this feedback?" question shows (the sheet's root, over everything). */
     private val overlayHost: FrameLayout,
     /** The rows changed: the list is drawn again (when it shows). */
     private val onChanged: () -> Unit,
@@ -54,7 +54,7 @@ internal class SavedReportsSection(
     private val cardViews = ArrayList<View>()
     private val discardViews = ArrayList<View>()
 
-    // "Discard this report?" while it shows.
+    // "Discard this feedback?" while it shows.
     private var confirm: View? = null
     private var confirmDiscard: View? = null
     private var confirmCancel: View? = null
@@ -258,7 +258,8 @@ internal class SavedReportsSection(
             gravity = Gravity.CENTER_VERTICAL
         }
         bottom.addView(TextView(ctx).apply {
-            setText(R.string.pintiv_sends_when_online)
+            // Online (a report saved while the server was busy): it sends in a little while.
+            setText(if (Connectivity.isOffline) R.string.pintiv_sends_when_online else R.string.pintiv_sends_later)
             style(Type.BODY_SMALL, palette.onSurfaceVariant)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ctx.dp(4) })
@@ -353,8 +354,9 @@ internal class SavedReportsSection(
     // ---- Discard ----
 
     /**
-     * "Discard this report?" with "It hasn't been sent.", Cancel and Discard: a Material 3 dialog card over a scrim
-     * inside the sheet's window (as "Discard this feedback?" in feedback mode), light or dark as the sheet.
+     * "Discard this feedback?" with "It hasn't been sent.", Cancel and Discard: a Material 3 dialog card over a scrim
+     * inside the sheet's window (as the strip's own "Discard this feedback?" in feedback mode), light or dark as the
+     * sheet.
      */
     private fun askDiscard(id: String) {
         if (!active || confirm != null) return
@@ -424,7 +426,7 @@ internal class SavedReportsSection(
         setOnClickListener { safely("saved discard answer") { onClick() } }
     }
 
-    /** Closes "Discard this report?"; true when it was open (back closes it first). */
+    /** Closes "Discard this feedback?"; true when it was open (back closes it first). */
     fun closeConfirm(): Boolean {
         val c = confirm ?: return false
         confirm = null
@@ -470,7 +472,7 @@ internal class SavedReportsSection(
     /** "Waiting to send · N" as shown, or null. */
     val headerText: String? get() = headerView?.takeIf { it.parent != null }?.text?.toString()
 
-    /** Whether "Discard this report?" shows. */
+    /** Whether "Discard this feedback?" shows. */
     val isConfirmShowing: Boolean get() = confirm != null
 
     /** The [index]th card's Discard (newest first). */

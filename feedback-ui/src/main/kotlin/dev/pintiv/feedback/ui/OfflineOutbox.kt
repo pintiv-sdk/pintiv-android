@@ -17,8 +17,8 @@ import dev.pintiv.feedback.net.PintivNetwork
 import dev.pintiv.feedback.net.PintivResult
 import dev.pintiv.feedback.net.SavedReport
 
-// Offline: the note above Send, the pills ("Saved…" and "N saved reports sent"), My feedback's waiting
-// reports and the triggers that send them (the network back, the app in front, configure, feedback opening).
+// Offline: the note above Send, the pills ("Saved…" and "N pieces of saved feedback sent"), My feedback's waiting
+// reports and the triggers that send them (the network back, the app in front for 3 s, feedback opening).
 // Main thread, except where it says otherwise. The files themselves are `feedback-net`'s (this module writes none).
 
 /** The UI's view of an outbox: the network's own, or the debug fake's. Callbacks on the main thread. */
@@ -41,7 +41,16 @@ internal interface OutboxAccess {
     /** Asks a running flush to stop after the report on its way. */
     fun cancelFlush() = Unit
 
-    /** `Pintiv.reset()`: what this outbox keeps goes (the network's own drops its files itself). */
+    /**
+     * The person deleted the report sent with [idempotencyKey] before it landed: it's taken out of the outbox and never
+     * sent again (after a relaunch too). Main thread; returns at once.
+     */
+    fun withdraw(idempotencyKey: String) = Unit
+
+    /**
+     * `Pintiv.reset()`: a running flush stops after the report on its way. Nothing saved is deleted (each still sends
+     * as its sender); the network gives the install a new ID, so none is listed to the next person.
+     */
     fun onReset() = cancelFlush()
 }
 
@@ -61,6 +70,9 @@ internal object NetworkOutbox : OutboxAccess {
     override fun hasWaiting(): Boolean = PintivNetwork.hasSavedReports()
 
     override fun cancelFlush() = PintivNetwork.cancelFlush()
+
+    // The composer's key: the sender knows the network's key it went under.
+    override fun withdraw(idempotencyKey: String) = NetworkSender.withdraw(idempotencyKey)
 }
 
 /** The outbox's events as the app's (counts only). One `savedReportExpired` per report, at most 100 at once. */
@@ -74,7 +86,11 @@ internal object OutboxEvents {
         is OutboxEvent.Expired -> List(e.count.coerceIn(0, MAX_EXPIRED_EVENTS)) {
             PintivEvent.SAVED_REPORT_EXPIRED to PintivEventProperties(reason = e.reason.wire)
         }
-        is OutboxEvent.Flushed -> emptyList()
+        is OutboxEvent.Flushed, OutboxEvent.Changed -> emptyList()
+        // A pin deleted before it landed. Taken out unsent: as Undo, nothing was sent. Landed anyway and
+        // deleted on the server: counted as any delete, once the server took it.
+        OutboxEvent.WithdrawnUnsent -> listOf(PintivEvent.COMMENT_UNDONE to PintivEventProperties.NONE)
+        OutboxEvent.WithdrawnDeleted -> listOf(PintivEvent.COMMENT_DELETED to PintivEventProperties.NONE)
     }
 }
 
@@ -188,22 +204,28 @@ internal object Connectivity {
             val offlineNow = !validated(cm, cm.activeNetwork)
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    // Only a network coming back counts (registering calls this at once for the network in use).
-                    main.post { safely("network available") { if (monitoring && override == null && isOffline) onBackOnline?.invoke() } }
+                    safely("network available callback") {
+                        // Only a network coming back counts (registering calls this at once for the network in use).
+                        main.post { safely("network available") { if (monitoring && override == null && isOffline) onBackOnline?.invoke() } }
+                    }
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    main.post { safely("network") { if (monitoring && override == null) update(!online) } }
+                    safely("network capabilities callback") {
+                        val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        main.post { safely("network") { if (monitoring && override == null) update(!online) } }
+                    }
                 }
 
                 override fun onLost(network: Network) {
-                    val off = try {
-                        !validated(cm, cm.activeNetwork)
-                    } catch (_: Throwable) {
-                        true
+                    safely("network lost callback") {
+                        val off = try {
+                            !validated(cm, cm.activeNetwork)
+                        } catch (_: Throwable) {
+                            true
+                        }
+                        main.post { safely("network lost") { if (monitoring && override == null) update(off) } }
                     }
-                    main.post { safely("network lost") { if (monitoring && override == null) update(off) } }
                 }
             }
             main.post { safely("network") { if (monitoring && override == null) update(offlineNow) } }
@@ -258,8 +280,8 @@ internal object OfflineOutbox {
     }
 
     var runner: Runner = object : Runner {
-        // A short-lived thread of its own (ended 200 ms after its last task), not pintiv's UI thread: configure looks
-        // at the folder too, and nothing of pintiv keeps running after launch when nothing waits.
+        // A short-lived thread of its own (ended 200 ms after its last task), not pintiv's UI thread: the app in the
+        // foreground looks at the folder too, and nothing of pintiv keeps running after that when nothing waits.
         override fun offMain(r: Runnable): Boolean = try {
             checker.execute { safely("outbox check") { r.run() } }
             true
@@ -285,6 +307,12 @@ internal object OfflineOutbox {
     /** Whether an activity of the app is in the foreground (the sent pill shows only then). */
     var isAppInFront: () -> Boolean = { true }
 
+    /**
+     * Whether saved reports may be sent now: `Pintiv.isEnabled` (apps set it false to withdraw consent). While false,
+     * nothing waiting is sent, whatever the trigger; they're kept (and expire as ever).
+     */
+    var isAllowed: () -> Boolean = { true }
+
     /** Emits the app's events. */
     var emit: (PintivEvent, PintivEventProperties) -> Unit = { _, _ -> }
 
@@ -305,12 +333,22 @@ internal object OfflineOutbox {
 
     sealed class Pill {
         object Saved : Pill()
+
+        /** Saved while online (the server was busy): it sends in a little while. */
+        object SavedLater : Pill()
         class Sent(val count: Int) : Pill()
 
-        override fun toString(): String = if (this is Sent) "Sent($count)" else "Saved"
+        override fun toString(): String = when (this) {
+            is Sent -> "Sent($count)"
+            SavedLater -> "SavedLater"
+            Saved -> "Saved"
+        }
     }
 
-    /** `Pintiv.configure` (next main turn): the triggers are set up once, then what waits is sent. */
+    /**
+     * [OutboxLaunchGate]'s look (never at `configure`): the network-back trigger is set up once, then what waits is
+     * sent.
+     */
     fun start() {
         if (!started) {
             started = true
@@ -319,11 +357,16 @@ internal object OfflineOutbox {
         flushIfWaiting()
     }
 
-    /** The app came to the foreground. */
-    fun onForeground() = flushIfWaiting()
+    /** The app has been in the foreground [OutboxLaunchGate.IN_FRONT_MILLIS]. */
+    fun onForeground() = start()
 
     /** Feedback is opening. */
-    fun feedbackOpened() = flushIfWaiting()
+    fun feedbackOpened() = start()
+
+    /** How many times the folder was listed to send what waits (the debug API: none at launch). */
+    @Volatile
+    var folderLooks: Int = 0
+        private set
 
     /** The outbox's events (main thread): the app's events, and what waits changed. */
     fun onEvent(e: OutboxEvent) {
@@ -332,14 +375,75 @@ internal object OfflineOutbox {
             OutboxEvent.Saved -> savedInBackground()
             is OutboxEvent.Sent, OutboxEvent.Discarded, is OutboxEvent.Expired -> changed()
             is OutboxEvent.Flushed -> Unit
+            // Who is signed in changed: My feedback reads its list again (no app event).
+            OutboxEvent.Changed -> bump()
+            OutboxEvent.WithdrawnUnsent, OutboxEvent.WithdrawnDeleted -> Unit
         }
     }
 
-    /** A send was saved and its sheet closed: the Saved pill. */
-    fun reportSaved() {
-        safely("saved pill") { showPill(Pill.Saved) }
+    /** A send was saved and its sheet closed: the Saved pill ([later]: saved while online, the server busy). */
+    fun reportSaved(later: Boolean = false) {
+        safely("saved pill") { showPill(if (later) Pill.SavedLater else Pill.Saved) }
         savedInBackground()
     }
+
+    /**
+     * A pin's upload found the server busy while online (`408`, `429`, `5xx` after the retries) and was saved:
+     * nothing shows, now or when it sends (the Sent pill doesn't count it), and it's tried again
+     * quietly a little later ([QUIET_RETRY_MILLIS], the outbox's own first wait being 30 s), a few times at most.
+     */
+    fun reportSavedQuietly() {
+        quietSaved = (quietSaved + 1).coerceAtMost(MAX_QUIET)
+        savedInBackground()
+        scheduleQuietRetry(0)
+    }
+
+    /** Saved reports that show nothing when they send (see [reportSavedQuietly]), at most [MAX_QUIET]. */
+    var quietSaved: Int = 0
+        private set
+
+    private var quietRetry: Runnable? = null
+
+    private fun scheduleQuietRetry(tries: Int) {
+        if (tries >= QUIET_RETRIES) return
+        quietRetry?.let { quietScheduler.cancel(it) }
+        val r = Runnable {
+            safely("quiet retry") {
+                quietRetry = null
+                if (quietSaved > 0) {
+                    flushIfWaiting()
+                    scheduleQuietRetry(tries + 1)
+                }
+            }
+        }
+        quietRetry = r
+        quietScheduler.postDelayed(r, QUIET_RETRY_MILLIS * (tries + 1))
+    }
+
+    /** Where the quiet retries wait (the main thread in the app; tests replace it). */
+    var quietScheduler: Scheduler = object : Scheduler {
+        private val h by lazy { Handler(Looper.getMainLooper()) }
+        override fun post(r: Runnable) { h.post(r) }
+        override fun postDelayed(r: Runnable, delayMillis: Long) { h.postDelayed(r, delayMillis) }
+        override fun cancel(r: Runnable) = h.removeCallbacks(r)
+    }
+
+    /** A report saved quietly was deleted by the person (withdrawn): it will never send, so it's no longer counted. */
+    fun forgetQuiet() {
+        if (quietSaved > 0) quietSaved--
+    }
+
+    /** Of [sent] reports a flush sent, how many the Sent pill counts: those saved quietly don't show. */
+    fun shownOfSent(sent: Int): Int {
+        val quiet = minOf(sent, quietSaved)
+        quietSaved -= quiet
+        return sent - quiet
+    }
+
+    /** How long after a quiet save the outbox is tried again (then twice and three times that). */
+    const val QUIET_RETRY_MILLIS: Long = 31_000
+    const val QUIET_RETRIES: Int = 3
+    private const val MAX_QUIET: Int = 20
 
     private fun savedInBackground() {
         saves++
@@ -363,14 +467,16 @@ internal object OfflineOutbox {
         })
     }
 
-    /** Sends what waits, unless nothing does (the folder is listed off the main thread first). */
+    /** Sends what waits, unless nothing does (the folder is listed off the main thread first) or it isn't allowed now. */
     fun flushIfWaiting() {
+        if (!isAllowed()) return
         if (flushing) {
             flushAgain = true
             return
         }
         val a = access() ?: return
         flushing = true
+        folderLooks++
         val posted = runner.offMain(Runnable {
             val waiting = try {
                 a.hasWaiting()
@@ -380,6 +486,9 @@ internal object OfflineOutbox {
             runner.onMain(Runnable {
                 safely("outbox flush") {
                     if (!waiting) {
+                        finishFlush(0, false)
+                    } else if (!isAllowed()) {
+                        // Turned off while the folder was listed.
                         finishFlush(0, false)
                     } else {
                         Connectivity.start(WATCHER)
@@ -400,7 +509,8 @@ internal object OfflineOutbox {
         flushing = false
         if (sent > 0) {
             bump()
-            if (isAppInFront()) safely("sent pill") { showPill(Pill.Sent(sent)) }
+            val shown = shownOfSent(sent)
+            if (shown > 0 && isAppInFront()) safely("sent pill") { showPill(Pill.Sent(shown)) }
         }
         if (flushAgain) {
             flushAgain = false
@@ -427,7 +537,22 @@ internal object OfflineOutbox {
         })
     }
 
-    /** `Pintiv.reset()`: a running flush stops after the report on its way (the network deletes the files). */
+    /** `Pintiv.isEnabled` changed: off, a running flush stops after the report on its way; on, what waits is sent. */
+    fun enabledChanged(enabled: Boolean) {
+        if (enabled) {
+            // Only once the launch gate has let saved reports be looked for (`start`): turning it on at
+            // launch never looks at the folder before the gate does.
+            if (started) flushIfWaiting()
+        } else {
+            flushAgain = false
+            try {
+                access()?.cancelFlush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** `Pintiv.reset()`: a running flush stops after the report on its way; the saved reports stay (never listed again). */
     fun onReset() {
         try {
             access()?.onReset()
@@ -449,11 +574,64 @@ internal object OfflineOutbox {
         flushAgain = false
         saves = 0
         started = false
+        isAllowed = { true }
+        folderLooks = 0
         revision = 0
         revisionListeners.clear()
+        quietSaved = 0
+        quietRetry?.let { r -> safely("quiet retry") { quietScheduler.cancel(r) } }
+        quietRetry = null
     }
 
     const val WATCHER: String = "outbox"
+}
+
+/**
+ * When saved reports are first looked for and sent: never at `configure` or at launch. Each time the
+ * app comes to the foreground, once it has stayed there [IN_FRONT_MILLIS], or when feedback opens, whichever comes
+ * first. Going to the background before then drops the wait. Main thread; pure, for the JVM tests.
+ */
+internal class OutboxLaunchGate(
+    private val scheduler: Scheduler,
+    /** Whether the app is in the foreground now (checked when the wait ends). */
+    private val inFront: () -> Boolean,
+    /** The look: [OfflineOutbox.start] (the folder listed off the main thread, then what waits is sent). */
+    private val look: () -> Unit,
+) {
+    private var pending: Runnable? = null
+
+    /** Whether a foreground wait is running. */
+    val isWaiting: Boolean get() = pending != null
+
+    /** The app came to the foreground (or `configure` was called from a started activity): the wait starts again. */
+    fun onForeground() {
+        cancel()
+        val r = safeRunnable("outbox launch look") {
+            pending = null
+            if (inFront()) look()
+        }
+        pending = r
+        scheduler.postDelayed(r, IN_FRONT_MILLIS)
+    }
+
+    /** The app went to the background: no look until it comes back. */
+    fun onBackground() = cancel()
+
+    /** Feedback is opening: the look now (the wait, if any, ends). */
+    fun onFeedbackOpened() {
+        cancel()
+        look()
+    }
+
+    private fun cancel() {
+        pending?.let { scheduler.cancel(it) }
+        pending = null
+    }
+
+    companion object {
+        /** How long the app stays in the foreground before saved reports are looked for: after its launch work. */
+        const val IN_FRONT_MILLIS: Long = 3_000
+    }
 }
 
 /** The Saved and sent pills: bottom-centred over the app for 4 s, touches pass through, announced for TalkBack. */
@@ -474,12 +652,35 @@ internal object PillPresenter {
 
     var theme: () -> dev.pintiv.feedback.PintivTheme = { FeedbackFlow.host?.theme ?: dev.pintiv.feedback.PintivTheme.DEFAULT }
 
+    /**
+     * How far up the pill goes (px) so it never covers the Sent toast and its Undo, the Done bar or the dock of the
+     * feedback overlay showing now; 0 when none is up.
+     */
+    var lift: () -> Int = {
+        FeedbackFlow.session?.takeIf { !it.closed }?.dialog?.root?.let { r ->
+            PillPlacement.lift(r.height, r.bottomControlTops(), r.dp(PillPlacement.PAD_BOTTOM_DP), r.dp(PillPlacement.GAP_DP))
+        } ?: 0
+    }
+
+    /** pintiv's overlay moved its bottom controls (the toast showed or hid, the Done bar, the dock): the pill follows. */
+    fun reposition() {
+        val w = current ?: return
+        val y = try {
+            lift()
+        } catch (_: Throwable) {
+            0
+        }
+        w.lift(y)
+    }
+
     /** The pill showing now, for the debug API ("saved" or "sent"), and its text. */
     val showing: OfflineOutbox.Pill? get() = current?.pill
     val showingText: String? get() = current?.text
 
     fun show(pill: OfflineOutbox.Pill) {
         dismiss()
+        // After an error of pintiv's own, pintiv shows nothing until the app restarts.
+        if (UiFailSafe.isTripped) return
         val a = activity() ?: return
         if (a.isFinishing || a.isDestroyed) return
         showFor(a, pill, OfflineOutbox.PILL_MILLIS)
@@ -489,7 +690,12 @@ internal object PillPresenter {
     }
 
     private fun showFor(a: Activity, pill: OfflineOutbox.Pill, millis: Long) {
-        val w = PillWindow.show(a, theme(), pill, parentToken()) ?: return
+        val y = try {
+            lift()
+        } catch (_: Throwable) {
+            0
+        }
+        val w = PillWindow.show(a, theme(), pill, parentToken(), y) ?: return
         current = w
         shownOn = java.lang.ref.WeakReference(a)
         val endsAt = android.os.SystemClock.uptimeMillis() + millis

@@ -30,6 +30,13 @@ internal object UsageEventSpec {
 
         /** One of [Prop.values]. */
         ONE_OF,
+
+        /**
+         * A reaction: one of the five's old keys ([REACTION_KEYS], which this SDK sends for those), or any one emoji of at
+         * most 32 UTF-8 bytes, sent as itself (the API's `emoji`, as iOS sends it). Never text a person typed: only an
+         * emoji the server took as a reaction.
+         */
+        EMOJI,
     }
 
     class Prop(val kind: Kind, val required: Boolean, val values: List<String> = emptyList())
@@ -47,7 +54,9 @@ internal object UsageEventSpec {
     val SCREEN_COUNT_BUCKETS: List<String> = listOf("0", "1", "2-3", "4-10", "11+")
     val TOUR_TIPS: List<String> = listOf("where_to_find", "where_to_find_text", "tap", "adjust", "after_send")
     val DRAW_TOOLS: List<String> = listOf("arrow", "box", "pen", "highlight", "hide")
-    val EXPIRY_REASONS: List<String> = listOf("age", "limit", "signOut", "hostChange", "refused")
+    val PIN_MODE_TOOLS: List<String> = listOf("comment") + DRAW_TOOLS
+    val PIN_FILTER_SOURCES: List<String> = listOf("bar", "top_right")
+    val EXPIRY_REASONS: List<String> = listOf("age", "limit", "signOut", "hostChange", "refused", "unreadable", "userChanged")
 
     /** `charsBucket`: a sent comment's length (never the text). */
     val CHARS_BUCKETS: List<String> = listOf("1-19", "20-49", "50-99", "100-199", "200+")
@@ -55,14 +64,34 @@ internal object UsageEventSpec {
     /** `source`: how images were attached (the Android SDK uses `picker` only). */
     val IMAGE_SOURCES: List<String> = listOf("picker", "paste", "drop")
 
-    /** A reaction's `emoji` as this SDK sends it: the API's five keys (`ReactionKey`), never an emoji a person typed. */
+    /** A reaction's `emoji` for the five older reactions: the API's five keys (`ReactionKey`). Any other goes as itself. */
     val REACTION_KEYS: List<String> = ReactionKey.entries.map { it.wire }
 
-    /** A reaction's `on`: the feedback, an app user's reply or a team reply. */
+    /** `pinsFiltersApplied`'s yes-or-no filters: the ones the SDK's `filters` names are true, the others false. */
+    val FILTER_NAMES: List<String> = listOf("show", "appVersion", "when", "status", "type")
+
+    /**
+     * A reaction's `on` (the SDK's `target`): the feedback, an app user's reply or a team reply. This SDK sends
+     * `feedback`, and on App Review's review pins also `reply` and `team_reply`.
+     */
     val REACTION_ON: List<String> = listOf("feedback", "reply", "team_reply")
 
-    /** A reaction's `from`: a chip already under the comment, the picker, its frequent row or its search. */
-    val REACTION_FROM: List<String> = listOf("chip", "picker", "frequent", "search")
+    /**
+     * A reaction's `from`: a chip already under the comment, the picker (the five under ☺, or the full picker's
+     * categories), the full picker's Frequently used or its search, or the five a long press on a message opens.
+     */
+    val REACTION_FROM: List<String> = listOf("chip", "picker", "frequent", "search", "long_press")
+
+    /** `reason`: why a web view in a screenshot was covered whole (its page couldn't be read). */
+    val WEB_VIEW_COVER_REASONS: List<String> =
+        listOf("timeout", "script_error", "js_off", "loading", "zoom", "frame", "closed_root", "no_root_watch")
+
+    /** `answer`: "Is this fixed for you?"'s answer (Not now is `reporterAskDismissed`). */
+    val FIX_ASK_ANSWERS: List<String> = listOf("fixed", "still_happening")
+
+    /** `reason`: why App Review skipped a capture. */
+    val BUILD_REVIEW_SKIP_REASONS: List<String> =
+        listOf("lowData", "excludedScreen", "captureFailed", "screenChanged", "limit", "refused")
 
     private fun oneOf(values: List<String>, required: Boolean = true) = Prop(Kind.ONE_OF, required, values)
     private val count = Prop(Kind.COUNT, required = true)
@@ -92,11 +121,28 @@ internal object UsageEventSpec {
         "similarUpvoted", "myFeedbackOpened", "myFeedbackItemOpened",
         "screenshotPromptShown", "screenshotPromptAccepted", "screenshotPromptDismissed", "poweredByTapped",
         "commentFieldOpened", "commentUndone", "imageRemoved", "imageLimitReached", "screenshotReviewed", "screenshotRemoveAsked",
-        // The API takes these too (sdk-web sends them); the Android SDK sends them from the threads and pins while
-        // browsing, in a later round.
-        "commentEdited", "commentDeleted", "pinHovered", "pinsBrowseHidden", "pinOpenedFromBrowse",
-        // The web's and iOS's Updates popover (a person the app's identity covers); this SDK doesn't send it yet.
+        // Your own feedback or reply deleted from its thread, as the web SDK sends it.
+        "commentDeleted",
+        // The API takes these too (sdk-web sends them); the Android SDK doesn't send them.
+        "commentEdited", "pinHovered", "pinsBrowseHidden", "pinOpenedFromBrowse",
+        // The Updates popover (a person the app's identity covers update emails for), on every platform.
         "updatesPopoverShown",
+        // iOS's pin mode: the filters sheet opened. This SDK doesn't send it yet.
+        "pinsFiltersOpened",
+        // Sample feedback in pin mode (a sandbox key only; on screen only).
+        "sandboxSamplesShown", "sandboxSampleReplyShown",
+        // iOS's restored draft offered or thrown away, and its pin nudged into place; this SDK doesn't send them yet.
+        "draftOffered", "draftDiscarded", "pinNudged",
+        // iOS's "upvote instead" of a similar report, and its undo; this SDK doesn't send them yet.
+        "upvotedInstead", "upvotedInsteadUndone",
+        // App Review (tester builds): a screen's masked image saved for this build; this SDK sends it.
+        "buildReviewCaptureSaved",
+        // App Review in pin mode: the open-a-screen tip shown or dismissed and a review pin's thread
+        // opened. This SDK sends them (no properties of their own).
+        "buildReviewAskShown", "buildReviewAskDismissed", "buildReviewTeamPinOpened",
+        // iOS's answers and trust: the reply dot, fixed pins, the update nudge, What's sent and comments on the
+        // whole screen. This SDK doesn't send them yet.
+        "replyDotShown", "newReplyOpened", "fixedPinOpened", "updateNudgeShown", "screenshotPreviewOpened", "wholeScreenSent",
     )
 
     /** Each event's own properties, beyond [COMMON] (an own `entry` replaces the common one). Every SDK event the API takes. */
@@ -109,14 +155,31 @@ internal object UsageEventSpec {
         put("outboxSent", mapOf("count" to count))
         put("savedReportSent", mapOf("waitSeconds" to count))
         put("savedReportExpired", mapOf("reason" to oneOf(EXPIRY_REASONS)))
+        // App Review (tester builds): a screen not saved, and why (never the screen, its key or its image); this SDK sends it.
+        put("buildReviewCaptureSkipped", mapOf("reason" to oneOf(BUILD_REVIEW_SKIP_REASONS)))
         put(
             "pinsShown",
             mapOf("count" to count, "anchored" to optionalCount, "byScroll" to optionalCount, "byScreen" to optionalCount, "offscreen" to optionalCount),
         )
-        put("pinsScopeChanged", mapOf("scope" to oneOf(listOf("mine", "all"))))
-        put("pinsFiltersApplied", mapOf("count" to count))
+        // `from`: the web's pin mode tools at the bottom (`bar`) or a phone browser's filter (`top_right`); this SDK doesn't send it.
+        put("pinsScopeChanged", mapOf("scope" to oneOf(listOf("mine", "all")), "from" to oneOf(PIN_FILTER_SOURCES, required = false)))
+        // `count`: the badge; and which filters differ, each a yes or no (the SDK's `filters`, as iOS sends them).
+        put(
+            "pinsFiltersApplied",
+            mapOf("count" to count, "from" to oneOf(PIN_FILTER_SOURCES, required = false)) +
+                FILTER_NAMES.associateWith { Prop(Kind.BOOL, required = false) },
+        )
+        // iOS's pin mode: the pin dropped again after the comment was swiped down; this SDK doesn't send it yet.
+        put("pinRedropped", mapOf("via" to oneOf(listOf("swipe_down"))))
         put("drawToolUsed", mapOf("tool" to oneOf(DRAW_TOOLS)))
+        // The web's pin mode tools (sdk-web sends them); this SDK doesn't.
+        put("pinModeToolPicked", mapOf("tool" to oneOf(PIN_MODE_TOOLS)))
+        put("pinModeColorChanged", mapOf("kind" to oneOf(listOf("default", "custom"))))
+        // The web's pintiv button moved, once per drop (sdk-web sends it); this SDK doesn't.
+        put("pintivButtonMoved", mapOf("side" to oneOf(listOf("left", "right")), "by" to oneOf(listOf("drag", "keyboard"))))
         put("similarShown", mapOf("count" to count))
+        // Sample feedback: which sample opened, 1 to 3.
+        put("sandboxSampleOpened", mapOf("sample" to count))
         for (name in listOf("tourTipShown", "tourTipDone", "tourSkipped")) put(name, mapOf("tip" to tip))
         put(
             "commentSent",
@@ -127,12 +190,13 @@ internal object UsageEventSpec {
         )
         put("imageAttached", mapOf("source" to oneOf(IMAGE_SOURCES), "count" to count))
         put("screenshotRemoveCancelled", mapOf("via" to oneOf(listOf("keep", "hide_part"))))
-        // The API takes any one emoji (at most 32 bytes) or the five old keys; this SDK sends the keys only.
+        // The API takes any one emoji (at most 32 bytes) or the five old keys: this SDK sends the key for the five and
+        // any other emoji as itself, as iOS does.
         for (name in listOf("reactionAdded", "reactionRemoved")) {
             put(
                 name,
                 mapOf(
-                    "emoji" to oneOf(REACTION_KEYS),
+                    "emoji" to Prop(Kind.EMOJI, required = true),
                     "on" to oneOf(REACTION_ON, required = false),
                     "from" to oneOf(REACTION_FROM, required = false),
                 ),
@@ -142,13 +206,36 @@ internal object UsageEventSpec {
         // The web sends where the upvote came from; this SDK sends no properties of its own.
         for (name in listOf("pinUpvoted", "pinUnupvoted")) put(name, mapOf("from" to oneOf(listOf("box", "picker", "similar"), required = false)))
         put("threadOpened", mapOf("from" to oneOf(listOf("pin_mode", "browse"))))
+        // Your own feedback archived (the thread's ⋮ menu) or put back (the snackbar's Undo, My feedback).
+        put("feedbackArchived", mapOf("from" to oneOf(listOf("menu"))))
+        put("feedbackRestored", mapOf("from" to oneOf(listOf("toast", "my_feedback"))))
         put("pinsBrowseShown", mapOf("count" to count))
         put("emojiSearched", mapOf("count" to count))
         // The web's (the API takes them from every SDK); this SDK doesn't send them.
         put("commentsToggled", mapOf("state" to oneOf(listOf("on", "off")), "via" to oneOf(listOf("button", "label", "shortcut", "done", "esc"))))
         put("pinPreviewShown", mapOf("comments" to count, "loaded" to Prop(Kind.BOOL, required = true)))
-        // The web's and iOS's Updates switch, turned on or off (never the email or a name); this SDK doesn't send it yet.
+        // Updates turned on or off for the feedback being written (never the email or a name), on every platform.
         put("updatesToggled", mapOf("on" to Prop(Kind.BOOL, required = true), "via" to oneOf(listOf("app", "pintiv"))))
+        // The web's own pin moved, before or after Send (this SDK's move before Send is `pinMovedBeforeSend`); this
+        // SDK doesn't send it.
+        put("pinMoved", mapOf("when" to oneOf(listOf("before_send", "after_send")), "by" to oneOf(listOf("drag", "keyboard"))))
+        // Where users may get stuck's delivery (the web's, and this SDK's): a day's batch sent (its
+        // screens) or dropped (why).
+        put("stuckSignalsSent", mapOf("count" to count))
+        put("stuckSignalsDropped", mapOf("reason" to oneOf(listOf("old", "retries", "refused", "lost"))))
+        // A web view in a screenshot covered whole: only the reason, never a URL or the page. iOS sends it; this SDK
+        // doesn't yet.
+        put("webViewCoveredWhole", mapOf("reason" to oneOf(WEB_VIEW_COVER_REASONS)))
+        // iOS's answers and trust: a busy spot's pins spread out (`size`, how many) and What's sent's screenshot
+        // turned off, comments on the whole screen started. This SDK doesn't send them yet.
+        put("clusterExpanded", mapOf("size" to count))
+        put("screenshotTurnedOff", mapOf("from" to oneOf(listOf("preview"))))
+        put("wholeScreenStarted", mapOf("from" to oneOf(listOf("pill", "voiceover"))))
+        // "Is this fixed for you?": the ask shown, answered (the answer, never its text) or dismissed
+        // (Not now, ✕, a tap outside or back).
+        put("reporterAskShown", emptyMap())
+        put("reporterAskAnswered", mapOf("answer" to oneOf(FIX_ASK_ANSWERS)))
+        put("reporterAskDismissed", emptyMap())
     }
 
     /** Every property [name] may carry: [COMMON], then its own; null when it isn't an SDK event the API takes. */
@@ -182,7 +269,46 @@ internal object UsageEventSpec {
         Kind.MS -> wholeNumber(value)?.coerceIn(0L, MAX_MS)
         Kind.BOOL -> value as? Boolean
         Kind.ONE_OF -> (value as? String)?.takeIf { it in prop.values }
+        Kind.EMOJI -> (value as? String)?.takeIf { it in REACTION_KEYS || isOneEmoji(it) }
     }
+
+    /**
+     * Whether [s] is one emoji as the API's `ReactionEmoji` takes it: 1 to 32 UTF-8 bytes, every code point an emoji's
+     * (a pictograph, a symbol, a regional indicator, a keycap's digit, `#` or `*`, a skin tone, a joiner or a variation
+     * selector), never a letter, a space or a control character, and starting with something that shows.
+     */
+    fun isOneEmoji(s: String): Boolean {
+        if (s.isEmpty() || s.toByteArray(Charsets.UTF_8).size > MAX_EMOJI_BYTES) return false
+        var i = 0
+        var visible = false
+        var first = true
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val joiner = cp == 0x200D || cp == 0xFE0F || cp == 0xFE0E || cp == 0x20E3 || cp in 0x1F3FB..0x1F3FF || cp in 0xE0020..0xE007F
+            val keycapBase = cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code
+            val pictograph = (cp >= 0x2000 || cp == 0xA9 || cp == 0xAE) && !joiner && Character.getType(cp).let {
+                it == Character.OTHER_SYMBOL.toInt() || it == Character.MATH_SYMBOL.toInt() || it == Character.OTHER_PUNCTUATION.toInt() ||
+                    it == Character.UNASSIGNED.toInt()
+            }
+            val tagOrRegional = cp in 0x1F1E6..0x1F1FF
+            // A character with an emoji form, written with U+FE0F (ℹ️, 〰️): never an ASCII letter or digit alone.
+            val presented = cp >= 0x80 && !joiner && i + Character.charCount(cp) < s.length && s[i + Character.charCount(cp)].code == 0xFE0F
+            when {
+                first && joiner -> return false
+                keycapBase -> if (!(i + 1 < s.length && (s[i + 1].code == 0xFE0F || s[i + 1].code == 0x20E3))) return false
+                pictograph || tagOrRegional || presented -> visible = true
+                joiner -> Unit
+                else -> return false
+            }
+            if (keycapBase) visible = true
+            first = false
+            i += Character.charCount(cp)
+        }
+        return visible
+    }
+
+    /** The API's longest emoji, in UTF-8 bytes. */
+    const val MAX_EMOJI_BYTES: Int = 32
 
     private fun wholeNumber(value: Any): Long? = when (value) {
         is Int -> value.toLong()

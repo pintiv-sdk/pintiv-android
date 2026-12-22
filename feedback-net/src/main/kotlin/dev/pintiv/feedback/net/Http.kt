@@ -19,6 +19,11 @@ internal class HttpRequest(
     val maxResponseBytes: Int = UrlConnectionTransport.MAX_RESPONSE_BYTES,
     /** The connect and read timeouts, each (the config's request: its own 10-second bound). */
     val timeoutMillis: Int = UrlConnectionTransport.TIMEOUT_MILLIS,
+    /**
+     * Never sent twice by the platform's HTTP stack (a stale pooled connection retried silently): the body streams
+     * with a fixed length, which the stack never replays. For at-most-once requests (Where users may get stuck).
+     */
+    val noResend: Boolean = false,
 )
 
 internal class HttpResponse(
@@ -68,7 +73,7 @@ internal object UrlConnectionTransport : HttpTransport {
                 request.contentType?.let { connection.setRequestProperty("Content-Type", it) }
                 // Large bodies (a screenshot) stream instead of being copied again in memory. Small ones are
                 // buffered, so an error answer's body (its code) can always be read, whatever the status.
-                if (body.size > STREAMING_THRESHOLD) connection.setFixedLengthStreamingMode(body.size)
+                if (body.size > STREAMING_THRESHOLD || request.noResend) connection.setFixedLengthStreamingMode(body.size)
                 try {
                     connection.outputStream.use { it.write(body) }
                 } catch (e: IOException) {

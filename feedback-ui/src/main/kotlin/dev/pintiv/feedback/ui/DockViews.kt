@@ -53,6 +53,9 @@ internal class DockView(
 
         /** ⋯'s type: "Something's wrong", "An idea", or none. */
         fun onTypeChosen(type: FeedbackType?)
+
+        /** ⋯ opened or closed its type row (as any other chip, it closes the Updates popover). */
+        fun onMoreChip() = Unit
     }
 
     private val errorLine = TextView(context)
@@ -77,7 +80,7 @@ internal class DockView(
     val similarUpvote = TextView(context)
     private var similarItem: SimilarEntry? = null
     private val fieldRow = LinearLayout(context)
-    val comment = EditText(context)
+    val comment = EditText(context).also { BrandingEnvironment.tintField(it, theme) }
     val send = RoundSendButton(context, theme)
     private var binding = false
     private var failed = false
@@ -121,7 +124,7 @@ internal class DockView(
         chips.addView(drawChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         chips.addView(updatesChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         moreChip.contentDescription = context.getString(R.string.pintiv_chip_more_description)
-        moreChip.setOnClickListener { safely("more chip") { typeOpen = !typeOpen; typeRow.visibility = if (typeOpen) VISIBLE else GONE; moreChip.isChecked = typeOpen || chosenType != null } }
+        moreChip.setOnClickListener { safely("more chip") { callbacks.onMoreChip(); typeOpen = !typeOpen; typeRow.visibility = if (typeOpen) VISIBLE else GONE; moreChip.isChecked = typeOpen || chosenType != null } }
         chips.addView(moreChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         addView(chips, lp().apply { bottomMargin = dp(4) })
         typeRow.gapX = dp(8)
@@ -234,9 +237,11 @@ internal class DockView(
             })
             setAccessibilityDelegate(object : AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text, context.getString(R.string.pintiv_dock_description))
-                    if (android.os.Build.VERSION.SDK_INT >= 28) info.maxTextLength = Draft.MAX_COMMENT_CHARS
+                    safely("dock field accessibility") {
+                        super.onInitializeAccessibilityNodeInfo(host, info)
+                        AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text, context.getString(R.string.pintiv_dock_description))
+                        if (android.os.Build.VERSION.SDK_INT >= 28) info.maxTextLength = Draft.MAX_COMMENT_CHARS
+                    }
                 }
             })
         }
@@ -291,7 +296,7 @@ internal class DockView(
     }
 
     /** Shows [draft] in [state]: the text, the chips' states, Send's. */
-    fun bind(draft: Draft, state: SendState, showUpdates: Boolean, signedIn: Boolean, upvoting: Boolean, drawingOn: Boolean = false) {
+    fun bind(draft: Draft, state: SendState, updates: UpdatesChip, upvoting: Boolean, drawingOn: Boolean = false) {
         binding = true
         try {
             if (comment.text.toString() != draft.comment) {
@@ -313,12 +318,7 @@ internal class DockView(
         screenshotChip.contentDescription = context.getString(
             if (draft.hasScreenshot) R.string.pintiv_chip_screenshot_on_description else R.string.pintiv_chip_screenshot_off_description,
         )
-        updatesChip.visibility = if (showUpdates) VISIBLE else GONE
-        updatesChip.isChecked = signedIn
-        updatesChip.isEnabled = !busy && !signedIn
-        updatesChip.contentDescription = context.getString(
-            if (signedIn) R.string.pintiv_chip_updates_on_description else R.string.pintiv_chip_updates_off_description,
-        )
+        bindUpdates(updates, busy)
         bindImages(draft.images, busy)
         drawChip.visibility = if (drawingOn && draft.hasScreenshot) VISIBLE else GONE
         drawChip.isChecked = draft.drawing.marks.isNotEmpty() || draft.drawing.hides.isNotEmpty()
@@ -334,6 +334,28 @@ internal class DockView(
         if (!chipsOn) imagesRow.visibility = GONE
         send.setBusy(busy)
         send.isEnabled = DockRules.sendEnabled(draft.comment, busy, upvoting)
+    }
+
+    /**
+     * The Updates chip: pintiv's sign-in ("Updates", then on once signed in), or, for a person the app's identity covers,
+     * "Updates ✓" while on (outlined in the accent, a tap shows where they go) and "Updates" once turned off.
+     */
+    private fun bindUpdates(updates: UpdatesChip, busy: Boolean) {
+        updatesChip.visibility = if (updates == UpdatesChip.HIDDEN) GONE else VISIBLE
+        updatesChip.outlined = updates == UpdatesChip.APP_ON
+        updatesChip.isChecked = updates == UpdatesChip.SIGNED_IN || updates == UpdatesChip.APP_ON
+        val label = if (updates == UpdatesChip.APP_ON) R.string.pintiv_chip_updates_app_on else R.string.pintiv_chip_updates
+        val labelText = context.getString(label)
+        if (updatesChip.text.toString() != labelText) updatesChip.text = labelText
+        updatesChip.isEnabled = !busy && updates != UpdatesChip.SIGNED_IN
+        updatesChip.contentDescription = context.getString(
+            when (updates) {
+                UpdatesChip.SIGNED_IN -> R.string.pintiv_chip_updates_on_description
+                UpdatesChip.APP_ON -> R.string.pintiv_chip_updates_app_on_description
+                UpdatesChip.APP_OFF -> R.string.pintiv_chip_updates_app_off_description
+                UpdatesChip.SIGN_IN, UpdatesChip.HIDDEN -> R.string.pintiv_chip_updates_off_description
+            },
+        )
     }
 
     /** Whether the chips show now. */
@@ -426,8 +448,10 @@ internal class DockView(
     internal val awaitsWindowFocus: Boolean get() = focusWaiter != null
 
     override fun onDetachedFromWindow() {
-        dropFocusWaiter()
-        removeCallbacks(keyboardSettled)
+        safely("dock detach") {
+            dropFocusWaiter()
+            removeCallbacks(keyboardSettled)
+        }
         super.onDetachedFromWindow()
     }
 }
@@ -480,8 +504,10 @@ internal class RoundSendButton(context: Context, private val theme: PintivTheme)
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.className = "android.widget.Button"
+        safely("dock arrow accessibility") {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.className = "android.widget.Button"
+        }
     }
 }
 
@@ -495,6 +521,14 @@ internal class DockChip(context: Context, private val theme: PintivTheme, labelR
 
     var isChecked: Boolean = false
         set(value) {
+            field = value
+            restyle()
+        }
+
+    /** While checked: outlined in the accent, the label in the accent too (the Updates chip covered by the app). */
+    var outlined: Boolean = false
+        set(value) {
+            if (field == value) return
             field = value
             restyle()
         }
@@ -515,11 +549,20 @@ internal class DockChip(context: Context, private val theme: PintivTheme, labelR
     }
 
     private fun restyle() {
-        val fg = if (isChecked) theme.onPrimaryContainer else theme.onSurfaceVariant
+        val accent = isChecked && outlined
+        val fg = when {
+            accent -> theme.primary
+            isChecked -> theme.onPrimaryContainer
+            else -> theme.onSurfaceVariant
+        }
         style(Type.LABEL_LARGE, fg)
         val inset = dp(8)
         val r = dpF(8f)
-        val fill = if (isChecked) rounded(theme.primaryContainer, r) else rounded(theme.surfaceContainer, r, theme.outlineVariant, dp(1))
+        val fill = when {
+            accent -> rounded(theme.primaryContainer, r, theme.primary, dp(1))
+            isChecked -> rounded(theme.primaryContainer, r)
+            else -> rounded(theme.surfaceContainer, r, theme.outlineVariant, dp(1))
+        }
         background = ripple(
             android.graphics.drawable.InsetDrawable(fill, 0, inset, 0, inset),
             android.graphics.drawable.InsetDrawable(rounded(Color.BLACK, r), 0, inset, 0, inset),
@@ -534,14 +577,23 @@ internal class DockChip(context: Context, private val theme: PintivTheme, labelR
         }
         icon?.setBounds(0, 0, dp(18), dp(18))
         setCompoundDrawablesRelative(icon, null, null, null)
-        setPaddingRelative(if (icon == null) dp(14) else dp(12), 0, dp(14), 0)
+        // "Updates ✓" takes the room its check needs from the padding, so the chips' row doesn't reflow when it turns.
+        if (accent) {
+            compoundDrawablePadding = dp(2)
+            setPaddingRelative(dp(8), 0, dp(6), 0)
+        } else {
+            compoundDrawablePadding = dp(8)
+            setPaddingRelative(if (icon == null) dp(14) else dp(12), 0, dp(14), 0)
+        }
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.isCheckable = true
-        info.isChecked = isChecked
-        info.className = "android.widget.CompoundButton"
+        safely("dock chip accessibility") {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.isCheckable = true
+            info.isChecked = isChecked
+            info.className = "android.widget.CompoundButton"
+        }
     }
 }
 
@@ -559,7 +611,7 @@ internal class ImageTile(context: Context, theme: PintivTheme, image: PickedImag
             clipToOutline = true
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) =
-                    outline.setRoundRect(0, 0, view.width, view.height, view.dpF(12f))
+                    safely("dock tile outline") { outline.setRoundRect(0, 0, view.width, view.height, view.dpF(12f)) }
             }
             background = rounded(theme.surfaceContainer, dpF(12f))
         }
@@ -696,7 +748,7 @@ internal class SentMarkersView(
         set(value) {
             field = ArrayList(value)
             invalidate()
-            contentDescription = if (value.any { !it.undone }) context.getString(R.string.pintiv_your_pin_person) else null
+            contentDescription = if (value.any { it.shown }) context.getString(R.string.pintiv_your_pin_person) else null
         }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = theme.primary }
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = context.dpF(2f) }
@@ -722,7 +774,7 @@ internal class SentMarkersView(
             // Your pins: pintiv's mark, white on brand blue (the design's rule), also when your initial is known.
             val half = r.toInt()
             for (m in markers) {
-                if (m.undone) continue
+                if (!m.shown) continue
                 val p = m.pin ?: continue
                 if (!place(p, out)) continue
                 val cx = out[0]
@@ -733,6 +785,29 @@ internal class SentMarkersView(
                 mark.draw(canvas)
             }
         }
+    }
+}
+
+/**
+ * A sent pin's tap target: 48 dp over its marker, drawing nothing. A tap opens its thread (or
+ * Sample feedback's "Your feedback" box); TalkBack reads it as your pin, as the pins already on the server.
+ */
+@SuppressLint("ViewConstructor")
+internal class SentPinTarget(context: Context, val sent: SentComment, onTap: () -> Unit) : View(context) {
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.getString(R.string.pintiv_your_pin_description, InstantPins.preview(sent.comment))
+        setOnClickListener { onTap() }
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) = safely("sent pin accessibility") {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.addAction(
+            android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction(
+                android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, context.getString(R.string.pintiv_pin_open_action),
+            ),
+        )
     }
 }
 
@@ -794,6 +869,6 @@ internal class ScreenshotConfirmView(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         // The default answer has focus, so Enter or a switch keeps the screenshot.
-        post { safely("shot confirm focus") { keep.requestFocus() } }
+        safely("screenshot confirm attach") { post { safely("shot confirm focus") { keep.requestFocus() } } }
     }
 }

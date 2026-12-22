@@ -6,13 +6,16 @@ import dev.pintiv.feedback.net.FeatureLevel
 import dev.pintiv.feedback.net.PintivNetwork
 import dev.pintiv.feedback.net.PintivResult
 
-// The in-app features (drawing, similar, My feedback, the screenshot prompt, shake) and "Powered by
-// pintiv": each is on per the config's `features` level and whether this install is a tester.
+// The Feedback experience features (drawing, similar, My feedback, the screenshot feedback prompt, shake) and
+// "Powered by pintiv": each is on per the config's `features` level and whether this install is a tester.
 
-/** A switchable in-app feature: drawing, similar, My feedback, the screenshot prompt or shake. */
+/** A switchable Feedback experience feature: drawing, similar, My feedback, the screenshot feedback prompt or shake. */
 internal enum class Feature { DRAWING, SIMILAR, MY_FEEDBACK, SCREENSHOT_PROMPT, SHAKE }
 
-/** The config's levels for the in-app features, whether this install is a tester, the statuses, and the footer. */
+/**
+ * The config's levels for the Feedback experience features, whether this install is a tester, the statuses, and the
+ * footer.
+ */
 internal class FeaturesSetup(
     val levels: Map<Feature, PinsLevel>,
     val tester: Boolean,
@@ -59,6 +62,10 @@ internal data class MyFeedbackEntry(
     val upvoteCount: Int? = null,
     val newReplyCount: Int? = null,
     val fixedAtMillis: Long? = null,
+    /** When you archived it (only on your archived list, `?archived=true`). */
+    val archivedAtMillis: Long? = null,
+    /** Until when it stays on your archived list. */
+    val listUntilMillis: Long? = null,
 )
 
 /** The routes the similar and My feedback features call. Answers come on the main thread. */
@@ -69,6 +76,9 @@ internal interface FeaturesClient {
 
     /** A My feedback thumbnail's bytes, or null. */
     fun thumbnail(url: String, done: (ByteArray?) -> Unit)
+
+    /** What you archived (`GET /v1/sdk/me/feedback?archived=true`), newest archived first. */
+    fun archivedFeedback(done: (PinsAnswer<List<MyFeedbackEntry>>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
 }
 
 /** The features' setup and client: the network's, or the debug fake's (`PintivFakeNetwork`). */
@@ -134,24 +144,26 @@ internal object NetworkFeatures : FeaturesClient {
     }
 
     override fun myFeedback(done: (PinsAnswer<List<MyFeedbackEntry>>) -> Unit) = guard(done) {
-        PintivNetwork.fetchMyFeedback { r ->
-            safely("my feedback answer") {
-                done(
-                    when (r) {
-                        is PintivResult.Success -> PinsAnswer.Ok(
-                            r.value.map {
-                                MyFeedbackEntry(
-                                    it.id, it.preview, it.statusId, it.shippedVersion, it.teamReplies, it.hasNewReply,
-                                    parseIsoMillis(it.createdAt), it.thumbnailUrl, it.upvoteCount, it.newReplyCount,
-                                    it.fixedAt?.let { f -> parseIsoMillis(f) },
-                                )
-                            },
-                        )
-                        is PintivResult.Failure -> PinsAnswer.Failed(NetworkPins.failure(r.error.kind))
-                    },
+        PintivNetwork.fetchMyFeedback { r -> safely("my feedback answer") { done(entries(r)) } }
+    }
+
+    override fun archivedFeedback(done: (PinsAnswer<List<MyFeedbackEntry>>) -> Unit) = guard(done) {
+        PintivNetwork.fetchArchivedFeedback { r -> safely("archived answer") { done(entries(r)) } }
+    }
+
+    private fun entries(r: PintivResult<List<dev.pintiv.feedback.net.MyFeedbackItem>>): PinsAnswer<List<MyFeedbackEntry>> = when (r) {
+        is PintivResult.Success -> PinsAnswer.Ok(
+            r.value.map {
+                MyFeedbackEntry(
+                    it.id, it.preview, it.statusId, it.shippedVersion, it.teamReplies, it.hasNewReply,
+                    parseIsoMillis(it.createdAt), it.thumbnailUrl, it.upvoteCount, it.newReplyCount,
+                    it.fixedAt?.let { f -> parseIsoMillis(f) },
+                    it.archivedAt?.let { a -> parseIsoMillis(a) },
+                    it.listUntil?.let { u -> parseIsoMillis(u) },
                 )
-            }
-        }
+            },
+        )
+        is PintivResult.Failure -> PinsAnswer.Failed(NetworkPins.failure(r.error.kind))
     }
 
     override fun seen(id: String, done: (Boolean) -> Unit) {

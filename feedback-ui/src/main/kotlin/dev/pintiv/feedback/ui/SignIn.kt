@@ -50,6 +50,13 @@ internal interface SignInClient {
     /** Whether someone is already signed in on this installation (as known in memory). */
     fun isSignedIn(): Boolean = false
 
+    /**
+     * Where update emails go for the person the app identified, when the config said the app's identity covers them
+     * (`updates`, `via` `app`) and it is still theirs; null otherwise (pintiv's own sign-in, as before). In memory;
+     * cheap on the main thread; never logged.
+     */
+    fun appUpdatesEmail(): String? = null
+
     /** Reads the stored session (off the main thread) and calls back with whether someone is signed in. */
     fun loadSignedIn(done: (Boolean) -> Unit) = done(isSignedIn())
 

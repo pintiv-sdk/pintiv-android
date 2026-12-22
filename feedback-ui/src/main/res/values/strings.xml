@@ -191,7 +191,7 @@
     <string name="pintiv_my_feedback_you">You</string>
     <string name="pintiv_my_feedback_team">The team</string>
     <string name="pintiv_my_feedback_tester">A tester</string>
-    <!-- Screenshot prompt. -->
+    <!-- Screenshot feedback prompt. -->
     <string name="pintiv_prompt_title">Something to tell the team?</string>
     <string name="pintiv_prompt_subtitle">Send this screen as feedback.</string>
     <string name="pintiv_prompt_send">Send</string>
@@ -236,21 +236,23 @@
     <string name="pintiv_tour_got_it_hint">Closes this tip.</string>
     <string name="pintiv_tour_skip_tips_hint">Closes this tip. No more tips show.</string>
 
-    <!-- Offline: the note above Send, the pills and the waiting reports. -->
+    <!-- Offline feedback: the note above Send, the pills and the feedback waiting to send. -->
     <string name="pintiv_offline_note">You\'re offline. Send saves this and sends it when you\'re back online.</string>
-    <string name="pintiv_saved_offline">Saved. Sends when you\'re back online.</string>
+    <string name="pintiv_saved_offline">Saved on your device. We\'ll send it when you\'re back online.</string>
+    <string name="pintiv_saved_later">Saved. Sends in a little while.</string>
     <plurals name="pintiv_saved_reports_sent">
-        <item quantity="one">%1$d saved report sent</item>
-        <item quantity="other">%1$d saved reports sent</item>
+        <item quantity="one">Saved feedback sent</item>
+        <item quantity="other">%1$d pieces of saved feedback sent</item>
     </plurals>
     <string name="pintiv_waiting_header">Waiting to send · %1$d</string>
     <string name="pintiv_waiting_header_spoken">Waiting to send, %1$d</string>
     <string name="pintiv_sent_header">Sent</string>
     <string name="pintiv_waiting_chip">Waiting to send</string>
-    <string name="pintiv_sends_when_online">Sends when you\'re back online</string>
+    <string name="pintiv_sends_when_online">We\'ll send it when you\'re back online</string>
+    <string name="pintiv_sends_later">Sends in a little while</string>
     <string name="pintiv_discard_saved">Discard</string>
-    <string name="pintiv_discard_saved_description">Discard this saved report</string>
-    <string name="pintiv_discard_saved_title">Discard this report?</string>
+    <string name="pintiv_discard_saved_description">Discard this saved feedback</string>
+    <string name="pintiv_discard_saved_title">Discard this feedback?</string>
     <string name="pintiv_discard_saved_message">It hasn\'t been sent.</string>
     <string name="pintiv_discard_saved_cancel">Cancel</string>
     <string name="pintiv_saved_just_now">Just now</string>
@@ -284,7 +286,8 @@
     <string name="pintiv_type_idea_dock">An idea</string>
     <string name="pintiv_similar_line">Similar: %1$s</string>
     <string name="pintiv_similar_line_upvote">▲ %1$d</string>
-    <string name="pintiv_toast_saved_offline">Saved. Sends when you’re back online</string>
+    <string name="pintiv_toast_saved_offline">Saved on your device. We\'ll send it when you\'re back online.</string>
+    <string name="pintiv_toast_saved_later">Saved. Sends in a little while</string>
     <string name="pintiv_toast_kept">Couldn’t send. It’s kept for the next time you open feedback.</string>
     <string name="pintiv_toast_undone_spoken">Comment back in the field. Nothing was sent.</string>
     <string name="pintiv_your_pin_person">Your comment</string>
@@ -296,6 +299,16 @@
     <string name="pintiv_images_added_spoken">%1$d of %2$d images added</string>
     <string name="pintiv_chip_updates_off_description">Get updates on this</string>
     <string name="pintiv_chip_updates_on_description">Updates on. You’ll get an email when the team replies.</string>
+    <!-- A person the app identified, whose update emails its identity covers. -->
+    <string name="pintiv_chip_updates_app_on">Updates ✓</string>
+    <string name="pintiv_chip_updates_app_on_description">Updates on. Shows where they go.</string>
+    <string name="pintiv_chip_updates_app_off_description">Updates off for this feedback. Turns them back on.</string>
+    <string name="pintiv_updates_popover_title">Updates go to %1$s</string>
+    <string name="pintiv_updates_popover_detail">From your %1$s account. Tap to turn off.</string>
+    <string name="pintiv_updates_popover_detail_no_app">From your account in this app. Tap to turn off.</string>
+    <string name="pintiv_updates_popover_hint">turn updates off for this feedback</string>
+    <string name="pintiv_updates_on_spoken">Updates on.</string>
+    <string name="pintiv_updates_off_spoken">Updates off for this feedback.</string>
     <string name="pintiv_toast_sent">Sent</string>
     <string name="pintiv_toast_undo">Undo</string>
     <string name="pintiv_toast_undo_description">Undo: delete the comment you just sent</string>
@@ -325,6 +338,28 @@
     <string name="pintiv_reaction_heart">heart</string>
     <string name="pintiv_reaction_tada">party popper</string>
     <string name="pintiv_reaction_joy">tears of joy</string>
+    <!-- The full emoji picker (a reaction's +): the web's and iOS's words. -->
+    <string name="pintiv_reaction_more">All emoji</string>
+    <string name="pintiv_reaction_quick">Quick reactions</string>
+    <string name="pintiv_reaction_long_press">Add a reaction</string>
+    <string name="pintiv_emoji_picker">Emoji</string>
+    <string name="pintiv_emoji_close">Close emoji</string>
+    <string name="pintiv_emoji_search">Search emoji</string>
+    <string name="pintiv_emoji_frequent">Frequently used</string>
+    <string name="pintiv_emoji_results">Search results</string>
+    <string name="pintiv_emoji_none">No emoji found</string>
+    <string name="pintiv_emoji_loading">Loading emoji…</string>
+    <string name="pintiv_emoji_tone">Skin tone: %1$s</string>
+    <string name="pintiv_emoji_tone_default">Default skin tone</string>
+    <string name="pintiv_emoji_tone_light">Light skin tone</string>
+    <string name="pintiv_emoji_tone_medium_light">Medium-light skin tone</string>
+    <string name="pintiv_emoji_tone_medium">Medium skin tone</string>
+    <string name="pintiv_emoji_tone_medium_dark">Medium-dark skin tone</string>
+    <string name="pintiv_emoji_tone_dark">Dark skin tone</string>
+    <plurals name="pintiv_emoji_found">
+        <item quantity="one">%1$d emoji found</item>
+        <item quantity="other">%1$d emoji found</item>
+    </plurals>
     <plurals name="pintiv_thread_images">
         <item quantity="one">%1$d image</item>
         <item quantity="other">%1$d images</item>
@@ -337,4 +372,83 @@
         <item quantity="one">%1$s, %2$d reaction, yours. Double-tap to take it back</item>
         <item quantity="other">%1$s, %2$d reactions, including yours. Double-tap to take it back</item>
     </plurals>
+    <!-- Archive and Delete on your own feedback. -->
+    <string name="pintiv_thread_more">More options for your feedback</string>
+    <string name="pintiv_reply_more">More options for your reply</string>
+    <string name="pintiv_own_archive">Archive</string>
+    <string name="pintiv_own_delete">Delete</string>
+    <string name="pintiv_own_menu">Options</string>
+    <string name="pintiv_archived_snackbar">Archived. It’s in My feedback › Archived.</string>
+    <string name="pintiv_archived_undo_description">Undo: put your feedback back</string>
+    <string name="pintiv_archived_spoken">Archived</string>
+    <string name="pintiv_deleted_spoken">Deleted</string>
+    <string name="pintiv_archive_failed">Couldn’t archive. Try again.</string>
+    <string name="pintiv_delete_failed">Couldn’t delete. Try again.</string>
+    <string name="pintiv_delete_comment_title">Delete this comment?</string>
+    <string name="pintiv_delete_comment_message">The pin and its thread go for everyone. This can’t be undone.</string>
+    <string name="pintiv_delete_reply_title">Delete this reply?</string>
+    <string name="pintiv_delete_reply_message">It goes for everyone. This can’t be undone.</string>
+    <string name="pintiv_delete_cancel">Cancel</string>
+    <string name="pintiv_delete_confirm">Delete</string>
+    <string name="pintiv_my_feedback_archived_row">Archived (%1$d)</string>
+    <string name="pintiv_my_feedback_archived_title">Archived</string>
+    <string name="pintiv_my_feedback_archived_note">Kept here %1$d days, then off your list. The team still has them.</string>
+    <string name="pintiv_my_feedback_archived_chip">Archived</string>
+    <string name="pintiv_my_feedback_list_until">On your list until %1$s</string>
+    <string name="pintiv_my_feedback_restore">Restore</string>
+    <string name="pintiv_restore_failed">Couldn’t restore. Try again.</string>
+    <string name="pintiv_my_feedback_restore_description">Restore: put it back in My feedback</string>
+    <!-- Sample feedback in pin mode (a sandbox key only): on screen only, never sent. -->
+    <string name="pintiv_samples_label">Samples · sandbox key only</string>
+    <string name="pintiv_sample_tag">Sample</string>
+    <string name="pintiv_sample_reply_tag">Sample reply</string>
+    <string name="pintiv_sample_your_feedback">Your feedback</string>
+    <string name="pintiv_sample_you">You</string>
+    <string name="pintiv_sample_just_now">Just now</string>
+    <string name="pintiv_sample_reply">Thanks for the feedback! 🙌</string>
+    <string name="pintiv_sample_callout">Your users get this when you reply.</string>
+    <string name="pintiv_sample_reply_team">%1$s team</string>
+    <string name="pintiv_sample_reply_spoken">%1$s: Thanks for the feedback! Your users get this when you reply.</string>
+    <string name="pintiv_sample_pin_description">Sample feedback %1$d: %2$s</string>
+    <string name="pintiv_sample_fire_chip">🔥 %1$d</string>
+    <string name="pintiv_sample_fire_description">Fire, %1$d</string>
+    <string name="pintiv_sample_upvote_description">%1$d · Upvote</string>
+    <string name="pintiv_sample1_name">Maya L.</string>
+    <string name="pintiv_sample1_when">2 days ago</string>
+    <string name="pintiv_sample1_text">Love this app!</string>
+    <string name="pintiv_sample2_name">Chris D.</string>
+    <string name="pintiv_sample2_when">5 days ago</string>
+    <string name="pintiv_sample2_text">Could this screen have dark mode?</string>
+    <string name="pintiv_sample3_name">Priya S.</string>
+    <string name="pintiv_sample3_when">1 week ago</string>
+    <string name="pintiv_sample3_text">Where do I change my username?</string>
+    <string name="pintiv_sample3_reply_when">6 days ago</string>
+    <string name="pintiv_sample3_reply">Thanks for asking! It’s in Settings, under Account.</string>
+    <!-- "Is this fixed for you?": the ask, the reply and the thanks. -->
+    <string name="pintiv_fix_ask_title">Your feedback</string>
+    <string name="pintiv_fix_ask_pane">Is this fixed for you?</string>
+    <string name="pintiv_fix_ask_quote">“%1$s”</string>
+    <string name="pintiv_fix_ask_sent_on">You sent this %1$s</string>
+    <string name="pintiv_fix_ask_screenshot">Your screenshot</string>
+    <string name="pintiv_fix_ask_question">The team fixed this in %1$s. Is it fixed for you?</string>
+    <string name="pintiv_fix_ask_question_no_version">The team fixed this. Is it fixed for you?</string>
+    <string name="pintiv_fix_ask_yes">Yes, it’s fixed</string>
+    <string name="pintiv_fix_ask_still">Still happening</string>
+    <string name="pintiv_fix_ask_not_now">Not now</string>
+    <string name="pintiv_fix_ask_whats_wrong">What’s still wrong?</string>
+    <string name="pintiv_fix_ask_attach">Attach this screen (%1$s)</string>
+    <string name="pintiv_fix_ask_attach_no_version">Attach this screen</string>
+    <string name="pintiv_fix_ask_send">Send to the team</string>
+    <string name="pintiv_fix_ask_footnote">Your reply goes to your feedback’s thread. The team can answer you there.</string>
+    <string name="pintiv_fix_ask_thanks">Thanks! The team will see that it’s fixed.</string>
+    <!-- App Review on the phone: the team's review pins in a tester build, and the open-a-screen tip. -->
+    <string name="pintiv_review_pin_description">Review pin by %1$s, Team: %2$s</string>
+    <string name="pintiv_review_pin_open_action">Open its thread</string>
+    <string name="pintiv_review_thread_description">Review pin thread</string>
+    <string name="pintiv_review_more">More options</string>
+    <string name="pintiv_review_close">Close</string>
+    <string name="pintiv_review_ask_title">Your team asked you to open %1$s</string>
+    <string name="pintiv_review_ask_body">No tester has opened it in this build yet. Open it when you can, so your team can review it.</string>
+    <string name="pintiv_review_got_it">Got it</string>
+    <string name="pintiv_review_got_it_hint">Hide this tip for this build</string>
 </resources>

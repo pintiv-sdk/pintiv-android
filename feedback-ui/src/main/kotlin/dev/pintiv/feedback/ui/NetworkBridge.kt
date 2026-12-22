@@ -23,17 +23,46 @@ internal object NetworkSender : FeedbackSender {
     /** Sends in flight, by the composer's key: a second send of the same key (Cancel, reopen, Send) shares the answer. */
     private val inFlight = HashMap<String, MutableList<(SendOutcome) -> Unit>>()
 
-    /** Keys the server accepted (the last 20): sending one again answers at once and never submits twice. */
-    private val sent = LinkedHashSet<String>()
+    /**
+     * Keys the server accepted (the last 20), with the feedback's ID when known: sending one again answers at once and
+     * never submits twice.
+     */
+    private val sent = LinkedHashMap<String, String?>()
 
     override val countsItsOwnEvents: Boolean get() = true
 
+    override val deletesWithdrawnItself: Boolean get() = true
+
     override val outbox: OutboxAccess get() = NetworkOutbox
+
+    /**
+     * The composer's key → the network draft's ID, which is the `Idempotency-Key` the outbox keeps the report under (the
+     * last [MAX_KEYS] sends): a Delete during the upload withdraws the network's copy by it.
+     */
+    private val networkKeys = LinkedHashMap<String, String>()
+
+    /** Composer keys withdrawn before they reached the network (the last [MAX_KEYS]): never handed to it. */
+    private val withdrawnEarly = LinkedHashSet<String>()
+
+    /**
+     * The person deleted the report sent as [composerKey] before it landed: its network copy (on its
+     * way or saved) is withdrawn from the outbox for good; one not handed to the network yet never will be. Main thread.
+     */
+    fun withdraw(composerKey: String) {
+        val net = networkKeys[composerKey]
+        if (net == null) {
+            withdrawnEarly.add(composerKey)
+            while (withdrawnEarly.size > MAX_KEYS) withdrawnEarly.remove(withdrawnEarly.first())
+        }
+        PintivNetwork.withdrawSubmission(net ?: composerKey)
+    }
 
     override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
         try {
             val key = submission.idempotencyKey
-            if (key in sent) return done(SendOutcome.Response(201))
+            if (sent.containsKey(key)) return done(SendOutcome.Response(201, sent[key]))
+            // Deleted before it was handed over (its masks were still being painted): nothing goes.
+            if (key in withdrawnEarly) return done(SendOutcome.LocalFailure)
             // Only to the server the draft was written for: a configure() with another host or key (on another
             // thread, before the flow closes) never gets this draft.
             val scope = submission.scope
@@ -60,14 +89,19 @@ internal object NetworkSender : FeedbackSender {
             val pin = submission.pin
             PintivNetwork.setPin(pin?.x, pin?.y)
             PintivNetwork.setAnchor(if (pin != null) submission.anchorJson else null)
-            PintivNetwork.setWantsUpdates(if (submission.wantsUpdates) true else null)
+            PintivNetwork.setWantsUpdates(submission.wantsUpdates)
             PintivNetwork.setAnnotations(if (shot != null) submission.annotations.map { it.toNet() } else emptyList())
             PintivNetwork.setImages(submission.images)
             inFlight[key] = mutableListOf(done)
+            // The key the outbox will keep it under (the network draft's ID), for a Delete during the upload.
+            PintivNetwork.draft?.id?.let { id ->
+                networkKeys[key] = id
+                while (networkKeys.size > MAX_KEYS) networkKeys.remove(networkKeys.keys.first())
+            }
             // Offline: a send that finds no connection is saved on the device (SAVED_OFFLINE) and sends itself later.
             PintivNetwork.submitOrSave(scope) { result ->
                 val o = outcome(result)
-                if (o.isSuccess) remember(key)
+                if (o.isSuccess) remember(key, (o as? SendOutcome.Response)?.submissionId)
                 inFlight.remove(key)?.forEach { cb -> safely("send answer") { cb(o) } }
             }
         } catch (t: Throwable) {
@@ -77,9 +111,23 @@ internal object NetworkSender : FeedbackSender {
         }
     }
 
-    private fun remember(key: String) {
-        sent.add(key)
-        while (sent.size > 20) sent.remove(sent.first())
+    override fun keepForSender(ticket: Int, submission: Submission) {
+        try {
+            val shot = submission.screenshotJpeg?.let { jpeg -> screenshot(jpeg, submission) }
+            val pin = submission.pin
+            PintivNetwork.keepForSender(
+                ticket, submission.scope, shot, submission.screenId, submission.comment, submission.type?.let { networkType(it) },
+                pin?.x, pin?.y, submission.anchorJson, submission.wantsUpdates,
+                if (shot != null) submission.annotations.map { it.toNet() } else emptyList(), submission.images,
+            )
+        } catch (t: Throwable) {
+            UiLog.w("keep failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    private fun remember(key: String, submissionId: String?) {
+        sent[key] = submissionId
+        while (sent.size > 20) sent.remove(sent.keys.first())
     }
 
     /** After `Pintiv.reset()`: nothing of the old drafts is reused. */
@@ -87,7 +135,11 @@ internal object NetworkSender : FeedbackSender {
         draftFor = null
         inFlight.clear()
         sent.clear()
+        networkKeys.clear()
+        withdrawnEarly.clear()
     }
+
+    private const val MAX_KEYS = 20
 
     private fun screenshot(jpeg: ByteArray, s: Submission): DraftScreenshot? {
         if (s.imageWidth <= 0 || s.imageHeight <= 0) return null
@@ -101,6 +153,7 @@ internal object NetworkSender : FeedbackSender {
             safeAreaTop = c?.safeAreaTop ?: 0.0,
             safeAreaBottom = c?.safeAreaBottom ?: 0.0,
             keyboardVisible = c?.keyboardVisible ?: false,
+            screenshotHiding = s.screenshotHiding,
         )
     }
 
@@ -109,11 +162,15 @@ internal object NetworkSender : FeedbackSender {
         FeedbackType.PROBLEM -> dev.pintiv.feedback.net.FeedbackType.PROBLEM
     }
 
+    /** A 2xx with the new feedback's ID when the answer had one (a just-sent pin's real thread, and its Delete). */
+    fun success(value: Any?): SendOutcome = SendOutcome.Response(201, (value as? String)?.takeIf { it.isNotBlank() })
+
     /** The network's result as the composer's outcome: success only on a 2xx (the network layer's own rule). */
     fun outcome(result: PintivResult<*>): SendOutcome = when (result) {
-        is PintivResult.Success -> SendOutcome.Response(201)
+        is PintivResult.Success -> success(result.value)
         is PintivResult.Failure -> if (result.error.kind == PintivError.Kind.SAVED_OFFLINE) {
-            SendOutcome.SavedOffline
+            // With a status, the server answered (408, 429, 5xx): online, and it sends in a little while.
+            if (result.error.httpStatus != null) SendOutcome.SavedLater else SendOutcome.SavedOffline
         } else {
             result.error.httpStatus?.let { SendOutcome.Response(it) } ?: SendOutcome.NoResponse
         }
@@ -129,6 +186,8 @@ internal object NetworkSignIn : SignInClient {
     }
 
     override fun isSignedIn(): Boolean = PintivNetwork.signedInCustomer != null
+
+    override fun appUpdatesEmail(): String? = PintivNetwork.appUpdatesEmail()
 
     override fun loadSignedIn(done: (Boolean) -> Unit) {
         PintivNetwork.loadSignedInCustomer { r -> done(r is PintivResult.Success && r.value != null) }

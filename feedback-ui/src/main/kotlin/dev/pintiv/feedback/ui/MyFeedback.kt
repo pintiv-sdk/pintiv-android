@@ -177,6 +177,8 @@ internal class MyFeedbackDialog(
     private val runningVersion: () -> String?,
     private val emit: (PintivEvent) -> Unit,
     private val onClosed: () -> Unit,
+    /** An event with its properties (`feedbackRestored`'s `from`). */
+    private val emitWith: (PintivEvent, dev.pintiv.feedback.PintivEventProperties) -> Unit = { e, _ -> emit(e) },
 ) : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
     private val hostAppearance = HostBars.read(activity)
     private var finished = false
@@ -203,6 +205,23 @@ internal class MyFeedbackDialog(
     /** The server's cards drawn last, in order (the debug API's "myFeedbackItem<N>"). */
     private val itemViews = ArrayList<View>()
 
+    /** What you archived (`?archived=true`), newest archived first; empty until it loads. */
+    private var archivedItems: List<MyFeedbackEntry> = emptyList()
+
+    /** Whether the Archived page shows (its ← goes back to the list). */
+    private var archivedOpen = false
+
+    /** "Archived (n) ›" at the end of the list, and the Archived page's Restore buttons (debug API). */
+    private var archivedRow: View? = null
+    private val restoreViews = ArrayList<View>()
+
+    /** Restores waiting for the server (each item's Restore goes once). */
+    private val restoring = HashSet<String>()
+
+    /** Items whose last Restore failed: "Couldn't restore. Try again." under them, until the next try. */
+    private val restoreFailed = HashSet<String>()
+    private var archivedGeneration = 0
+
     /** The reports saved offline, above the server's list. */
     private val saved = SavedReportsSection(activity, palette, root) {
         if (!finished && openThread == null) render()
@@ -228,20 +247,24 @@ internal class MyFeedbackDialog(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val w = window ?: return
-        OverlayWindow.configure(w, hostAppearance)
-        try {
-            w.setTitle(context.getString(R.string.pintiv_my_feedback_title))
-        } catch (_: Throwable) {
+        safely("my feedback dialog create") {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            val w = window ?: return@safely
+            OverlayWindow.configure(w, hostAppearance)
+            try {
+                w.setTitle(context.getString(R.string.pintiv_my_feedback_title))
+            } catch (_: Throwable) {
+            }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        root.animateIn()
-        safely("saved reports start") { saved.start() }
-        load()
+        safely("my feedback dialog start") {
+            root.animateIn()
+            safely("saved reports start") { saved.start() }
+            load()
+        }
     }
 
     @Deprecated("Dialog back handling")
@@ -251,6 +274,7 @@ internal class MyFeedbackDialog(
             when {
                 saved.closeConfirm() -> Unit
                 openThread != null -> showList()
+                archivedOpen -> showList()
                 else -> closeByUser()
             }
         }
@@ -287,6 +311,7 @@ internal class MyFeedbackDialog(
 
     private fun load() {
         val gen = ++generation
+        loadArchived()
         showLoading()
         try {
             FeaturesEnvironment.client.myFeedback { answer ->
@@ -301,6 +326,22 @@ internal class MyFeedbackDialog(
             }
         } catch (_: Throwable) {
             showFailure()
+        }
+    }
+
+    /** Your archived list, for "Archived (n) ›" and its page. A failure shows no row (nothing archived, as far as it knows). */
+    private fun loadArchived() {
+        val gen = ++archivedGeneration
+        try {
+            FeaturesEnvironment.client.archivedFeedback { answer ->
+                if (finished || gen != archivedGeneration) return@archivedFeedback
+                archivedItems = (answer as? PinsAnswer.Ok)?.value.orEmpty()
+                when {
+                    archivedOpen -> showArchived()
+                    openThread == null && server == ServerState.LOADED -> render()
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -321,7 +362,7 @@ internal class MyFeedbackDialog(
                 isClickable = true
                 isFocusable = true
                 background = ripple(null, rounded(Color.BLACK, ctx.dpF(24f)), palette.ripple)
-                setOnClickListener { safely("my feedback back") { showList() } }
+                setOnClickListener { safely("my feedback header back") { showList() } }
             }, LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48)))
         }
         row.addView(TextView(ctx).apply {
@@ -337,7 +378,7 @@ internal class MyFeedbackDialog(
             isClickable = true
             isFocusable = true
             background = ripple(null, rounded(Color.BLACK, ctx.dpF(24f)), palette.ripple)
-            setOnClickListener { safely("my feedback close") { closeByUser() } }
+            setOnClickListener { safely("my feedback header close") { closeByUser() } }
         }, LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48)))
         return row
     }
@@ -370,6 +411,8 @@ internal class MyFeedbackDialog(
     private fun clearBody() {
         body.removeAllViews()
         itemViews.clear()
+        restoreViews.clear()
+        archivedRow = null
         saved.clearViews()
     }
 
@@ -404,11 +447,227 @@ internal class MyFeedbackDialog(
 
     private fun showList() {
         openThread = null
+        archivedOpen = false
         server = ServerState.LOADED
         render()
     }
 
     private fun addItems(withSaved: Boolean) {
+        addItemCards(withSaved)
+        addArchivedRow()
+    }
+
+    /** "Archived (n) ›" ends the list when anything is archived. */
+    private fun addArchivedRow() {
+        val n = archivedItems.size
+        if (n == 0) return
+        val ctx = context
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = ctx.dp(48)
+            setPadding(ctx.dp(16), 0, ctx.dp(12), 0)
+            background = ripple(rounded(palette.card, ctx.dpF(16f)), rounded(Color.BLACK, ctx.dpF(16f)), palette.ripple)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { safely("my feedback archived") { showArchived() } }
+        }
+        row.addView(TextView(ctx).apply {
+            text = ctx.getString(R.string.pintiv_my_feedback_archived_row, n)
+            style(Type.LABEL_LARGE, palette.onSurface)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(ImageView(ctx).apply {
+            setImageDrawable(IconDrawable(ctx, Icon.CHEVRON, 6f, palette.onSurfaceVariant).apply { isAutoMirrored = true })
+            scaleType = ImageView.ScaleType.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(ctx.dp(24), ctx.dp(24)))
+        archivedRow = row
+        body.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(12) })
+    }
+
+    /**
+     * The Archived page (Material's up arrow): "← Archived", the note with the plan's period, and each
+     * item with Archived and its date, "On your list until …" and Restore.
+     */
+    private fun showArchived() {
+        if (finished) return
+        openThread = null
+        archivedOpen = true
+        clearBody()
+        val ctx = context
+        body.addView(archivedHeader())
+        OwnActions.keptDays(archivedItems)?.let { days ->
+            body.addView(TextView(ctx).apply {
+                text = ctx.getString(R.string.pintiv_my_feedback_archived_note, days)
+                style(Type.BODY_SMALL, palette.onSurfaceVariant)
+                setPadding(ctx.dp(8), 0, ctx.dp(8), ctx.dp(4))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        if (archivedItems.isEmpty()) {
+            body.addView(message(R.string.pintiv_my_feedback_empty))
+            return
+        }
+        val now = System.currentTimeMillis()
+        for (item in archivedItems) {
+            body.addView(archivedCard(item, now), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = ctx.dp(8)
+            })
+        }
+    }
+
+    private fun archivedHeader(): View {
+        val ctx = context
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(ImageView(ctx).apply {
+            setImageDrawable(IconDrawable(ctx, Icon.ARROW_BACK, 16f, palette.onSurface).apply { isAutoMirrored = true })
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = ctx.getString(R.string.pintiv_my_feedback_back)
+            isClickable = true
+            isFocusable = true
+            background = ripple(null, rounded(Color.BLACK, ctx.dpF(24f)), palette.ripple)
+            setOnClickListener { safely("my feedback archived back") { showList() } }
+        }, LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48)))
+        row.addView(TextView(ctx).apply {
+            setText(R.string.pintiv_my_feedback_archived_title)
+            style(Type.TITLE_LARGE, palette.onSurface)
+            if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(ImageView(ctx).apply {
+            setImageDrawable(IconDrawable(ctx, Icon.CLOSE, 12f, palette.onSurface))
+            scaleType = ImageView.ScaleType.CENTER
+            contentDescription = ctx.getString(R.string.pintiv_my_feedback_close)
+            isClickable = true
+            isFocusable = true
+            background = ripple(null, rounded(Color.BLACK, ctx.dpF(24f)), palette.ripple)
+            setOnClickListener { safely("my feedback archived close") { closeByUser() } }
+        }, LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(48)))
+        return row
+    }
+
+    /** One archived item: the thumbnail, Archived and its date, the comment, "On your list until …" and Restore. */
+    private fun archivedCard(item: MyFeedbackEntry, now: Long): View {
+        val ctx = context
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(ctx.dp(12), ctx.dp(12), ctx.dp(12), ctx.dp(4))
+            background = rounded(palette.card, ctx.dpF(16f))
+        }
+        val url = item.thumbnailUrl
+        val img = ImageView(ctx).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(palette.rowBorder, ctx.dpF(8f))
+            clipToOutline = true
+            if (url != null) contentDescription = ctx.getString(R.string.pintiv_my_feedback_thumbnail) else importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        card.addView(img, LinearLayout.LayoutParams(ctx.dp(48), ctx.dp(84)).apply { marginEnd = ctx.dp(12) })
+        if (url != null) {
+            val cached = thumbs[url]
+            if (cached != null) img.setImageBitmap(cached) else loadThumbnail(url, img)
+        }
+        val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val top = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(chipView(ctx.getString(R.string.pintiv_my_feedback_archived_chip), palette.onSurfaceVariant))
+        item.archivedAtMillis?.let { at ->
+            top.addView(TextView(ctx).apply {
+                text = MyFeedbackDates.day(at, now)
+                style(Type.BODY_SMALL, palette.onSurfaceVariant)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = ctx.dp(8) })
+        }
+        col.addView(top)
+        col.addView(TextView(ctx).apply {
+            text = item.preview
+            style(Type.BODY_MEDIUM, palette.onSurface)
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(4) })
+        val actions = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        actions.addView(TextView(ctx).apply {
+            text = item.listUntilMillis?.let { ctx.getString(R.string.pintiv_my_feedback_list_until, MyFeedbackDates.day(it, now)) } ?: ""
+            style(Type.BODY_SMALL, palette.onSurfaceVariant)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val restore = TextView(ctx).apply {
+            setText(R.string.pintiv_my_feedback_restore)
+            style(Type.LABEL_LARGE, palette.accent)
+            gravity = Gravity.CENTER
+            minHeight = ctx.dp(48)
+            minWidth = ctx.dp(48)
+            setPadding(ctx.dp(12), 0, ctx.dp(12), 0)
+            isClickable = true
+            isFocusable = true
+            isEnabled = item.id !in restoring
+            alpha = if (isEnabled) 1f else 0.5f
+            contentDescription = ctx.getString(R.string.pintiv_my_feedback_restore_description)
+            background = ripple(null, rounded(Color.BLACK, ctx.dpF(20f)), palette.ripple)
+            setOnClickListener { safely("my feedback restore") { restore(item) } }
+        }
+        restoreViews.add(restore)
+        actions.addView(restore)
+        col.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (item.id in restoreFailed) {
+            col.addView(TextView(ctx).apply {
+                setText(R.string.pintiv_restore_failed)
+                style(Type.BODY_SMALL, deleteRed(palette.card))
+                // Announced once when it fails (announceRestoreFailed), not again on each redraw of the list.
+                tag = "restoreFailed"
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(8) })
+        }
+        card.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        return card
+    }
+
+    /** Restore: back in My feedback (and on your pins). The item leaves the archived list once the server took it. */
+    private fun restore(item: MyFeedbackEntry) {
+        if (finished || !restoring.add(item.id)) return
+        restoreFailed.remove(item.id)
+        if (archivedOpen) showArchived()
+        val gen = generation
+        try {
+            FeaturesEnvironment.upvoter().archive(item.id, false, OwnActions.FROM_MY_FEEDBACK) { answer ->
+                restoring.remove(item.id)
+                if (finished || gen != generation) return@archive
+                if (answer is PinsAnswer.Ok) {
+                    emitWith(PintivEvent.FEEDBACK_RESTORED, dev.pintiv.feedback.PintivEventProperties(from = OwnActions.FROM_MY_FEEDBACK))
+                    archivedItems = OwnActions.afterRestore(archivedItems, item.id)
+                    // My feedback is asked again in the background, so the item is back in the list there.
+                    reloadQuietly()
+                } else {
+                    // Any failure, or no connection: the item stays, with the line under it.
+                    restoreFailed.add(item.id)
+                    announceRestoreFailed()
+                }
+                if (archivedOpen) showArchived()
+            }
+        } catch (_: Throwable) {
+            restoring.remove(item.id)
+            restoreFailed.add(item.id)
+            announceRestoreFailed()
+            if (archivedOpen) showArchived()
+        }
+    }
+
+    private fun announceRestoreFailed() {
+        safely("my feedback restore failed a11y") { body.announceForAccessibility(context.getString(R.string.pintiv_restore_failed)) }
+    }
+
+    /** The list again, without the spinner (after a Restore). */
+    private fun reloadQuietly() {
+        val gen = generation
+        try {
+            FeaturesEnvironment.client.myFeedback { answer ->
+                if (finished || gen != generation) return@myFeedback
+                if (answer is PinsAnswer.Ok) {
+                    items = answer.value
+                    if (!archivedOpen && openThread == null) render()
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun addItemCards(withSaved: Boolean) {
         if (items.isEmpty() && withSaved) return
         if (items.isEmpty()) {
             body.addView(TextView(context).apply {
@@ -639,13 +898,23 @@ internal class MyFeedbackDialog(
 
     // ---- Debug API ----
 
+    /** Whether the Archived page shows, and its items (debug API). */
+    val isArchivedOpen: Boolean get() = !finished && archivedOpen
+    val archivedCount: Int get() = archivedItems.size
+
+    /** "Couldn't restore. Try again." under the archived items now (debug API). */
+    val restoreFailuresShown: Int get() = if (finished || !archivedOpen) 0 else restoreFailed.count { id -> archivedItems.any { it.id == id } }
+
+    /** The list's items now (debug API). */
+    val itemCount: Int get() = items.size
+
     /** The saved-report cards on screen now; 0 on a thread or once closed. */
     val savedCardsShown: Int get() = if (finished || openThread != null) 0 else saved.cardsShown
 
     /** "Waiting to send · N" as shown, or null when no saved report shows. */
     val savedHeaderText: String? get() = if (finished || openThread != null) null else saved.headerText
 
-    /** Whether "Discard this report?" shows. */
+    /** Whether "Discard this feedback?" shows. */
     val isSavedDiscardAsking: Boolean get() = !finished && saved.isConfirmShowing
 
     /** The on-screen center of the first (newest) saved card's Discard, or null. */
@@ -665,6 +934,9 @@ internal class MyFeedbackDialog(
             name.startsWith("myFeedbackSavedDiscard") ->
                 name.removePrefix("myFeedbackSavedDiscard").toIntOrNull()?.let { saved.discardButton(it) }?.takeIf { openThread == null }
             name.startsWith("myFeedbackItem") -> name.removePrefix("myFeedbackItem").toIntOrNull()?.let { itemViews.getOrNull(it) }
+            name == "myFeedbackArchived" -> archivedRow
+            name == "myFeedbackArchivedBack" -> (body.getChildAt(0) as? ViewGroup)?.getChildAt(0)?.takeIf { archivedOpen }
+            name.startsWith("myFeedbackRestore") -> name.removePrefix("myFeedbackRestore").toIntOrNull()?.let { restoreViews.getOrNull(it) }
             else -> null
         } ?: return null
         if (!v.isShown || v.width == 0) return null

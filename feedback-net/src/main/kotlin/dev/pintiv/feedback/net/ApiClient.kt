@@ -30,19 +30,35 @@ internal class Credentials(
 /**
  * Builds the API's requests, exactly as the API's OpenAPI contract specifies them, and reads its answers. Pure: no I/O.
  */
-internal class ApiClient(private val baseUrl: String, private val build: SdkBuild = SdkBuild.STORE) {
+@OptIn(PintivInternalApi::class)
+internal class ApiClient(
+    private val baseUrl: String,
+    private val build: SdkBuild = SdkBuild.STORE,
+    /** The wrapper this app runs under, read for each request (it may be set after the client is made). */
+    private val wrapper: () -> PintivWrapper? = { PintivWrapper.current },
+) {
 
     /**
      * `GET /v1/sdk/config`, with the install status headers the spec defines for the native SDKs (`getSdkConfig`'s
      * `X-Pintiv-Platform`, `X-Pintiv-Sdk-Version` and `X-Pintiv-App-Id`), on this request only. [appId] is the host app's
      * application ID, left out when it doesn't fit the spec's format. Nothing about the device or the user.
      */
-    fun config(c: Credentials, appId: String? = null, hints: ConfigHints? = null): HttpRequest {
+    fun config(c: Credentials, appId: String? = null, hints: ConfigHints? = null, app: AppBuild? = null): HttpRequest {
         val headers = common(c).toMutableMap()
         headers["Accept"] = JSON
-        headers[HEADER_PLATFORM] = PLATFORM
-        headers[HEADER_SDK_VERSION] = SDK_VERSION
+        installHeaders(headers)
         validAppId(appId)?.let { headers[HEADER_APP_ID] = it }
+        // App Review: the build's version and number, so the server can answer whether this tester build saves its
+        // screens (`reviewBuild.capture`). Both or neither (each must fit the spec's format).
+        app?.let {
+            headers[HEADER_APP_VERSION] = it.version
+            headers[HEADER_APP_BUILD] = it.buildNumber
+        }
+        // "Is this fixed for you?": the server finds the caller's due ask by the identity token or the
+        // session, as the feedback routes do, and by the app's version (above). The identity token also lets the
+        // answer say whether the person's update emails are covered by the app (`updates`). Only when there are any.
+        c.identityToken?.let { headers["Authorization"] = "Bearer $it" }
+        c.sessionToken?.let { headers["X-Pintiv-Session"] = it }
         // An open from a named Send feedback button: its name, and the screen it was on (only with a valid name).
         hints?.placement?.takeIf { ButtonsParser.isValidPlacement(it) }?.let { placement ->
             headers[HEADER_PLACEMENT] = placement
@@ -59,8 +75,7 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
     fun sdkEvents(c: Credentials, body: ByteArray, appId: String? = null): HttpRequest {
         val headers = common(c).toMutableMap()
         headers["Accept"] = JSON
-        headers[HEADER_PLATFORM] = PLATFORM
-        headers[HEADER_SDK_VERSION] = SDK_VERSION
+        installHeaders(headers)
         validAppId(appId)?.let { headers[HEADER_APP_ID] = it }
         return HttpRequest(
             "POST", "$baseUrl/v1/sdk/events", headers, body, "application/json; charset=utf-8",
@@ -68,11 +83,30 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
         )
     }
 
+    /**
+     * `POST /v1/sdk/stuck-signals`: one day's Where users may get stuck counts ([body], an `SdkStuckSignalBatch`), with
+     * the usage events' headers. A 10-second bound: past it the batch is dropped (it may have been stored).
+     */
+    fun stuckSignals(c: Credentials, body: ByteArray, appId: String? = null): HttpRequest {
+        val headers = common(c).toMutableMap()
+        headers["Accept"] = JSON
+        // The usage events' install headers, the wrapper's under a wrapper.
+        installHeaders(headers)
+        validAppId(appId)?.let { headers[HEADER_APP_ID] = it }
+        return HttpRequest(
+            "POST", "$baseUrl/v1/sdk/stuck-signals", headers, body, "application/json; charset=utf-8",
+            timeoutMillis = STUCK_TIMEOUT_MILLIS,
+            // At most once: a batch has no ID, so the platform's stack must never resend it on its own.
+            noResend = true,
+        )
+    }
+
     fun submission(c: Credentials, idempotencyKey: String, content: DraftContent, device: DeviceInfo, boundary: String = newBoundary()): HttpRequest =
         submission(c, idempotencyKey, submissionMeta(content, device), content.screenshot?.jpeg, boundary, content.images)
 
     /** The submission's `meta` part, as sent: a saved report resends exactly these bytes. */
-    fun submissionMeta(content: DraftContent, device: DeviceInfo): ByteArray = meta(content, device).toString().toByteArray(Charsets.UTF_8)
+    fun submissionMeta(content: DraftContent, device: DeviceInfo): ByteArray =
+        meta(content, device, wrapper()).toString().toByteArray(Charsets.UTF_8)
 
     /**
      * `POST /v1/submissions` with [meta] as given and the masked [jpeg] (none: text only), and up to
@@ -171,15 +205,117 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
     fun reaction(c: Credentials, id: String, key: ReactionKey, on: Boolean): HttpRequest =
         HttpRequest(if (on) "PUT" else "DELETE", feedbackUrl(id, "reactions/${key.wire}"), sdkHeaders(c))
 
+    /**
+     * `PUT`/`DELETE` any one [emoji] (percent-encoded) on the feedback [id] ([replyId] null) or one of its replies, with
+     * `from` on an added one. Null for a bad ID or emoji.
+     */
+    fun emojiReaction(c: Credentials, id: String, replyId: String?, emoji: String, on: Boolean, from: String?): HttpRequest? =
+        ReviewPinsRequests.reaction(baseUrl, sdkHeaders(c), id, replyId, emoji, on, null, from)
+
+    /**
+     * `POST /v1/sdk/fix-asks/{id}/shown`, no body: the ask was put in front of the person. The answer's
+     * headers: the SDK routes' and the app's version. Null when [askId] isn't a UUID.
+     */
+    fun fixAskShown(c: Credentials, askId: String, appVersion: String?): HttpRequest? {
+        val url = FixAskRequests.shownUrl(baseUrl, askId) ?: return null
+        return HttpRequest("POST", url, fixAskHeaders(c, appVersion))
+    }
+
+    /**
+     * `POST /v1/sdk/fix-asks/{id}/answer`: JSON `{answer, text?}`, or, for a still-happening answer
+     * with the masked screen [jpeg], `multipart/form-data` (`answer`, `text`, `image`). The text and the image go with
+     * `still_happening` only. Null when [askId] isn't a UUID. The body is never logged.
+     */
+    fun fixAskAnswer(
+        c: Credentials,
+        askId: String,
+        answer: FixAnswer,
+        text: String?,
+        jpeg: ByteArray?,
+        appVersion: String?,
+        boundary: String = newBoundary(),
+    ): HttpRequest? {
+        val url = FixAskRequests.answerUrl(baseUrl, askId) ?: return null
+        val headers = fixAskHeaders(c, appVersion)
+        val image = FixAskRequests.image(answer, jpeg)
+        return if (image != null) {
+            HttpRequest("POST", url, headers, FixAskRequests.multipart(text, image, boundary), "multipart/form-data; boundary=$boundary")
+        } else {
+            HttpRequest("POST", url, headers, FixAskRequests.json(answer, text), "application/json; charset=utf-8")
+        }
+    }
+
+    /** The fix-ask routes' headers: the SDK routes' (identity token and session), and `X-Pintiv-App-Version` when valid. */
+    /**
+     * The ask's thumbnail (`GET /v1/sdk/fix-asks/{id}/thumbnail?token=…`): [url] as the config gave it,
+     * only on this API's own server and only this ask's own route; else null. With no credentials: no project key,
+     * install ID, identity token or session (the signed link needs none), only `Accept` and pintiv's `User-Agent` (which
+     * replaces the platform's, which names the device). Never from or into a cache, no redirect (the transport's
+     * rules), at most [MAX_THUMBNAIL_BYTES].
+     */
+    fun fixAskThumbnail(askId: String, url: String): HttpRequest? {
+        if (!PinsParser.isUuid(askId) || !FeedbackParser.isApiUrl(url, baseUrl)) return null
+        if (!FixAskParser.isOwnThumbnailLink(url, askId)) return null
+        val headers = mapOf(
+            "Accept" to "image/jpeg, image/png, image/webp",
+            "User-Agent" to userAgent(wrapper()),
+        )
+        return HttpRequest("GET", url, headers, maxResponseBytes = MAX_THUMBNAIL_BYTES, timeoutMillis = FIX_ASK_THUMBNAIL_TIMEOUT_MILLIS)
+    }
+
+    private fun fixAskHeaders(c: Credentials, appVersion: String?): Map<String, String> {
+        val headers = sdkHeaders(c).toMutableMap()
+        appVersion?.takeIf { AppBuild.isValid(it) }?.let { headers[HEADER_APP_VERSION] = it }
+        return headers
+    }
+
+    /** `GET /v1/sdk/review-build/pins` (App Review): the team's review pins on [screen] of the build [app]. */
+    fun reviewPins(c: Credentials, screen: String, app: AppBuild): HttpRequest? = ReviewPinsRequests.pins(baseUrl, sdkHeaders(c), screen, app)
+
+    /** `POST /v1/sdk/feedback/{id}/replies` on a review pin, with the build's headers. */
+    fun reviewPinReply(c: Credentials, pinId: String, text: String, app: AppBuild): HttpRequest? =
+        ReviewPinsRequests.reply(baseUrl, sdkHeaders(c), pinId, text, app)
+
+    /** `PUT`/`DELETE` a reaction on a review pin or one of its replies, with the build's headers. */
+    fun reviewPinReaction(c: Credentials, pinId: String, replyId: String?, emoji: String, on: Boolean, app: AppBuild): HttpRequest? =
+        ReviewPinsRequests.reaction(baseUrl, sdkHeaders(c), pinId, replyId, emoji, on, app)
+
     /** `POST /v1/sdk/similar` with `{screen, text}`; null when either is empty. The body is never logged. */
     fun similar(c: Credentials, screen: String?, text: String?): HttpRequest? {
         val body = FeedbackParser.similarBody(screen, text) ?: return null
         return HttpRequest("POST", "$baseUrl/v1/sdk/similar", sdkHeaders(c), body.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8")
     }
 
-    /** `GET /v1/sdk/me/feedback`: up to 100 items (with thumbnail links), up to [MAX_MY_FEEDBACK_RESPONSE_BYTES]. */
-    fun myFeedback(c: Credentials): HttpRequest =
-        HttpRequest("GET", "$baseUrl/v1/sdk/me/feedback", sdkHeaders(c), maxResponseBytes = MAX_MY_FEEDBACK_RESPONSE_BYTES)
+    /**
+     * `GET /v1/sdk/me/feedback`: up to 100 items (with thumbnail links), up to [MAX_MY_FEEDBACK_RESPONSE_BYTES]. With
+     * [archived], `?archived=true`: only what the caller archived, with `archivedAt` and `listUntil`.
+     */
+    fun myFeedback(c: Credentials, archived: Boolean = false): HttpRequest = HttpRequest(
+        "GET", "$baseUrl/v1/sdk/me/feedback" + if (archived) "?archived=true" else "", sdkHeaders(c),
+        maxResponseBytes = MAX_MY_FEEDBACK_RESPONSE_BYTES,
+    )
+
+    /**
+     * `POST` (archive, [on]) or `DELETE` (restore) `/v1/sdk/me/feedback/{id}/archive?from=…`, no body:
+     * the caller's own feedback, hidden for them only. [from] is `menu`, `toast` or `my_feedback` (anything else isn't sent).
+     */
+    fun archive(c: Credentials, id: String, on: Boolean, from: String?): HttpRequest {
+        require(PinsParser.isUuid(id)) { "not a feedback ID" }
+        val q = from?.takeIf { it in ARCHIVE_FROM }?.let { "?from=$it" } ?: ""
+        return HttpRequest(if (on) "POST" else "DELETE", "$baseUrl/v1/sdk/me/feedback/${id.lowercase(java.util.Locale.ROOT)}/archive$q", sdkHeaders(c))
+    }
+
+    /** `DELETE /v1/sdk/feedback/{id}`: the caller's own feedback, for everyone (the web SDK's `deleteFeedback`). */
+    fun deleteFeedback(c: Credentials, id: String): HttpRequest {
+        require(PinsParser.isUuid(id)) { "not a feedback ID" }
+        return HttpRequest("DELETE", "$baseUrl/v1/sdk/feedback/${id.lowercase(java.util.Locale.ROOT)}", sdkHeaders(c))
+    }
+
+    /** `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the caller's own reply (the web SDK's `deleteReply`). */
+    fun deleteReply(c: Credentials, id: String, replyId: String): HttpRequest {
+        require(PinsParser.isUuid(replyId)) { "not a reply ID" }
+        return HttpRequest("DELETE", feedbackUrl(id, "replies/${replyId.lowercase(java.util.Locale.ROOT)}"), sdkHeaders(c))
+    }
 
     /** `POST /v1/sdk/me/feedback/{id}/seen`, no body. */
     fun seen(c: Credentials, id: String): HttpRequest {
@@ -222,16 +358,51 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
         return headers
     }
 
+    /** App Review's two capture routes' headers: the common ones, JSON, and the identity token when there is one. */
+    private fun reviewHeaders(c: Credentials): Map<String, String> {
+        val headers = common(c).toMutableMap()
+        headers["Accept"] = JSON
+        c.identityToken?.let { headers["Authorization"] = "Bearer $it" }
+        return headers
+    }
+
+    /** `POST /v1/sdk/review-build/screens` (App Review): [jpeg] null asks first whether the build has the screen. */
+    fun reviewBuildScreen(c: Credentials, ref: BuildReviewRef, screenKey: String, jpeg: ByteArray?, boundary: String = newBoundary()): HttpRequest? =
+        BuildReviewRequests.screen(baseUrl, reviewHeaders(c), ref, screenKey, jpeg, boundary)
+
+    /** `POST /v1/sdk/review-build/taps` (App Review): up to 20 taps from [fromScreenKey]. */
+    fun reviewBuildTaps(c: Credentials, ref: BuildReviewRef, fromScreenKey: String, taps: List<BuildReviewTap>): HttpRequest? =
+        BuildReviewRequests.taps(baseUrl, reviewHeaders(c), ref, fromScreenKey, taps)
+
     private fun jsonPost(c: Credentials, path: String, body: JSONObject): HttpRequest = HttpRequest(
         "POST", "$baseUrl$path", common(c) + ("Accept" to JSON), body.toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8",
     )
+
+    /**
+     * The install report's headers (the config, the events and the stuck-signal batches only): this SDK and its version,
+     * or, under a wrapper ([PintivWrapper.current]), the wrapper's key and version, with this SDK's own version and its
+     * OS (the spec's "Wrappers"). A native app sends exactly what it sent before.
+     */
+    private fun installHeaders(headers: MutableMap<String, String>) {
+        val wrapper = wrapper()
+        if (wrapper == null) {
+            headers[HEADER_PLATFORM] = PLATFORM
+            headers[HEADER_SDK_VERSION] = SDK_VERSION
+        } else {
+            headers[HEADER_PLATFORM] = wrapper.platform
+            headers[HEADER_SDK_VERSION] = wrapper.version
+            headers[HEADER_NATIVE_SDK_VERSION] = SDK_VERSION
+            headers[HEADER_OS] = PintivWrapper.OS
+        }
+    }
 
     private fun common(c: Credentials): Map<String, String> = mapOf(
         "X-Project-Key" to c.projectKey,
         "X-Install-Id" to c.installId,
         // On every request (the server reads it as the platform and version when the config's own headers are
-        // missing). This replaces the platform's default User-Agent, which names the device.
-        "User-Agent" to "pintiv-android/$SDK_VERSION",
+        // missing). This replaces the platform's default User-Agent, which names the device. Under a wrapper it names
+        // the wrapper first (`pintiv-kmp/0.1.0 pintiv-android/0.5.0`).
+        "User-Agent" to userAgent(wrapper()),
         // What kind of build is calling (debug, internal or store): the server's tester check, on every request.
         HEADER_BUILD to build.wireName,
     )
@@ -239,19 +410,34 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
     companion object {
         const val JSON: String = "application/json"
 
+        /** Where users may get stuck's request bound (connect and read, each). */
+        const val STUCK_TIMEOUT_MILLIS: Int = 10_000
+
+        /** The archive routes' `from` (the spec's `SdkArchiveFrom`; `toast`: Undo on the snackbar). */
+        val ARCHIVE_FROM: Set<String> = setOf("menu", "toast", "my_feedback")
+
         /**
          * The SDK's version, sent as `meta.sdkVersion`, in the User-Agent and as the config's `X-Pintiv-Sdk-Version`.
          * Matches `pintiv.version` in gradle.properties: the version every module is published at.
          */
-        const val SDK_VERSION: String = "0.4.0"
+        const val SDK_VERSION: String = "0.5.0"
 
         /** This SDK, as `meta.platform` and the config's `X-Pintiv-Platform` name it. */
         const val PLATFORM: String = "android"
 
         const val HEADER_PLATFORM: String = "X-Pintiv-Platform"
         const val HEADER_SDK_VERSION: String = "X-Pintiv-Sdk-Version"
+
+        /** A wrapper's only: this SDK's own version, and its OS (the spec's `SdkNativeVersion` and `SdkOs`). */
+        const val HEADER_NATIVE_SDK_VERSION: String = "X-Pintiv-Native-Sdk-Version"
+        const val HEADER_OS: String = "X-Pintiv-Os"
+
+        /** The `User-Agent`: `pintiv-android/<version>`, or the wrapper's product first. */
+        fun userAgent(wrapper: PintivWrapper?): String = wrapper?.userAgent(SDK_VERSION) ?: "pintiv-android/$SDK_VERSION"
         const val HEADER_APP_ID: String = "X-Pintiv-App-Id"
         const val HEADER_BUILD: String = "X-Pintiv-Build"
+        const val HEADER_APP_VERSION: String = "X-Pintiv-App-Version"
+        const val HEADER_APP_BUILD: String = "X-Pintiv-App-Build"
         const val HEADER_PLACEMENT: String = "X-Pintiv-Placement"
         const val HEADER_SCREEN: String = "X-Pintiv-Screen"
 
@@ -303,6 +489,9 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
         /** A My feedback thumbnail's cap (a JPEG at most 320 pixels wide). */
         const val MAX_THUMBNAIL_BYTES: Int = 256 * 1024
 
+        /** The ask's thumbnail's connect and read bounds, each (it shares the answers' thread: it never holds one up long). */
+        const val FIX_ASK_THUMBNAIL_TIMEOUT_MILLIS: Int = 10_000
+
         /**
          * The thread answer's cap: a comment and 200 replies of up to 5,000 code points each, at up to 4 bytes each in
          * UTF-8 (about 4 MB), with room for the JSON around them.
@@ -339,7 +528,7 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
         private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
         /** The `meta` part, as `SubmissionMeta`: every value clipped or dropped to fit the spec's limits. */
-        fun meta(content: DraftContent, device: DeviceInfo): JSONObject {
+        fun meta(content: DraftContent, device: DeviceInfo, wrapper: PintivWrapper? = null): JSONObject {
             val meta = JSONObject()
             meta.put("comment", content.comment)
             meta.put("type", content.type?.wireName ?: JSONObject.NULL)
@@ -349,7 +538,8 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
             meta.put("platform", PLATFORM)
             meta.put("osVersion", clip(device.osVersion.ifEmpty { "unknown" }, 64))
             meta.put("deviceModel", clip(device.deviceModel.ifEmpty { "unknown" }, 128))
-            meta.put("sdkVersion", SDK_VERSION)
+            // Under a wrapper, the wrapper's version (the spec's `SubmissionMeta`); `platform` stays the OS.
+            meta.put("sdkVersion", wrapper?.version ?: SDK_VERSION)
             meta.put("locale", device.locale.takeIf { LOCALE.matches(it) && it.length in 2..35 } ?: "und")
             content.contactEmail?.trim()?.takeIf { isPlausibleEmail(it) }?.let { meta.put("contactEmail", it) }
             // The person's choice about update emails, when they made one (signing in for updates is a yes).
@@ -392,6 +582,9 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
                         )
                         .put("keyboardVisible", shot.keyboardVisible),
                 )
+                // The level the screenshot was masked at: product analytics only, never stored. Only a value the API
+                // knows (it answers 400 to any other).
+                shot.screenshotHiding?.takeIf { it in ScreenshotHidingValue.ALL }?.let { meta.put("screenshotHiding", it) }
             }
             return meta
         }
@@ -466,7 +659,7 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
                 .distinct()
             SdkConfig(
                 enabled = o.getBoolean("enabled"),
-                accentColor = branding.nullableString("accentColor")?.takeIf { Regex("^#[0-9A-Fa-f]{6}$").matches(it) },
+                accentColor = BrandingThemeValue.color(branding.opt("accentColor")),
                 logoUrl = branding.nullableString("logoUrl")?.takeIf { it.startsWith("https://") && it.length <= 2048 },
                 excludedScreenIds = o.getJSONArray("excludedScreenIds").strings().filter { it.length in 1..200 }.take(500).toSet(),
                 uploadMaxBytes = upload.getLong("maxBytes"),
@@ -486,9 +679,52 @@ internal class ApiClient(private val baseUrl: String, private val build: SdkBuil
                 tour = TourParser.fromConfig(o),
                 // Tolerant on its own: absent or not valid is null, and `entry` decides as before.
                 buttons = ButtonsParser.fromConfig(o),
+                // Screenshot privacy: absent or unknown is `standard`, never a failed config.
+                screenshotHiding = ScreenshotHidingValue.parse(o.opt("screenshotHiding")),
+                // Appearance and branding: each field falls back on its own (`auto`, or no color: pintiv's blue).
+                theme = BrandingThemeValue.parse(branding.opt("theme")),
+                accentColorDark = BrandingThemeValue.color(branding.opt("accentColorDark")),
+                // Where users may get stuck: only a JSON `true` turns it on.
+                stuckSignals = o.opt("stuckSignals") == true,
+                // App Review: tolerant on its own (absent or not valid is capture off, never a failed config).
+                reviewBuild = BuildReviewConfig.fromConfig(o),
+                // Sample feedback: each tolerant on its own (absent or not valid: no name, and no samples).
+                appName = (o.opt("appName") as? String)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 },
+                sandboxSamples = o.opt("sandboxSamples") == true,
+                // "Is this fixed for you?": tolerant on its own (absent or not valid is no ask, never a failed config).
+                fixAsk = FixAskParser.fromConfig(o),
             )
         } catch (_: Throwable) {
             null
+        }
+
+        /**
+         * Reads the config's `updates` (`SdkAppUpdates`): the email the app's identity sends update emails to, or null
+         * when it's absent or anything else (another `via`, an email that isn't 3 to 320 code points with an `@`, or
+         * one with spaces or control characters). Never logged.
+         */
+        fun parseAppUpdatesEmail(body: ByteArray): String? = try {
+            appUpdatesEmail(JSONObject(String(body, Charsets.UTF_8)).opt("updates"))
+        } catch (_: Throwable) {
+            null
+        }
+
+        fun appUpdatesEmail(v: Any?): String? {
+            val o = v as? JSONObject ?: return null
+            if (o.opt("via") != "app") return null
+            val email = o.opt("email") as? String ?: return null
+            if (codePoints(email) !in 3..320 || email.indexOf('@') < 0) return null
+            var i = 0
+            while (i < email.length) {
+                val cp = email.codePointAt(i)
+                if (Character.isWhitespace(cp) || Character.isSpaceChar(cp) || Character.isISOControl(cp) ||
+                    Character.getType(cp) == Character.FORMAT.toInt()
+                ) {
+                    return null
+                }
+                i += Character.charCount(cp)
+            }
+            return email
         }
 
         fun parseSubmissionId(body: ByteArray): String? = try {

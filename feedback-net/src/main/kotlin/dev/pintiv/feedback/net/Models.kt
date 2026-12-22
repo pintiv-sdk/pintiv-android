@@ -146,7 +146,7 @@ public enum class SignInMethod(public val wireName: String) {
 public class SdkConfig internal constructor(
     /** False: the remote off switch. The SDK hides its entry points and sends nothing. */
     public val enabled: Boolean,
-    /** `#RRGGBB`, or null for the SDK's default. */
+    /** `branding.accentColor`: the light theme's accent, `#RRGGBB`, or null for the SDK's default (pintiv's blue). */
     public val accentColor: String?,
     /** An HTTPS URL, or null. */
     public val logoUrl: String?,
@@ -179,7 +179,81 @@ public class SdkConfig internal constructor(
      * [entry] decides then.
      */
     public val buttons: SdkButtons? = null,
+    /**
+     * Screenshot privacy (`screenshotHiding`, App settings › Privacy): `standard`, `secure_fields_only` or `none`, as
+     * [ScreenshotHidingValue] reads it; `standard` when absent or unknown.
+     */
+    public val screenshotHiding: String = ScreenshotHidingValue.STANDARD,
+    /**
+     * `branding.theme`: [BrandingThemeValue.LIGHT] or [BrandingThemeValue.DARK] forces pintiv's own UI into that
+     * mode; [BrandingThemeValue.AUTO] (also an absent or unknown value) follows the app.
+     */
+    public val theme: String = BrandingThemeValue.AUTO,
+    /**
+     * `branding.accentColorDark`: the dark theme's accent, `#RRGGBB`, or null for the SDK's default (pintiv's
+     * blue). Never falls back on [accentColor]: the spec gives each theme its own.
+     */
+    public val accentColorDark: String? = null,
+    /**
+     * `stuckSignals`: whether the SDK counts and sends Where users may get stuck. False when absent
+     * or not a boolean: an answer without it turns counting off.
+     */
+    public val stuckSignals: Boolean = false,
+    /**
+     * App Review (`reviewBuild`, optional): whether this tester build saves its screens, and the server's caps.
+     * [BuildReviewConfig.OFF] when absent or not valid.
+     */
+    public val reviewBuild: BuildReviewConfig = BuildReviewConfig.OFF,
+    /**
+     * `appName`: the app's name as the team gave it in pintiv (1 to 200 characters), or null. Sample feedback's replies
+     * are signed with it.
+     */
+    public val appName: String? = null,
+    /**
+     * `sandboxSamples`: pin mode shows Sample feedback (a sandbox key, feedback on, and no test feedback yet). False
+     * when absent. The SDK also checks the key itself: a key that isn't a sandbox key never shows them.
+     */
+    public val sandboxSamples: Boolean = false,
+    /**
+     * `fixAsk`: "Is this fixed for you?" for one of the caller's own reports, due now; null when none
+     * is (absent, or not valid).
+     */
+    public val fixAsk: SdkFixAsk? = null,
 )
+
+/** The API's `BrandingTheme` values (`GET /v1/sdk/config`'s `branding.theme`). */
+@PintivInternalApi
+public object BrandingThemeValue {
+    public const val LIGHT: String = "light"
+    public const val DARK: String = "dark"
+    public const val AUTO: String = "auto"
+
+    /** [LIGHT] or [DARK] as sent; [AUTO] for anything else (missing, null, another type or case). */
+    @JvmStatic
+    public fun parse(value: Any?): String = if (value == LIGHT || value == DARK) value as String else AUTO
+
+    /** A `#RRGGBB` color as sent; null for anything else (missing, null, another type or shape). */
+    @JvmStatic
+    public fun color(value: Any?): String? = (value as? String)?.takeIf { HEX.matches(it) }
+
+    private val HEX = Regex("^#[0-9A-Fa-f]{6}$")
+}
+
+/**
+ * The API's `ScreenshotHiding` values: `GET /v1/sdk/config`'s `screenshotHiding`, and `meta.screenshotHiding` on a
+ * submission (counted in pintiv's product analytics as `submission_received.screenshot_hiding`, never stored).
+ */
+@PintivInternalApi
+public object ScreenshotHidingValue {
+    public const val STANDARD: String = "standard"
+    public const val SECURE_FIELDS_ONLY: String = "secure_fields_only"
+    public const val NONE: String = "none"
+    public val ALL: List<String> = listOf(STANDARD, SECURE_FIELDS_ONLY, NONE)
+
+    /** The value as sent when it is one of [ALL]; [STANDARD] for anything else (missing, null, another type or case). */
+    @JvmStatic
+    public fun parse(value: Any?): String = if (value is String && value in ALL) value else STANDARD
+}
 
 /** The kind of feedback the user picked. */
 @PintivInternalApi

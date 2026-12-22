@@ -10,7 +10,7 @@ import javax.crypto.SecretKey
 
 /**
  * Offline: the outbox's hashing key, an HMAC-SHA256 key made in the Android Keystore (it never leaves it), one per
- * install, deleted by `reset()`.
+ * install. `reset()` keeps it: the reports saved before a reset are still matched with it.
  */
 internal class KeystoreOutboxKey(private val alias: String = ALIAS) : OutboxKeySource {
     override fun key(create: Boolean): SecretKey? {
@@ -64,7 +64,9 @@ public class PintivDebugOutbox(context: Context, private val send: (key: String,
         KeystoreOutboxKey("dev.pintiv.outbox.debug"),
         System::currentTimeMillis,
     )
-    private val user = OutboxUser("debug", "debug|fake", "debug-install", null, null, null)
+    /** Its installation ID: a new one at each `Pintiv.reset()` ([separate]), as the network's. */
+    @Volatile
+    private var user = OutboxUser("debug", "debug|fake", "debug-install", null, null, null)
     /** The images each delivered report carried, in order of delivery (the device tests check them). */
     private val delivered = java.util.Collections.synchronizedList(ArrayList<Int>())
 
@@ -126,6 +128,20 @@ public class PintivDebugOutbox(context: Context, private val send: (key: String,
         }
     }
 
+    /**
+     * The person deleted their just-sent report ([idempotencyKey]), as [PintivNetwork.withdrawSubmission] does for the
+     * network's outbox: never kept nor sent again, after a relaunch too. Any thread; returns at once, never throws.
+     */
+    public fun withdraw(idempotencyKey: String) {
+        if (!enabled) return
+        try {
+            outbox.markWithdrawn(idempotencyKey)
+            NetExecutor.execute { outbox.withdraw(idempotencyKey) }
+        } catch (t: Throwable) {
+            NetLog.d("outbox: withdraw failed (${t.javaClass.simpleName})")
+        }
+    }
+
     /** How many images each report delivered so far carried, oldest first. */
     public val deliveredImageCounts: List<Int> get() = synchronized(delivered) { ArrayList(delivered) }
 
@@ -139,10 +155,18 @@ public class PintivDebugOutbox(context: Context, private val send: (key: String,
     /** Whether anything waits (lists the folder only). Worker thread. */
     public fun hasWaiting(): Boolean = enabled && outbox.hasWaiting()
 
-    /** Deletes everything (`Pintiv.reset()`, and the samples' clean start). */
+    /**
+     * `Pintiv.reset()`: a new installation ID, as the network's. Nothing is deleted: the reports saved before are never
+     * listed again (they were saved under the ID before) and still send, with their own.
+     */
+    public fun separate() {
+        user = OutboxUser("debug", "debug|fake", "debug-install-" + java.util.UUID.randomUUID().toString(), null, null, null)
+    }
+
+    /** Deletes everything (the samples' clean start). */
     public fun clear() {
         val e = outbox.markDropped(forgetKey = true)
-        NetExecutor.execute { outbox.removeDropped(OutboxExpiry.SIGN_OUT, e) }
+        NetExecutor.execute { outbox.removeDropped(null, e) }
     }
 }
 

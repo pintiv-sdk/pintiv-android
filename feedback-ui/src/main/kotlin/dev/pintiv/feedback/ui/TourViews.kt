@@ -65,8 +65,12 @@ internal object TourBubbleSpec {
         else -> 300
     }
 
-    /** The action's color on a bubble of [bubble]'s color. */
-    fun buttonColor(bubble: Int): Int {
+    /**
+     * The action's color on a bubble of [bubble]'s color: pintiv's; with a Branding accent for the mode ([accent]), the
+     * accent, moved toward white or black as little as needed to read on the bubble (4.5:1).
+     */
+    fun buttonColor(bubble: Int, accent: Int? = null): Int {
+        if (accent != null) return BrandColors.readable(accent, listOf(bubble or (0xFF shl 24)), 4.5)
         val l = (0.2126 * Color.red(bubble) + 0.7152 * Color.green(bubble) + 0.0722 * Color.blue(bubble)) / 255.0
         return if (l < 0.5) BUTTON_ON_DARK else BUTTON_ON_LIGHT
     }
@@ -253,7 +257,7 @@ internal class TourBubbleView(
         text = buttonText
         setTextSize(TypedValue.COMPLEX_UNIT_SP, TourBubbleSpec.TEXT_SP)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(TourBubbleSpec.buttonColor(bubbleColor))
+        setTextColor(TourBubbleSpec.buttonColor(bubbleColor, BrandingEnvironment.accent(BrandingEnvironment.isNight(context))))
         includeFontPadding = false
         gravity = Gravity.CENTER_VERTICAL or Gravity.END
         isClickable = true
@@ -261,7 +265,7 @@ internal class TourBubbleView(
         contentDescription = buttonText
         setOnClickListener { safely("tour button") { onButton() } }
         accessibilityDelegate = object : AccessibilityDelegate() {
-            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) = safely("tour tip accessibility") {
                 super.onInitializeAccessibilityNodeInfo(host, info)
                 info.className = android.widget.Button::class.java.name
                 if (Build.VERSION.SDK_INT >= 26) info.hintText = buttonHint
@@ -338,44 +342,49 @@ internal class TourBubbleView(
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        super.onLayout(changed, l, t, r, b)
-        // The action's touch area: 48 dp tall and 8 dp wider, inside the bubble.
-        try {
-            val hit = Rect()
-            button.getHitRect(hit)
-            val row = button.parent as? View ?: return
-            hit.offset(row.left, row.top)
-            val extraV = ((dp(48) - hit.height()) / 2).coerceAtLeast(0)
-            hit.inset(-dp(8), -extraV)
-            touchDelegate = TouchDelegate(hit, button)
-        } catch (_: Throwable) {
+        safely("tour bubble layout") {
+            super.onLayout(changed, l, t, r, b)
+            // The action's touch area: 48 dp tall and 8 dp wider, inside the bubble.
+            try {
+                val hit = Rect()
+                button.getHitRect(hit)
+                val row = button.parent as? View ?: return
+                hit.offset(row.left, row.top)
+                val extraV = ((dp(48) - hit.height()) / 2).coerceAtLeast(0)
+                hit.inset(-dp(8), -extraV)
+                touchDelegate = TouchDelegate(hit, button)
+            } catch (t: Throwable) {
+                failed("tour bubble touch area", t)
+            }
         }
     }
 
     override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val top = if (pointer == TourPointer.UP) pointerH else 0f
-        val bottom = if (pointer == TourPointer.DOWN) h - pointerH else h
-        box.set(0f, top, w, bottom)
-        val r = TourBubbleSpec.CORNER_DP * density
-        canvas.drawRoundRect(box, r, r, paint)
-        if (pointer == TourPointer.NONE) return
-        val half = TourBubbleSpec.POINTER_HALF_WIDTH_DP * density
-        val inset = r + half
-        val x = if (w > 2 * inset) pointerX.coerceIn(inset, w - inset) else w / 2f
-        path.reset()
-        if (pointer == TourPointer.UP) {
-            path.moveTo(x - half, pointerH + 0.5f)
-            path.lineTo(x + half, pointerH + 0.5f)
-            path.lineTo(x, 0f)
-        } else {
-            path.moveTo(x - half, h - pointerH - 0.5f)
-            path.lineTo(x + half, h - pointerH - 0.5f)
-            path.lineTo(x, h)
+        safely("tour bubble paint") {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val top = if (pointer == TourPointer.UP) pointerH else 0f
+            val bottom = if (pointer == TourPointer.DOWN) h - pointerH else h
+            box.set(0f, top, w, bottom)
+            val r = TourBubbleSpec.CORNER_DP * density
+            canvas.drawRoundRect(box, r, r, paint)
+            if (pointer == TourPointer.NONE) return
+            val half = TourBubbleSpec.POINTER_HALF_WIDTH_DP * density
+            val inset = r + half
+            val x = if (w > 2 * inset) pointerX.coerceIn(inset, w - inset) else w / 2f
+            path.reset()
+            if (pointer == TourPointer.UP) {
+                path.moveTo(x - half, pointerH + 0.5f)
+                path.lineTo(x + half, pointerH + 0.5f)
+                path.lineTo(x, 0f)
+            } else {
+                path.moveTo(x - half, h - pointerH - 0.5f)
+                path.lineTo(x + half, h - pointerH - 0.5f)
+                path.lineTo(x, h)
+            }
+            path.close()
+            canvas.drawPath(path, paint)
         }
-        path.close()
-        canvas.drawPath(path, paint)
     }
 
     /** Tells TalkBack the tip is here (and moves its focus to the text). */
@@ -413,7 +422,7 @@ internal class TourScrimView(context: Context) : View(context) {
     private val dim = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(Math.round(OPACITY * 255), 0, 0, 0) }
     private val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = PintivTheme.DEFAULT_PRIMARY
+        color = BrandingEnvironment.pinFill(BrandingEnvironment.isNight(context), PintivTheme.DEFAULT_PRIMARY)
         strokeWidth = context.resources.displayMetrics.density * OUTLINE_DP
     }
     private val path = Path()
@@ -435,23 +444,25 @@ internal class TourScrimView(context: Context) : View(context) {
     override fun onTouchEvent(event: MotionEvent?): Boolean = false
 
     override fun onDraw(canvas: Canvas) {
-        val s = spotlight
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (s == null) {
-            canvas.drawRect(0f, 0f, w, h, dim)
-            return
+        safely("tour scrim paint") {
+            val s = spotlight
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (s == null) {
+                canvas.drawRect(0f, 0f, w, h, dim)
+                return
+            }
+            getLocationOnScreen(origin)
+            val cut = RectF(s.left - origin[0], s.top - origin[1], s.right - origin[0], s.bottom - origin[1])
+            path.reset()
+            path.fillType = Path.FillType.EVEN_ODD
+            path.addRect(0f, 0f, w, h, Path.Direction.CW)
+            path.addRoundRect(cut, s.cornerRadius, s.cornerRadius, Path.Direction.CW)
+            canvas.drawPath(path, dim)
+            val o = TourLayout.outlineRect(Box(cut.left, cut.top, cut.right, cut.bottom), w, h, outline.strokeWidth)
+            val r = (s.cornerRadius).coerceAtLeast(0f)
+            canvas.drawRoundRect(o.left, o.top, o.right, o.bottom, r, r, outline)
         }
-        getLocationOnScreen(origin)
-        val cut = RectF(s.left - origin[0], s.top - origin[1], s.right - origin[0], s.bottom - origin[1])
-        path.reset()
-        path.fillType = Path.FillType.EVEN_ODD
-        path.addRect(0f, 0f, w, h, Path.Direction.CW)
-        path.addRoundRect(cut, s.cornerRadius, s.cornerRadius, Path.Direction.CW)
-        canvas.drawPath(path, dim)
-        val o = TourLayout.outlineRect(Box(cut.left, cut.top, cut.right, cut.bottom), w, h, outline.strokeWidth)
-        val r = (s.cornerRadius).coerceAtLeast(0f)
-        canvas.drawRoundRect(o.left, o.top, o.right, o.bottom, r, r, outline)
     }
 
     companion object {
@@ -718,6 +729,8 @@ internal class TourWindowPresenter(
             bubbleRoot = null
             actionRoot = null
             this.wm = null
+            // The activity's window went away meanwhile (a token race) stays quiet; anything else is pintiv's own.
+            if (t !is WindowManager.BadTokenException) failed("tour show", t)
             return false
         }
         // TalkBack hears the tip from the action's window (the bubble's takes no touches, so it isn't reported).
@@ -822,7 +835,9 @@ internal class TourWindowPresenter(
             place(decor, b, p)
             wm?.updateViewLayout(bubbleRoot, p)
             bubbleRoot?.post { safely("tour action") { placeAction() } }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            // The window went away meanwhile ("not attached to window manager") stays quiet.
+            if (t !is IllegalArgumentException) failed("tour retarget", t)
         }
     }
 
@@ -831,7 +846,9 @@ internal class TourWindowPresenter(
         for (v in listOfNotNull(actionRoot, bubbleRoot, scrim)) {
             try {
                 if (v.isAttachedToWindow || v.parent != null) manager?.removeViewImmediate(v)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                // The window went away meanwhile ("not attached to window manager") stays quiet.
+                if (t !is IllegalArgumentException) failed("tour hide", t)
             }
         }
         wm = null
@@ -876,7 +893,7 @@ internal class TourWindowPresenter(
             contentDescription = label
             setOnClickListener { safely("tour action") { onClick() } }
             accessibilityDelegate = object : AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) = safely("tour action accessibility") {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.className = android.widget.Button::class.java.name
                     if (Build.VERSION.SDK_INT >= 26) info.hintText = tipText
@@ -885,7 +902,7 @@ internal class TourWindowPresenter(
             if (Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = tipText
         }
 
-        override fun onTouchEvent(ev: MotionEvent): Boolean {
+        override fun onTouchEvent(ev: MotionEvent): Boolean = safelyOr("tour action touch", true) {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_OUTSIDE -> safely("tour outside") {
                     getLocationOnScreen(loc)
@@ -898,7 +915,7 @@ internal class TourWindowPresenter(
                     downInside = false
                 }
             }
-            return true
+            true
         }
     }
 }

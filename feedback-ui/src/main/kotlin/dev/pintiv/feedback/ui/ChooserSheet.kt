@@ -8,7 +8,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
-import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -63,13 +62,26 @@ internal class ChooserPalette(
     val onHighlightIcon: Int,
 ) {
     companion object {
-        fun isNight(context: Context): Boolean = try {
-            (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        } catch (_: Throwable) {
-            false
+        /** Whether pintiv's UI is dark: Branding's forced theme, else the app's night mode ([BrandingEnvironment]). */
+        fun isNight(context: Context): Boolean = BrandingEnvironment.isNight(context)
+
+        /** The palette of the mode, with the Branding's accent for it when there is one. */
+        fun of(theme: PintivTheme, night: Boolean): ChooserPalette =
+            branded(base(theme, night), BrandingEnvironment.accent(night), night)
+
+        /** [p] with [accent] (null: [p] itself): the accent, its container and the icon on it. Pure. */
+        fun branded(p: ChooserPalette, accent: Int?, night: Boolean): ChooserPalette {
+            if (accent == null) return p
+            val t = BrandTones(accent, p.surface, night, p.onSurfaceVariant)
+            return ChooserPalette(
+                surface = p.surface, onSurface = p.onSurface, onSurfaceVariant = p.onSurfaceVariant, card = p.card,
+                iconContainer = t.container, accent = t.text, scrimDim = p.scrimDim, hint = p.hint, onHint = p.onHint,
+                ripple = p.ripple, row = p.row, rowBorder = p.rowBorder, highlight = t.container,
+                highlightIcon = t.primary, onHighlightIcon = t.onPrimary,
+            )
         }
 
-        fun of(theme: PintivTheme, night: Boolean): ChooserPalette = if (!night) {
+        private fun base(theme: PintivTheme, night: Boolean): ChooserPalette = if (!night) {
             ChooserPalette(
                 surface = theme.surface,
                 onSurface = theme.onSurface,
@@ -171,17 +183,19 @@ internal class ChooserDialog(
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val w = window ?: return
-        OverlayWindow.configure(w, hostAppearance)
-        try {
-            w.setTitle(context.getString(R.string.pintiv_chooser_title))
-        } catch (_: Throwable) {
+        safely("chooser create") {
+            super.onCreate(savedInstanceState)
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            val w = window ?: return
+            OverlayWindow.configure(w, hostAppearance)
+            try {
+                w.setTitle(context.getString(R.string.pintiv_chooser_title))
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    override fun onStart() {
+    override fun onStart() = safely("chooser show") {
         super.onStart()
         root.animateIn()
     }
@@ -445,7 +459,7 @@ internal class ChooserDialog(
 
     /** TalkBack says "button" for the rows and Close. */
     private object ButtonRole : View.AccessibilityDelegate() {
-        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+        override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) = safely("chooser accessibility") {
             super.onInitializeAccessibilityNodeInfo(host, info)
             info.className = android.widget.Button::class.java.name
         }
@@ -461,11 +475,19 @@ internal class ChooserRoot(
     context: Context,
     private val palette: ChooserPalette,
     private val onDismiss: () -> Unit,
+    /** The sheet's hairline border ("Is this fixed for you?" in dark: VF2-1d's); 0, none. */
+    sheetBorder: Int = 0,
 ) : FrameLayout(context) {
+    /** Whether a tap outside or a swipe down closes the sheet now (always, for the chooser). */
+    var dismissible: () -> Boolean = { true }
+
+    /** A tap outside while it may not close (the reply's keyboard goes instead). */
+    var onOutsideWhileKept: (() -> Unit)? = null
+
     private val scrim = View(context).apply {
         setBackgroundColor(withAlpha(Color.BLACK, palette.scrimDim))
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-        setOnClickListener { safely("chooser scrim") { onDismiss() } }
+        setOnClickListener { safely("chooser scrim") { if (dismissible()) onDismiss() else onOutsideWhileKept?.invoke() } }
     }
     private val sheet = SheetFrame(context)
     private val scroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false; overScrollMode = OVER_SCROLL_NEVER }
@@ -483,6 +505,7 @@ internal class ChooserRoot(
             setColor(palette.surface)
             val r = context.dpF(28f)
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            if (sheetBorder != 0) setStroke(context.dp(1), sheetBorder)
         }
         sheet.isClickable = true // touches on the sheet never reach the scrim
         val column = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -497,24 +520,33 @@ internal class ChooserRoot(
         sheet.addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(sheet, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         setOnApplyWindowInsetsListener { _, wi ->
-            insets = SafeInsets.of(wi)
-            sheet.setPadding(insets.left, 0, insets.right, insets.bottom + context.dp(8))
-            requestLayout()
-            wi
+            safelyOr("chooser insets", wi) {
+                insets = SafeInsets.of(wi)
+                // Above the navigation bar, or the keyboard when it's up ("Is this fixed for you?"'s reply; the chooser
+                // has no field).
+                sheet.setPadding(insets.left, 0, insets.right, insets.sheetBottom + context.dp(8))
+                requestLayout()
+                wi
+            }
         }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        // The sheet is at most 640 dp wide (centered on tablets and in landscape) and leaves the status bar and 48 dp
-        // of scrim above it; beyond that its column scrolls (the largest font scale).
-        val width = MeasureSpec.getSize(widthMeasureSpec)
-        val height = MeasureSpec.getSize(heightMeasureSpec)
-        val lp = sheet.layoutParams as LayoutParams
-        val maxW = context.dp(640)
-        lp.width = if (width > maxW) maxW else LayoutParams.MATCH_PARENT
-        lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        sheet.maxHeight = (height - insets.top - context.dp(48)).coerceAtLeast(context.dp(160))
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        try {
+            // The sheet is at most 640 dp wide (centered on tablets and in landscape) and leaves the status bar and 48 dp
+            // of scrim above it; beyond that its column scrolls (the largest font scale).
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            val height = MeasureSpec.getSize(heightMeasureSpec)
+            val lp = sheet.layoutParams as LayoutParams
+            val maxW = context.dp(640)
+            lp.width = if (width > maxW) maxW else LayoutParams.MATCH_PARENT
+            lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            sheet.maxHeight = (height - insets.top - context.dp(48)).coerceAtLeast(context.dp(160))
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        } catch (t: Throwable) {
+            setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+            failed("chooser measure", t)
+        }
     }
 
     fun animateIn() {
@@ -555,9 +587,14 @@ internal class ChooserRoot(
         private var velocity: VelocityTracker? = null
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val h = MeasureSpec.getSize(heightMeasureSpec)
-            val cap = minOf(h, maxHeight)
-            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+            try {
+                val h = MeasureSpec.getSize(heightMeasureSpec)
+                val cap = minOf(h, maxHeight)
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+            } catch (t: Throwable) {
+                setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+                failed("chooser sheet measure", t)
+            }
         }
 
         override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
@@ -572,14 +609,15 @@ internal class ChooserRoot(
                         velocity?.addMovement(e)
                         val dy = e.rawY - downY
                         val dx = e.rawX - downX
-                        if (dy > slop && abs(dy) > abs(dx) && !scroll.canScrollVertically(-1)) {
+                        if (dy > slop && abs(dy) > abs(dx) && !scroll.canScrollVertically(-1) && dismissible()) {
                             dragging = true
                             downY = e.rawY
                             return true
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                failed("chooser sheet drag", t)
             }
             return false
         }
@@ -596,7 +634,7 @@ internal class ChooserRoot(
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dy = e.rawY - downY
-                        if (!dragging && dy > slop) {
+                        if (!dragging && dy > slop && dismissible()) {
                             dragging = true
                             downY = e.rawY
                         }
@@ -618,7 +656,8 @@ internal class ChooserRoot(
                         velocity = null
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                failed("chooser sheet touch", t)
             }
             return true
         }
@@ -654,7 +693,7 @@ internal class PinMarkDrawable(context: Context, color: Int) : Drawable() {
     override fun getIntrinsicWidth(): Int = size
     override fun getIntrinsicHeight(): Int = size
 
-    override fun draw(canvas: Canvas) {
+    override fun draw(canvas: Canvas) = safely("chooser icon paint") {
         canvas.save()
         canvas.translate(bounds.left + (bounds.width() - size) / 2f, bounds.top + (bounds.height() - size) / 2f)
         canvas.drawPath(path, paint)
@@ -699,7 +738,7 @@ internal class OpenExternallyDrawable(context: Context, color: Int) : Drawable()
     override fun getIntrinsicWidth(): Int = size
     override fun getIntrinsicHeight(): Int = size
 
-    override fun draw(canvas: Canvas) {
+    override fun draw(canvas: Canvas) = safely("chooser icon paint") {
         canvas.save()
         canvas.translate(bounds.left + (bounds.width() - size) / 2f, bounds.top + (bounds.height() - size) / 2f)
         if (layoutDirection == android.util.LayoutDirection.RTL) canvas.scale(-1f, 1f, size / 2f, size / 2f)
@@ -742,7 +781,7 @@ internal class LightbulbDrawable(context: Context, color: Int) : Drawable() {
     override fun getIntrinsicWidth(): Int = size
     override fun getIntrinsicHeight(): Int = size
 
-    override fun draw(canvas: Canvas) {
+    override fun draw(canvas: Canvas) = safely("chooser icon paint") {
         canvas.save()
         canvas.translate(bounds.left + (bounds.width() - size) / 2f, bounds.top + (bounds.height() - size) / 2f)
         canvas.drawPath(path, paint)

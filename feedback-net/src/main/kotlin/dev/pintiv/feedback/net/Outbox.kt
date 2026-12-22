@@ -25,14 +25,26 @@ public enum class OutboxExpiry(public val wire: String) {
     /** Room was made for a newer report (10 reports or 50 MB at most). */
     LIMIT("limit"),
 
-    /** `Pintiv.reset()` (the app's sign-out) or the feedback sign-out, here or in an earlier process. */
+    /**
+     * No longer sent: neither `Pintiv.reset()` nor the feedback sign-out deletes saved reports. Kept so the reason
+     * older versions sent still reads.
+     */
     SIGN_OUT("signOut"),
 
     /** The app was configured for another API host. */
     HOST_CHANGE("hostChange"),
 
-    /** The server refused it on resend, or its screenshot file was gone. */
+    /** The server refused it on resend (or the request couldn't be made). */
     REFUSED("refused"),
+
+    /**
+     * Deleted unread: its file couldn't be decoded (or is a format this SDK doesn't know), its screenshot or an image is
+     * gone or the wrong size, or its file name isn't one the SDK writes.
+     */
+    UNREADABLE("unreadable"),
+
+    /** At 7 days, never sent: it was made by an identified user who wasn't identified again on this install. */
+    USER_CHANGED("userChanged"),
 }
 
 /** What the outbox did, for the app's events. Delivered on the main thread. Counts only. */
@@ -52,6 +64,21 @@ public sealed class OutboxEvent {
 
     /** A flush ended having sent [count] (> 0) reports. */
     public class Flushed(public val count: Int) : OutboxEvent()
+
+    /**
+     * Who the saved reports are listed to may have changed (a feedback sign-out): My feedback reads them again. Not an
+     * app event.
+     */
+    public object Changed : OutboxEvent()
+
+    /**
+     * A report the person deleted before it landed was taken out of the outbox unsent: nothing of it
+     * reached the server.
+     */
+    public object WithdrawnUnsent : OutboxEvent()
+
+    /** A report the person deleted before it landed landed anyway, and was deleted on the server. */
+    public object WithdrawnDeleted : OutboxEvent()
 }
 
 /** One saved report, as My feedback lists it. */
@@ -81,7 +108,10 @@ internal class OutboxItem(
     val projectKey: String,
     /** `key|baseUrl`: the project and server it belongs to. */
     val scope: String,
-    /** The `X-Install-Id` the first send used. */
+    /**
+     * The `X-Install-Id` the first send used: every resend keeps it (after a reset too), and only that installation
+     * ID lists it.
+     */
     val installId: String,
     /** "anon" (nobody identified), "unknown" (a token without `sub`) or the HMAC of `projectKey:sub`. */
     val who: String,
@@ -92,16 +122,26 @@ internal class OutboxItem(
     val screenshotBytes: Int,
     /** A copy of `meta.comment`, for My feedback. */
     val comment: String,
-    /** The process that saved it and its drop epoch: a reset or sign-out deletes by these, never by the clock. */
+    /** The process that saved it and its drop epoch: a feedback sign-out deletes by these, never by the clock. */
     val process: String,
     val epoch: Int,
     /** Each image's size in bytes, in order (none: an empty list). */
     val imageBytes: List<Int> = emptyList(),
+    /** Resends that failed for a reason that passes (5xx, 408, 401, 429): kept on disk, so a relaunch keeps backing off. */
+    val failures: Int = 0,
+    /** Wall clock, epoch milliseconds: not tried again before it (0: at once). */
+    val retryAt: Long = 0,
+    /**
+     * Wall clock, epoch milliseconds: the API's rate limit (`429`) for this report ends then. While it hasn't, no report
+     * of this project and server is sent (they'd only meet the same limit).
+     */
+    val limitedUntil: Long = 0,
 ) {
     val size: Long get() = meta.size.toLong() + screenshotBytes + imageBytes.sumOf { it.toLong() }
     val hasScreenshot: Boolean get() = screenshotBytes > 0
 
     fun toJson(): String = JSONObject()
+        .put("version", VERSION)
         .put("id", id)
         .put("idempotencyKey", idempotencyKey)
         .put("createdAt", createdAt)
@@ -116,12 +156,28 @@ internal class OutboxItem(
         .put("process", process)
         .put("epoch", epoch)
         .put("imageBytes", org.json.JSONArray(imageBytes))
+        .put("failures", failures)
+        .put("retryAt", retryAt)
+        .put("limitedUntil", limitedUntil)
         .toString()
 
+    fun backedOff(failures: Int, retryAt: Long, limitedUntil: Long = this.limitedUntil): OutboxItem = OutboxItem(
+        id, idempotencyKey, createdAt, projectKey, scope, installId, who, customer, meta, screenshotBytes, comment, process,
+        epoch, imageBytes, failures, retryAt, limitedUntil,
+    )
+
     companion object {
+        /**
+         * The file format: 1 (no `version` field: 0.4.0) or 2 (`version`, `failures`, `retryAt`, `limitedUntil`). A newer one (written by a
+         * later SDK, then downgraded) isn't read: it's deleted unread.
+         */
+        const val VERSION: Int = 2
+
         fun fromJson(text: String): OutboxItem? = try {
             val o = JSONObject(text)
             fun str(n: String): String = o.get(n) as String
+            val version = if (o.has("version")) (o.get("version") as Number).toInt() else 1
+            if (version < 1 || version > VERSION) throw IllegalArgumentException("outbox format $version")
             OutboxItem(
                 id = str("id"),
                 idempotencyKey = str("idempotencyKey"),
@@ -138,6 +194,10 @@ internal class OutboxItem(
                 epoch = (o.get("epoch") as Number).toInt(),
                 // Reports saved before images were kept have none.
                 imageBytes = (o.optJSONArray("imageBytes"))?.let { a -> (0 until a.length()).map { (a.get(it) as Number).toInt() } }.orEmpty(),
+                // Version 1 kept its back-off in memory only.
+                failures = (o.opt("failures") as? Number)?.toInt()?.coerceIn(0, 1_000) ?: 0,
+                retryAt = (o.opt("retryAt") as? Number)?.toLong() ?: 0,
+                limitedUntil = (o.opt("limitedUntil") as? Number)?.toLong() ?: 0,
             )
         } catch (_: Throwable) {
             null
@@ -162,15 +222,33 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
 
     private val lock = Any()
 
-    /** Told how many reports were deleted unsent because their screenshot file was gone (or the wrong size). */
+    /**
+     * Told how many reports were deleted unread: a JSON that can't be decoded or has a name the SDK never writes, or a
+     * screenshot or image file gone or the wrong size.
+     */
     @Volatile
     var onBroken: ((Int) -> Unit)? = null
 
     /** Resolved on first use (never at configure: `noBackupFilesDir` makes its folder). */
     private val dir: File by lazy(dirOf)
 
-    /** Saves [item], [jpeg] and [images]; then makes room (10 reports, 50 MB), oldest first, never deleting [keeping]. */
-    fun add(item: OutboxItem, jpeg: ByteArray?, keeping: Set<String> = emptySet(), images: List<ByteArray> = emptyList()): Pair<Boolean, List<OutboxItem>> = synchronized(lock) {
+    /**
+     * The idempotency keys the person withdrew (deleted their just-sent report): `<folder>.withdrawn`, beside the
+     * folder (never in it, so the listing never sees it).
+     */
+    val withdrawn: WithdrawnKeys = WithdrawnKeys({ File(dir.path + ".withdrawn") }, now)
+
+    /**
+     * Saves [item], [jpeg] and [images]; then makes room (10 reports, 50 MB), oldest first, never deleting [keeping].
+     * Without [makeRoom], nothing else is deleted: when there's no room, [item] isn't kept (false).
+     */
+    fun add(
+        item: OutboxItem,
+        jpeg: ByteArray?,
+        keeping: Set<String> = emptySet(),
+        images: List<ByteArray> = emptyList(),
+        makeRoom: Boolean = true,
+    ): Pair<Boolean, List<OutboxItem>> = synchronized(lock) {
         val bytes = jpeg?.takeIf { it.isNotEmpty() }
         val sized = if ((bytes?.size ?: 0) == item.screenshotBytes) item else return@synchronized false to emptyList()
         if (images.size > MAX_IMAGES || images.map { it.size } != item.imageBytes || images.any { it.isEmpty() }) return@synchronized false to emptyList()
@@ -192,6 +270,10 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
         while (true) {
             val listed = itemsLocked().mapNotNull { it.item }
             if (listed.size <= MAX_ITEMS && listed.sumOf { it.size } <= MAX_BYTES) break
+            if (!makeRoom) {
+                removeFilesLocked(sized.id)
+                return@synchronized false to emptyList()
+            }
             val oldest = listed.firstOrNull { it.id != sized.id && it.id !in keeping } ?: break
             removeFilesLocked(oldest.id)
             dropped.add(oldest)
@@ -233,6 +315,20 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
         }
     }
 
+    /** Writes [item]'s JSON again (its back-off), only while the report is still there. */
+    fun update(item: OutboxItem): Boolean = synchronized(lock) {
+        if (!isSafeName(item.id)) return@synchronized false
+        val f = File(dir, "${item.id}.json")
+        if (!f.isFile) return@synchronized false
+        try {
+            writeAtomically(f, item.toJson().toByteArray(Charsets.UTF_8))
+            true
+        } catch (t: Throwable) {
+            NetLog.d("outbox: couldn't update a report (${t.javaClass.simpleName})")
+            false
+        }
+    }
+
     /** Deletes report [id]; true when it was there. */
     fun remove(id: String): Boolean = synchronized(lock) {
         if (!isSafeName(id)) return@synchronized false
@@ -261,7 +357,7 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
         true
     }
 
-    /** Deletes the whole folder (`Pintiv.reset()` of every project). */
+    /** Deletes the whole folder (debug builds' clean start). */
     fun removeAll(): Int = synchronized(lock) {
         val n = itemsLocked().size
         try {
@@ -286,7 +382,8 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
             if (!name.endsWith(".json")) continue
             val stem = name.removeSuffix(".json")
             if (!isSafeName(stem)) {
-                f.delete()
+                // A name the SDK never writes: deleted unread.
+                if (f.delete()) broken()
                 continue
             }
             val read = readLocked(f) ?: continue
@@ -342,8 +439,10 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
         }
         val item = text?.let { OutboxItem.fromJson(it) }
         if (item == null || item.id != stem || item.meta.size > MAX_META_BYTES || item.screenshotBytes < 0) {
-            // Not a report we can read (a write cut short, a stray file): deleted, and not counted as one.
+            // Not a report we can read (it can't be decoded, a format this SDK doesn't know, a stray file): deleted
+            // unread. Writes are atomic (a temporary file, then a rename), so a write cut short leaves no JSON.
             removeFilesLocked(stem)
+            broken()
             return null
         }
         return Listed(stem, item)
@@ -395,7 +494,211 @@ internal class OutboxStore(dirOf: () -> File, private val now: () -> Long) {
     }
 }
 
-/** The per-install hashing key: made on the first save, forgotten by `reset()`. */
+/**
+ * The idempotency keys of the reports the person deleted while they were on their way or waiting:
+ * such a report is never kept nor sent again, after a relaunch too. One small app-private file of keys and times (no
+ * text): 50 keys at most (the oldest go first), each for 7 days. [mark] is memory only (any thread, the main one
+ * included); the rest reads or writes the file (worker only). Never throws.
+ */
+internal class WithdrawnKeys(fileOf: () -> File, private val now: () -> Long) {
+    private val file: File by lazy(fileOf)
+
+    /** Guards [keys] only: never held for disk work, so [mark] never waits on it. */
+    private val lock = Any()
+
+    /** Guards the file. */
+    private val diskLock = Any()
+
+    /** Key to when it was withdrawn (wall clock), oldest first. Under [lock]. */
+    private val keys = LinkedHashMap<String, Long>()
+
+    /**
+     * A withdrawn key whose report landed anyway: the feedback's ID and the scope (`key|baseUrl`) it landed in, until
+     * the server deleted it. Kept in the same file, so a relaunch deletes it too. Under [lock].
+     */
+    private val landed = HashMap<String, Pair<String, String>>()
+
+    @Volatile
+    private var loaded = false
+
+    /** Memory only, at once (any thread): from now on, [contains] is true for [key] in this process. */
+    fun mark(key: String) {
+        if (!OutboxStore.isSafeName(key)) return
+        try {
+            synchronized(lock) {
+                keys.remove(key)
+                keys[key] = now()
+                pruneLocked()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** [mark], then written to the file (worker): it holds after a relaunch. */
+    fun add(key: String) {
+        if (!OutboxStore.isSafeName(key)) return
+        mark(key)
+        try {
+            synchronized(diskLock) {
+                load()
+                val snapshot = synchronized(lock) {
+                    pruneLocked()
+                    keys.entries.map { it.key to it.value }
+                }
+                write(snapshot)
+            }
+        } catch (t: Throwable) {
+            NetLog.d("outbox: couldn't keep a withdrawal (${t.javaClass.simpleName})")
+        }
+    }
+
+    /** [key]'s report landed as [id] in [scope] after it was withdrawn: kept (on disk) until [deleted]. Worker. */
+    fun landed(key: String, id: String, scope: String) {
+        if (!OutboxStore.isSafeName(key)) return
+        try {
+            synchronized(diskLock) {
+                load()
+                val snapshot = synchronized(lock) {
+                    if (!keys.containsKey(key)) return
+                    landed[key] = id to scope
+                    pruneLocked()
+                    keys.entries.map { it.key to it.value }
+                }
+                write(snapshot)
+            }
+        } catch (t: Throwable) {
+            NetLog.d("outbox: couldn't keep a landed withdrawal (${t.javaClass.simpleName})")
+        }
+    }
+
+    /** [key]'s landed report was deleted on the server (or is gone): nothing more to do for it. Worker. */
+    fun deleted(key: String) {
+        try {
+            synchronized(diskLock) {
+                load()
+                val snapshot = synchronized(lock) {
+                    if (landed.remove(key) == null) return
+                    keys.entries.map { it.key to it.value }
+                }
+                write(snapshot)
+            }
+        } catch (t: Throwable) {
+            NetLog.d("outbox: couldn't note a deleted withdrawal (${t.javaClass.simpleName})")
+        }
+    }
+
+    /** The withdrawn reports that landed in [scope] and still wait for their delete: key to feedback ID. Worker. */
+    fun landedIn(scope: String): List<Pair<String, String>> = try {
+        synchronized(diskLock) { load() }
+        synchronized(lock) {
+            pruneLocked()
+            landed.entries.filter { it.value.second == scope }.map { it.key to it.value.first }
+        }
+    } catch (_: Throwable) {
+        emptyList()
+    }
+
+    /** Whether [key] was withdrawn (in the last 7 days, among the newest 50). Worker: may read the file once. */
+    fun contains(key: String): Boolean = try {
+        synchronized(diskLock) { load() }
+        synchronized(lock) {
+            pruneLocked()
+            keys.containsKey(key)
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Under [diskLock]: reads the file once, keeping what was marked meanwhile (newer). */
+    private fun load() {
+        if (loaded) return
+        val read = readAll()
+        synchronized(lock) {
+            val marked = LinkedHashMap(keys)
+            keys.clear()
+            read.sortedBy { it.second }.forEach { (k, at, got) ->
+                keys[k] = at
+                if (got != null && !landed.containsKey(k)) landed[k] = got
+            }
+            marked.forEach { (k, at) ->
+                keys.remove(k)
+                keys[k] = at
+            }
+            pruneLocked()
+        }
+        loaded = true
+    }
+
+    private fun read(): List<Pair<String, Long>> = readAll().map { it.first to it.second }
+
+    /** The file's entries: key, time, and the landed ID and scope when there are. */
+    private fun readAll(): List<Triple<String, Long, Pair<String, String>?>> = try {
+        val f = file
+        if (!f.isFile || f.length() > MAX_FILE_BYTES) {
+            emptyList()
+        } else {
+            val a = org.json.JSONArray(String(f.readBytes(), Charsets.UTF_8))
+            (0 until a.length()).mapNotNull { i ->
+                val o = a.optJSONObject(i) ?: return@mapNotNull null
+                val k = o.opt("key") as? String ?: return@mapNotNull null
+                val at = (o.opt("at") as? Number)?.toLong() ?: return@mapNotNull null
+                val id = o.opt("id") as? String
+                val scope = o.opt("scope") as? String
+                val got = if (id != null && scope != null && id.length <= 64 && scope.length <= 512) id to scope else null
+                if (OutboxStore.isSafeName(k)) Triple(k, at, got) else null
+            }
+        }
+    } catch (_: Throwable) {
+        // Unreadable: as if nothing were withdrawn (the next withdrawal writes it again).
+        emptyList()
+    }
+
+    private fun write(entries: List<Pair<String, Long>>) {
+        val f = file
+        if (entries.isEmpty()) {
+            f.delete()
+            return
+        }
+        val parent = f.parentFile
+        if (parent != null && !parent.isDirectory && !parent.mkdirs()) throw IOException("no folder")
+        val a = org.json.JSONArray()
+        val ids = synchronized(lock) { HashMap(landed) }
+        entries.forEach { (k, at) ->
+            val o = JSONObject().put("key", k).put("at", at)
+            ids[k]?.let { (id, scope) -> o.put("id", id).put("scope", scope) }
+            a.put(o)
+        }
+        val tmp = File(f.path + "." + UUID.randomUUID().toString().take(8) + ".tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(a.toString().toByteArray(Charsets.UTF_8))
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(f)) throw IOException("rename")
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
+    }
+
+    /** Under [lock]: drops the keys older than 7 days (or dated more than 7 days ahead), then the oldest past 50. */
+    private fun pruneLocked() {
+        val t = now()
+        keys.entries.removeAll { t - it.value > MAX_AGE_MILLIS || it.value - t > MAX_AGE_MILLIS }
+        while (keys.size > MAX_KEYS) {
+            val oldest = keys.keys.firstOrNull() ?: break
+            keys.remove(oldest)
+        }
+        landed.keys.retainAll(keys.keys)
+    }
+
+    companion object {
+        const val MAX_KEYS: Int = 50
+        const val MAX_AGE_MILLIS: Long = 7L * 24 * 60 * 60 * 1000
+        private const val MAX_FILE_BYTES: Long = 48 * 1024
+    }
+}
+
+/** The per-install hashing key: made on the first save, kept by `reset()` (the saved reports are matched with it). */
 internal interface OutboxKeySource {
     /** The key, made when [create] and there is none; null when there is none or it can't be read. Worker only. */
     fun key(create: Boolean): SecretKey?
@@ -440,7 +743,7 @@ internal fun interface OutboxDeliverer {
 }
 
 /**
- * The outbox: saving, the flush, My feedback's list and Discard, and the drops (reset, host change). Every method
+ * The outbox: saving, the flush, My feedback's list and Discard, and the drops (feedback sign-out, host change). Every method
  * runs on a worker thread (blocking file and network work), never throws, and reports through [events].
  */
 internal class Outbox(
@@ -459,8 +762,11 @@ internal class Outbox(
     @Volatile
     private var stopRequested = false
 
-    /** In memory: a report that got a 5xx, 408 or 401 waits before it's tried again (30 s, doubling, 1 h at most). */
-    private val backoff = HashMap<String, Pair<Int, Long>>()
+    /**
+     * The reports written before their first send ([stage]) while that send is under way: never listed, flushed,
+     * discarded nor deleted for room or age. Under [lock].
+     */
+    private val sending = HashSet<String>()
 
     @Volatile
     private var cachedKey: SecretKey? = null
@@ -472,13 +778,63 @@ internal class Outbox(
     val currentEpoch: Int get() = epoch.get()
 
     init {
-        // A report found broken on disk was deleted unsent: counted as refused (its screenshot file was gone).
-        store.onBroken = { n -> emit(OutboxEvent.Expired(OutboxExpiry.REFUSED, n)) }
+        // A report found broken on disk was deleted unread.
+        store.onBroken = { n -> emit(OutboxEvent.Expired(OutboxExpiry.UNREADABLE, n)) }
     }
+
+    /** The report on its way and those staged for their first send: never deleted for room or age. Under [lock]. */
+    private fun busyLocked(): Set<String> = HashSet(sending).also { set -> flushingId?.let { set.add(it) } }
 
     fun hasWaiting(): Boolean = !store.isEmpty()
 
-    /** Saves a send that found no connection. False when it can't be kept (the caller shows today's failure). */
+    /**
+     * The person deleted their report sent with [idempotencyKey], in memory at once (any thread, the main one
+     * included): from now on a send of it that ends isn't kept, and a flush doesn't send it. [withdraw] does the rest.
+     */
+    fun markWithdrawn(idempotencyKey: String) = store.withdrawn.mark(idempotencyKey)
+
+    /**
+     * Worker, after [markWithdrawn]: the key is written down (a relaunch keeps it), and a saved report of it that isn't on
+     * its way is deleted unsent at once ([OutboxEvent.Changed]: My feedback lists again; never counted as a discard). One
+     * on its way is left to finish: kept only if it arrived ([settle], [flush]).
+     */
+    fun withdraw(idempotencyKey: String): Boolean = try {
+        store.withdrawn.add(idempotencyKey)
+        val gone = synchronized(lock) {
+            val busy = busyLocked()
+            store.removeWhere { it.idempotencyKey == idempotencyKey && it.id !in busy }
+        }
+        if (gone.isNotEmpty()) {
+            emit(OutboxEvent.Changed)
+            // Deleted unsent: nothing of it reached the server.
+            emit(OutboxEvent.WithdrawnUnsent)
+        }
+        gone.isNotEmpty()
+    } catch (t: Throwable) {
+        NetLog.d("outbox: withdraw failed (${t.javaClass.simpleName})")
+        false
+    }
+
+    /** Whether [idempotencyKey] was withdrawn. Worker (may read the file once). */
+    fun isWithdrawn(idempotencyKey: String): Boolean = store.withdrawn.contains(idempotencyKey)
+
+    /** An event the network core decided (a withdrawn report deleted on the server). */
+    fun note(e: OutboxEvent) = emit(e)
+
+    /** Deletes, unsent, the waiting reports the person withdrew ([OutboxEvent.Changed]). */
+    private fun removeWithdrawn() {
+        val gone = synchronized(lock) {
+            val busy = busyLocked()
+            store.removeWhere { it.id !in busy && store.withdrawn.contains(it.idempotencyKey) }
+        }
+        if (gone.isNotEmpty()) emit(OutboxEvent.Changed)
+        repeat(gone.size) { emit(OutboxEvent.WithdrawnUnsent) }
+    }
+
+    /**
+     * Saves a send that found no connection. False when it can't be kept (the caller shows today's failure). With
+     * [waitMillis] (the server answered: busy), it isn't tried again before then ([rateLimited]: a `429`).
+     */
     fun save(
         user: OutboxUser,
         idempotencyKey: String,
@@ -487,10 +843,92 @@ internal class Outbox(
         comment: String,
         startedEpoch: Int,
         images: List<ByteArray> = emptyList(),
+        waitMillis: Long = 0,
+        rateLimited: Boolean = false,
+        /** No [OutboxEvent.Saved]: a report kept for the person before a reset, never shown to the next one. */
+        quiet: Boolean = false,
+    ): Boolean {
+        val id = write(user, idempotencyKey, meta, jpeg, comment, startedEpoch, images, staged = false, quiet = quiet) ?: return false
+        if (waitMillis > 0) waitFirst(id, waitMillis, rateLimited)
+        return true
+    }
+
+    /** A report kept after its send found the server busy: its first wait, before the next trigger sends it. */
+    private fun waitFirst(id: String, waitMillis: Long, rateLimited: Boolean) {
+        try {
+            synchronized(lock) {
+                val item = store.item(id) ?: return
+                val until = wallClock() + waitMillis.coerceIn(0, MAX_BACKOFF_MILLIS)
+                store.update(item.backedOff(maxOf(1, item.failures), until, if (rateLimited) until else item.limitedUntil))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Before a send's first try: writes the report as a saved one would be, so it survives the process ending while it's
+     * sent (it sends itself from the next launch, with the same key). Until [settle], it isn't listed, flushed,
+     * discarded nor deleted for room or age, and nothing is emitted. Nothing else is deleted to make room for it. Its
+     * ID, or null when it couldn't be written (the send goes on in memory only, as before).
+     */
+    fun stage(
+        user: OutboxUser,
+        idempotencyKey: String,
+        meta: ByteArray,
+        jpeg: ByteArray?,
+        comment: String,
+        startedEpoch: Int,
+        images: List<ByteArray> = emptyList(),
+    ): String? = write(user, idempotencyKey, meta, jpeg, comment, startedEpoch, images, staged = true)
+
+    /**
+     * The send [stage] wrote [id] for has ended. With [keep] (it found no connection, the server was busy, or a
+     * `reset()` stopped it), it's a saved report from now on ([OutboxEvent.Saved], unless [quiet]: a reset's, never
+     * shown to the next person): true, unless a feedback sign-out came since [startedEpoch], the person withdrew it
+     * ([markWithdrawn]) or it's gone. Without, it's deleted (sent, or refused: the composer shows that). Never throws.
+     */
+    fun settle(
+        id: String,
+        keep: Boolean,
+        startedEpoch: Int,
+        waitMillis: Long = 0,
+        rateLimited: Boolean = false,
+        quiet: Boolean = false,
     ): Boolean = try {
+        val kept = synchronized(lock) {
+            sending.remove(id)
+            val item = if (keep) store.item(id) else null
+            // Withdrawn while it was on its way: never a saved report, whatever the outcome.
+            if (item != null && startedEpoch == epoch.get() && !store.withdrawn.contains(item.idempotencyKey)) {
+                if (waitMillis > 0) waitFirst(id, waitMillis, rateLimited)
+                true
+            } else {
+                store.remove(id)
+                false
+            }
+        }
+        if (kept && !quiet) emit(OutboxEvent.Saved)
+        kept
+    } catch (t: Throwable) {
+        NetLog.d("outbox: settle failed (${t.javaClass.simpleName})")
+        false
+    }
+
+    private fun write(
+        user: OutboxUser,
+        idempotencyKey: String,
+        meta: ByteArray,
+        jpeg: ByteArray?,
+        comment: String,
+        startedEpoch: Int,
+        images: List<ByteArray>,
+        staged: Boolean,
+        quiet: Boolean = false,
+    ): String? = try {
         val k = key(create = true)
-        if (k == null || startedEpoch != epoch.get()) {
-            false
+        // Withdrawn by the person: never written (the send goes on in memory only, and nothing is saved).
+        if (k == null || startedEpoch != epoch.get() || store.withdrawn.contains(idempotencyKey)) {
+            null
         } else {
             val item = OutboxItem(
                 id = UUID.randomUUID().toString().lowercase(Locale.ROOT),
@@ -508,38 +946,51 @@ internal class Outbox(
                 epoch = startedEpoch,
                 imageBytes = images.map { it.size },
             )
-            val (saved, dropped) = synchronized(lock) { store.add(item, jpeg, setOfNotNull(flushingId), images) }
-            if (saved && startedEpoch != epoch.get()) {
-                // A reset or sign-out came during the write: nothing of it is kept.
-                store.remove(item.id)
-                false
+            // Staged: marked before its files exist, so no flush ever picks it up.
+            val (saved, dropped) = synchronized(lock) {
+                if (staged) sending.add(item.id)
+                store.add(item, jpeg, busyLocked(), images, makeRoom = !staged)
+            }
+            if (saved && (startedEpoch != epoch.get() || store.withdrawn.contains(idempotencyKey))) {
+                // A feedback sign-out (or the person's withdrawal) came during the write: nothing of it is kept.
+                synchronized(lock) {
+                    sending.remove(item.id)
+                    store.remove(item.id)
+                }
+                null
             } else if (saved) {
-                emit(OutboxEvent.Saved)
+                if (!staged && !quiet) emit(OutboxEvent.Saved)
                 if (dropped.isNotEmpty()) emit(OutboxEvent.Expired(OutboxExpiry.LIMIT, dropped.size))
-                true
+                item.id
             } else {
-                false
+                if (staged) synchronized(lock) { sending.remove(item.id) }
+                null
             }
         }
     } catch (t: Throwable) {
         NetLog.d("outbox: save failed (${t.javaClass.simpleName})")
-        false
+        null
     }
 
     /** How many images each of [user]'s reports holds, oldest first (debug and tests). */
     fun waitingImageCounts(user: OutboxUser): List<Int> {
         val k = key(create = false)
-        return store.items().filter { belongs(it, user, k) }.map { it.imageBytes.size }
+        val busy = synchronized(lock) { HashSet(sending) }
+        return store.items().filter { it.id !in busy && belongs(it, user, k) }.map { it.imageBytes.size }
     }
 
     /** The current user's saved reports, oldest first. Expired ones are deleted first. */
     fun savedReports(user: OutboxUser?): List<SavedReport> = try {
-        expireOld()
+        expireOld(user)
         if (user == null) {
             emptyList()
         } else {
             val k = key(create = false)
-            store.items().filter { belongs(it, user, k) }.map { SavedReport(it.id, it.comment, it.createdAt, it.hasScreenshot) }
+            // One being sent for the first time isn't "waiting" (it's on its way, and was never saved).
+            val busy = synchronized(lock) { HashSet(sending) }
+            // One the person withdrew is never listed (the next flush deletes it).
+            store.items().filter { it.id !in busy && belongs(it, user, k) && !store.withdrawn.contains(it.idempotencyKey) }
+                .map { SavedReport(it.id, it.comment, it.createdAt, it.hasScreenshot) }
         }
     } catch (_: Throwable) {
         emptyList()
@@ -560,7 +1011,7 @@ internal class Outbox(
         } else {
             val k = key(create = false)
             val removed = synchronized(lock) {
-                if (flushingId == id) return@synchronized false
+                if (flushingId == id || id in sending) return@synchronized false
                 val item = store.item(id) ?: return@synchronized false
                 if (!belongs(item, user, k)) return@synchronized false
                 store.remove(id)
@@ -573,12 +1024,13 @@ internal class Outbox(
     }
 
     /**
-     * A reset or sign-out, at once (any thread): the reports saved before it stop being listed or sent, a running flush
-     * sends nothing more, and a send under way saves nothing. With [forgetKey], the hashing key is forgotten too.
-     * Returns the new epoch, for [removeDropped].
+     * A feedback sign-out (or the debug outbox's clear), at once (any thread): the reports saved before it stop being
+     * listed or sent, a running flush sends nothing more, and a send under way saves nothing. With [forgetKey], the
+     * hashing key is forgotten too. Never `Pintiv.reset()`: it keeps every saved report. Returns the new epoch, for
+     * [removeDropped].
      */
     fun markDropped(forgetKey: Boolean): Int {
-        // Lock-free: it's called on the main thread (reset, sign-out) while a worker may hold the locks for slow file
+        // Lock-free: it's called on the main thread (sign-out) while a worker may hold the locks for slow file
         // or Keystore work. The worker applies the rest ([removeDropped], [key]).
         if (forgetKey) {
             forgetPending = true
@@ -589,15 +1041,21 @@ internal class Outbox(
     }
 
     /** Worker: deletes the reports [markDropped] covered (by process and epoch, never by the clock). */
-    fun removeDropped(reason: OutboxExpiry, dropEpoch: Int) {
+    /** [reason] null: deleted quietly (the samples' debug clean start). */
+    fun removeDropped(reason: OutboxExpiry?, dropEpoch: Int) {
         try {
-            synchronized(lock) { backoff.clear() }
             key(create = false)
+            val staged = synchronized(lock) { HashSet(sending) }
             val gone = store.removeWhere { it.process != PROCESS || it.epoch < dropEpoch }
-            if (gone.isNotEmpty()) emit(OutboxEvent.Expired(reason, gone.size))
+            // One staged for a send under way was never a saved report: deleted, not counted.
+            val count = gone.count { it.id !in staged }
+            if (count > 0 && reason != null) emit(OutboxEvent.Expired(reason, count))
         } catch (_: Throwable) {
         }
     }
+
+    /** Who is using the app changed (a feedback sign-out): what's listed may differ. Emits [OutboxEvent.Changed]. */
+    fun listChanged() = emit(OutboxEvent.Changed)
 
     /** Asks a running flush to stop after the report on its way. */
     fun cancelFlush() {
@@ -608,8 +1066,11 @@ internal class Outbox(
 
     /**
      * Sends this project's saved reports, oldest first, one at a time, each with its own key, while [user] (read again
-     * before each) is the one who made it. Stops on no network, `429`, the project off or an unreadable file; goes past
-     * a 5xx, 408 or 401 (that report backs off). Returns the number sent, or -1 when a flush is already running.
+     * before each) is the one who made it. Stops on no network, `429` (that report backs off), the project off or an
+     * unreadable file; goes past a 5xx, 408 or 401 (that report backs off). The back-off is kept in the report's file,
+     * so a relaunch doesn't send a failing report again at once. Returns the number sent of the install ID of now
+     * (one saved under an earlier one, before a reset, is sent quietly and not counted), or -1 when a flush is
+     * already running.
      */
     fun flush(
         user: () -> OutboxUser?,
@@ -637,33 +1098,48 @@ internal class Outbox(
 
     private fun flushLocked(userNow: () -> OutboxUser?, deliverer: OutboxDeliverer, disabled: () -> Boolean): Int {
         val started = epoch.get()
-        expireOld()
-        val first = userNow() ?: return 0
+        val first = userNow()
+        expireOld(first)
+        // Withdrawn by the person (in this process or one before): deleted, never sent.
+        removeWithdrawn()
+        if (first == null) return 0
+        val staged = synchronized(lock) { HashSet(sending) }
         // Reports for this project saved for another server: deleted, never sent.
-        store.removeWhere { it.projectKey == first.projectKey && it.scope != first.scope }.forEach {
+        store.removeWhere { it.id !in staged && it.projectKey == first.projectKey && it.scope != first.scope }.forEach {
             emit(OutboxEvent.Expired(OutboxExpiry.HOST_CHANGE, 1))
         }
         if (disabled()) return 0
-        // A reset in an earlier process gave a new install ID: its reports go.
-        store.removeWhere { it.projectKey == first.projectKey && it.scope == first.scope && it.installId != first.installId }.forEach {
-            emit(OutboxEvent.Expired(OutboxExpiry.SIGN_OUT, 1))
-        }
-        val ids = store.items().filter { it.projectKey == first.projectKey && it.scope == first.scope }.map { it.id }
+        // A report saved under an earlier install ID (a reset came since) stays: it's sent with its own.
+        val mine = store.items().filter { it.projectKey == first.projectKey && it.scope == first.scope }
+        // The API's limit answered a resend not long ago: nothing goes until it ends (the others would meet it too).
+        if (rateLimited(mine)) return 0
+        val ids = mine.map { it.id }
         var sent = 0
         for (id in ids) {
-            if (stopRequested || epoch.get() != started) break
+            if (stopRequested || epoch.get() != started || disabled()) break
             val user = userNow() ?: break
             if (user.scope != first.scope) break
             val k = key(create = false)
+            var withdrawnGone = false
             val item = synchronized(lock) {
                 if (stopRequested || epoch.get() != started) return sent
-                val wait = backoff[id]
-                if (wait != null && wait.second > wallClock()) return@synchronized null
+                if (id in sending) return@synchronized null
                 val it = store.item(id) ?: return@synchronized null
-                if (!belongs(it, user, k)) return@synchronized null
+                // Withdrawn since the flush began: deleted, never sent.
+                if (store.withdrawn.contains(it.idempotencyKey)) {
+                    withdrawnGone = store.remove(id)
+                    return@synchronized null
+                }
+                if (isWaiting(it)) return@synchronized null
+                if (!maySend(it, user, k)) return@synchronized null
                 flushingId = id
                 it
-            } ?: continue
+            }
+            if (withdrawnGone) {
+                emit(OutboxEvent.Changed)
+                emit(OutboxEvent.WithdrawnUnsent)
+            }
+            if (item == null) continue
             val jpeg = when (val s = store.screenshot(item)) {
                 OutboxScreenshot.None -> null
                 is OutboxScreenshot.Data -> s.bytes
@@ -673,54 +1149,73 @@ internal class Outbox(
                 }
                 OutboxScreenshot.Missing -> {
                     unclaim()
-                    if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.REFUSED, 1))
+                    if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.UNREADABLE, 1))
                     continue
                 }
             }
-            // Its images, as saved: one gone or changed, and it can't go as it was (refused, as a missing screenshot).
+            // Its images, as saved: one gone or changed, and it can't go as it was (deleted unread, as a missing screenshot).
             val images = store.images(item)
             if (images == null) {
                 unclaim()
-                if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.REFUSED, 1))
+                if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.UNREADABLE, 1))
                 continue
             }
             if (epoch.get() != started) {
                 unclaim()
                 break
             }
+            // The session of now goes only with a report made by the same person signed in; one whose sign-in ended
+            // goes without (same identity only: [belongs]).
+            val session = if (item.customer != null && k != null && item.customer == customer(user, k)) user.sessionToken else null
             val result = try {
                 deliverer.deliver(
                     item,
                     jpeg,
                     images,
                     identityToken = if (item.who == ANON) null else user.identityToken,
-                    sessionToken = if (item.customer == null) null else user.sessionToken,
+                    sessionToken = session,
                 )
             } catch (_: Throwable) {
                 Delivery.Later
             }
             if (result is Delivery.Sent) {
                 val removed = synchronized(lock) {
-                    backoff.remove(id)
                     flushingId = null
                     store.remove(id)
                 }
-                if (removed) {
+                // One saved under an earlier install ID (the person before a reset) goes quietly: the person now never
+                // sees "N pieces of saved feedback sent" nor gets an event for it.
+                val current = try {
+                    userNow()?.installId == item.installId
+                } catch (_: Throwable) {
+                    false
+                }
+                if (removed && current) {
                     sent++
                     emit(OutboxEvent.Sent(maxOf(0L, (wallClock() - item.createdAt) / 1000)))
                 }
                 continue
             }
             unclaim()
+            // Withdrawn while it was on its way and it didn't arrive: not kept (what follows finds it gone).
+            if (store.withdrawn.contains(item.idempotencyKey) && store.remove(id)) {
+                emit(OutboxEvent.Changed)
+                emit(OutboxEvent.WithdrawnUnsent)
+            }
             if (epoch.get() != started) break
             when (result) {
                 Delivery.NoNetwork -> return sent
-                Delivery.Later -> backOff(id)
+                Delivery.Later -> backOff(item)
                 Delivery.Invalid -> if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.REFUSED, 1))
                 is Delivery.Status -> when {
-                    result.status == 429 -> return sent
+                    // The API's limit: online, but not now. It waits (and the rest with it) rather than going again at
+                    // the next trigger.
+                    result.status == 429 -> {
+                        backOff(item, rateLimited = true)
+                        return sent
+                    }
                     result.status == 403 && result.code != PintivError.FEATURE_OFF_CODE -> return sent
-                    result.status in 500..599 || result.status == 408 || result.status == 401 -> backOff(id)
+                    result.status in 500..599 || result.status == 408 || result.status == 401 -> backOff(item)
                     else -> if (store.remove(id)) emit(OutboxEvent.Expired(OutboxExpiry.REFUSED, 1))
                 }
                 Delivery.Sent -> Unit
@@ -733,24 +1228,48 @@ internal class Outbox(
         synchronized(lock) { flushingId = null }
     }
 
-    private fun backOff(id: String) = synchronized(lock) {
-        val failures = (backoff[id]?.first ?: 0) + 1
-        val delay = minOf(3_600_000L, 30_000L shl minOf(failures - 1, 7))
-        backoff[id] = failures to wallClock() + delay
+    /** Whether [item] is backing off now. A time more than the longest back-off ahead (the clock was set back) isn't kept. */
+    private fun isWaiting(item: OutboxItem): Boolean {
+        val wait = item.retryAt - wallClock()
+        return wait in 1..MAX_BACKOFF_MILLIS
     }
 
-    private fun expireOld() {
-        val gone = synchronized(lock) { store.removeExpired(keeping = setOfNotNull(flushingId)) }
-        if (gone.isNotEmpty()) emit(OutboxEvent.Expired(OutboxExpiry.AGE, gone.size))
+    /** 30 s, doubling, 1 h at most; written to the report's file (a relaunch keeps it). */
+    private fun backOff(item: OutboxItem, rateLimited: Boolean = false) = synchronized(lock) {
+        val current = store.item(item.id) ?: return@synchronized
+        val failures = current.failures + 1
+        val delay = minOf(MAX_BACKOFF_MILLIS, 30_000L shl minOf(failures - 1, 7))
+        val until = wallClock() + delay
+        store.update(current.backedOff(failures, until, if (rateLimited) until else current.limitedUntil))
     }
 
-    /** Whether [item] may be listed and sent for [user] now. */
+    /** Whether a `429` holds every report of [scope] back now (a time too far ahead, the clock set back, doesn't). */
+    private fun rateLimited(items: List<OutboxItem>): Boolean {
+        val now = wallClock()
+        return items.any { (it.limitedUntil - now) in 1..MAX_BACKOFF_MILLIS }
+    }
+
+    /**
+     * Deletes the reports older than 7 days: `userChanged` for one made by an identified user who isn't the one
+     * identified now ([user]), else `age`.
+     */
+    private fun expireOld(user: OutboxUser?) {
+        val gone = synchronized(lock) { store.removeExpired(keeping = busyLocked()) }
+        if (gone.isEmpty()) return
+        val k = if (user == null) null else key(create = false)
+        val changed = gone.count { it.who != ANON && user != null && it.projectKey == user.projectKey && (k == null || it.who != who(user, k)) }
+        if (gone.size - changed > 0) emit(OutboxEvent.Expired(OutboxExpiry.AGE, gone.size - changed))
+        if (changed > 0) emit(OutboxEvent.Expired(OutboxExpiry.USER_CHANGED, changed))
+    }
+
+    /**
+     * Whether [item] is listed for [user] now (My feedback's "Waiting to send", its thumbnail, Discard): saved under the
+     * installation ID of now (a `reset()` since gave a new one: never listed to the next person), made by the same
+     * identity (or both nobody identified), and, when it was made signed in, by the same person signed in now. A report
+     * someone else may have written is never shown.
+     */
     private fun belongs(item: OutboxItem, user: OutboxUser, key: SecretKey?): Boolean {
-        if (item.projectKey != user.projectKey || item.scope != user.scope || item.installId != user.installId) return false
-        if (item.who == UNKNOWN) return false
-        // Dropped by a reset or sign-out in this process (its files may not be gone yet).
-        val e = epoch.get()
-        if (e > 0 && (item.process != PROCESS || item.epoch < e)) return false
+        if (!sameProject(item, user) || item.installId != user.installId) return false
         if (key == null) {
             // No hashing key (none made yet, or it can't be read): only a report of nobody, for nobody.
             return item.who == ANON && item.customer == null && user.identityToken == null
@@ -758,6 +1277,29 @@ internal class Outbox(
         if (item.who != who(user, key)) return false
         if (item.customer != null && item.customer != customer(user, key)) return false
         return true
+    }
+
+    /**
+     * Whether [item] may be sent now, wider than [belongs] so a report never gets stuck. It always goes with its own
+     * installation ID (a reset since never holds it back). An anonymous one (nobody identified when it was made) goes
+     * as it was made, anonymously, whoever is identified now. An identified one waits for the same `sub` (or expires
+     * at 7 days as `userChanged`). The sign-in it was made in never holds it back: without the same person signed in
+     * now, it goes without a session.
+     */
+    private fun maySend(item: OutboxItem, user: OutboxUser, key: SecretKey?): Boolean {
+        if (!sameProject(item, user)) return false
+        if (item.who == ANON) return true
+        if (key == null) return false
+        return item.who == who(user, key)
+    }
+
+    /** The same project and server, not `unknown`, and not dropped by a feedback sign-out in this process. */
+    private fun sameProject(item: OutboxItem, user: OutboxUser): Boolean {
+        if (item.projectKey != user.projectKey || item.scope != user.scope) return false
+        if (item.who == UNKNOWN) return false
+        // Dropped by a sign-out in this process (its files may not be gone yet).
+        val e = epoch.get()
+        return !(e > 0 && (item.process != PROCESS || item.epoch < e))
     }
 
     private fun who(user: OutboxUser, key: SecretKey): String {
@@ -773,7 +1315,7 @@ internal class Outbox(
 
     private fun key(create: Boolean): SecretKey? = synchronized(keyLock) {
         if (forgetPending) {
-            // A reset's key is never read back: until its delete succeeds, there is no key at all.
+            // A forgotten key is never read back: until its delete succeeds, there is no key at all.
             val deleted = try {
                 keys.delete()
                 true
@@ -790,7 +1332,7 @@ internal class Outbox(
         } catch (_: Throwable) {
             null
         }
-        // A reset meanwhile: this key is the old one.
+        // Forgotten meanwhile: this key is the old one.
         if (forgetPending) return@synchronized null
         cachedKey = k
         k
@@ -821,6 +1363,9 @@ internal class Outbox(
     companion object {
         const val ANON: String = "anon"
         const val UNKNOWN: String = "unknown"
+
+        /** The longest back-off between resends of one report. */
+        const val MAX_BACKOFF_MILLIS: Long = 3_600_000
 
         /** This process: a report saved by another one is never "this epoch". */
         val PROCESS: String = UUID.randomUUID().toString()

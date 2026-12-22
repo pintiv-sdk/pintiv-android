@@ -143,6 +143,43 @@ public enum class Author(public val wireName: String) {
     }
 }
 
+/** What kind of author a [SdkByline] names (`SdkByline.kind`). */
+@PintivInternalApi
+public enum class BylineKind(public val wireName: String) {
+    YOU("you"),
+    IDENTIFIED("identified"),
+    TESTER("tester"),
+    TEAM("team"),
+    ;
+
+    internal companion object {
+        /** The kind sent as [name], or null for an unknown one (the byline is then left out). */
+        fun fromWire(name: Any?): BylineKind? = entries.firstOrNull { it.wireName == name }
+    }
+}
+
+/**
+ * Who wrote it, as the server shows it to this caller (`SdkByline`): a display name and its initial, shown as they are.
+ * The SDK keeps no naming rules of its own. Null on a pin, thread or reply from a server without bylines (then
+ * [Author] decides, as before).
+ */
+@PintivInternalApi
+public class SdkByline internal constructor(
+    public val kind: BylineKind,
+    /** The display name: 1 to 160 code points. */
+    public val name: String,
+    /** The name's first character, for the avatar: 1 to 16 code points. */
+    public val initial: String,
+) {
+    // Never the name or the initial: logs carry kinds and counts only.
+    override fun toString(): String = "SdkByline($kind)"
+
+    override fun equals(other: Any?): Boolean =
+        other is SdkByline && other.kind == kind && other.name == name && other.initial == initial
+
+    override fun hashCode(): Int = (kind.hashCode() * 31 + name.hashCode()) * 31 + initial.hashCode()
+}
+
 /** One pin on the screen (`SdkPin`). [x] and [y] are 0 to 1 across and down the screenshot. */
 @PintivInternalApi
 public class SdkPin internal constructor(
@@ -167,6 +204,8 @@ public class SdkPin internal constructor(
     public val preview: String,
     /** What the pin points at in the app's view tree (`PinAnchor`), when it was sent with one. */
     public val anchor: SdkPinAnchor? = null,
+    /** Who wrote it, as the server shows it; null from a server without bylines. */
+    public val byline: SdkByline? = null,
 ) {
     override fun toString(): String = "SdkPin(#$number)"
 }
@@ -207,6 +246,10 @@ public class SdkThreadReply internal constructor(
     public val createdAt: String,
     /** Its images' links (your own replies only), in order; at most 3. */
     public val imageUrls: List<String> = emptyList(),
+    /** Its reactions, any emoji: only those someone gave, in the order first given, at most 21 (👍 is ordinary here). */
+    public val reactions: List<ReviewReaction> = emptyList(),
+    /** Who wrote it, as the server shows it; null from a server without bylines. */
+    public val byline: SdkByline? = null,
 ) {
     override fun toString(): String = "SdkThreadReply($author)"
 }
@@ -231,6 +274,13 @@ public class SdkThread internal constructor(
     public val reactions: List<SdkReaction>,
     /** The comment's images' links (your own feedback only), in order; at most 3. */
     public val imageUrls: List<String> = emptyList(),
+    /**
+     * Every emoji given on the feedback (any one emoji, not only the five), in the order first given, at most 21; 👍 is
+     * the upvote ([upvotes], [upvoted]).
+     */
+    public val emojiReactions: List<ReviewReaction> = emptyList(),
+    /** Who wrote it, as the server shows it; null from a server without bylines. */
+    public val byline: SdkByline? = null,
 ) {
     override fun toString(): String = "SdkThread($author, ${replies.size} replies)"
 }
@@ -268,6 +318,11 @@ public class ReactionState internal constructor(
     public val reactions: List<SdkReaction>,
     public val upvotes: Int,
     public val upvoted: Boolean,
+    /**
+     * The emoji given now, as the answer lists them (those nobody gave left out). Called with one of the five's keys,
+     * the server answers with the five only: any other emoji the feedback has isn't in it.
+     */
+    public val emojiReactions: List<ReviewReaction> = emptyList(),
 ) {
     override fun toString(): String = "ReactionState(${reactions.size} reactions, $upvotes, $upvoted)"
 }
@@ -291,6 +346,10 @@ internal object PinsParser {
     const val MAX_REPLIES: Int = 200
     const val MAX_STATUSES: Int = 12
     const val MAX_PREVIEW: Int = 140
+
+    /** `SdkByline`'s limits, in code points: the name, and its initial. */
+    const val MAX_BYLINE_NAME: Int = 160
+    const val MAX_BYLINE_INITIAL: Int = 16
     const val MAX_VERSION_CHARS: Int = 64
     const val MAX_SCREEN_CHARS: Int = 200
     const val MAX_QUERY_VERSIONS: Int = 20
@@ -454,7 +513,28 @@ internal object PinsParser {
             upvoted = o.opt("upvoted") == true,
             preview = (o.opt("preview") as? String)?.let { ApiClient.clip(it, MAX_PREVIEW) } ?: "",
             anchor = anchor(o.optJSONObject("anchor")),
+            byline = byline(o.opt("byline")),
         )
+    }
+
+    /**
+     * Reads `SdkByline` as the server sent it (no naming rules here): null when it's missing or malformed (an unknown
+     * kind, a name that isn't 1 to 160 code points, an initial that isn't 1 to 16), and then [Author] decides.
+     */
+    fun byline(v: Any?): SdkByline? = try {
+        val o = v as? JSONObject
+        val kind = BylineKind.fromWire(o?.opt("kind"))
+        val name = o?.opt("name") as? String
+        val initial = o?.opt("initial") as? String
+        if (kind == null || name == null || initial == null || name.isBlank() || initial.isBlank() ||
+            ApiClient.codePoints(name) !in 1..MAX_BYLINE_NAME || ApiClient.codePoints(initial) !in 1..MAX_BYLINE_INITIAL
+        ) {
+            null
+        } else {
+            SdkByline(kind, name, initial)
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     /** Reads `PinAnchor`; null when it's missing or malformed (the pin then goes by its x and y). */
@@ -520,6 +600,8 @@ internal object PinsParser {
                 replies = replies,
                 reactions = reactions(o.optJSONArray("reactions"), upvotes, upvoted),
                 imageUrls = imageUrls(o.optJSONArray("images")),
+                emojiReactions = ReviewPinsParser.reactions(o.optJSONArray("reactions")),
+                byline = byline(o.opt("byline")),
             )
         }
     } catch (_: Throwable) {
@@ -537,6 +619,8 @@ internal object PinsParser {
             text = ApiClient.clip(text, MAX_TEXT_CHARS),
             createdAt = (o.opt("createdAt") as? String)?.let { ApiClient.clip(it, 64) } ?: "",
             imageUrls = imageUrls(o.optJSONArray("images")),
+            reactions = ReviewPinsParser.reactions(o.optJSONArray("reactions")),
+            byline = byline(o.opt("byline")),
         )
     }
 
@@ -568,6 +652,24 @@ internal object PinsParser {
     }
 
     /** Reads `SdkReactionState`; null when it isn't an object, `upvoted` is missing or `reactions` isn't an array. */
+    /**
+     * An emoji route's answer: `SdkReactionState` on the feedback (with its upvotes) or `SdkReplyReactionState` on a
+     * reply (no upvotes: 0 and false). Null when it isn't an object or `reactions` isn't an array.
+     */
+    fun emojiReactionState(body: ByteArray): ReactionState? = try {
+        val o = JSONObject(String(body, Charsets.UTF_8))
+        val a = o.optJSONArray("reactions")
+        if (a == null) {
+            null
+        } else {
+            val upvotes = count(o.opt("upvotes"))
+            val upvoted = o.opt("upvoted") == true
+            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted, ReviewPinsParser.reactions(a))
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     fun reactionState(body: ByteArray): ReactionState? = try {
         val o = JSONObject(String(body, Charsets.UTF_8))
         val upvoted = o.opt("upvoted") as? Boolean
@@ -576,7 +678,7 @@ internal object PinsParser {
             null
         } else {
             val upvotes = count(o.opt("upvotes"))
-            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted)
+            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted, ReviewPinsParser.reactions(a))
         }
     } catch (_: Throwable) {
         null

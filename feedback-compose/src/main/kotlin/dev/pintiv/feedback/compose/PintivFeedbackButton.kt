@@ -11,6 +11,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.semantics.Role
+import dev.pintiv.feedback.core.PintivFailSafe
 import dev.pintiv.feedback.core.PintivFeedbackButtons
 import java.lang.ref.WeakReference
 
@@ -24,12 +25,24 @@ import java.lang.ref.WeakReference
  * TalkBack). A Material `Button` has its own `onClick`: call `Pintiv.feedback(placement = "settings")` there instead.
  * Uses Compose Foundation's `clickable`, which every app with Material has.
  */
-public fun Modifier.pintivFeedbackButton(placement: String? = null): Modifier = composed {
-    val holder = remember { FeedbackButtonBounds() }
-    this
-        .onGloballyPositioned { holder.coordinates = WeakReference(it) }
-        .clickable(role = Role.Button) { PintivFeedbackButtons.tapped(holder.boundsOnScreen(), placement) }
-}
+public fun Modifier.pintivFeedbackButton(placement: String? = null): Modifier =
+    PintivFailSafe.value(PintivFailSafe.Part.BUTTON, "compose feedback button", this) {
+        composed {
+            // remember is composable (never inside a try); the rest is guarded: an error leaves the content as it was.
+            val holder = remember { FeedbackButtonBounds() }
+            PintivFailSafe.value(PintivFailSafe.Part.BUTTON, "compose feedback button setup", this) {
+                this
+                    .onGloballyPositioned { c ->
+                        PintivFailSafe.run(PintivFailSafe.Part.BUTTON, "compose feedback button position") { holder.coordinates = WeakReference(c) }
+                    }
+                    .clickable(role = Role.Button) {
+                        PintivFailSafe.run(PintivFailSafe.Part.BUTTON, "compose feedback button tap") {
+                            PintivFeedbackButtons.tapped(holder.boundsOnScreen(), placement)
+                        }
+                    }
+            }
+        }
+    }
 
 /** The modifier's node: its last placed bounds on screen. */
 internal class FeedbackButtonBounds {

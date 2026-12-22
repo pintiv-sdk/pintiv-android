@@ -3,8 +3,16 @@ package dev.pintiv.feedback.ui
 /** One emoji reaction on a piece of feedback (the API's `SdkReaction`): its key, how many gave it, whether you did. */
 internal data class PinReaction(val key: String, val count: Int, val mine: Boolean)
 
-/** A reaction's answer: all five reactions now, with the upvotes (👍 is the upvote). */
-internal data class ReactionsState(val reactions: List<PinReaction>, val upvotes: Int, val upvoted: Boolean)
+/**
+ * A reaction's answer: all five reactions now, with the upvotes (👍 is the upvote), and [emoji], the emoji given as the
+ * answer lists them (called with one of the five's keys, the five only).
+ */
+internal data class ReactionsState(
+    val reactions: List<PinReaction>,
+    val upvotes: Int,
+    val upvoted: Boolean,
+    val emoji: List<ReviewReactionUi> = emptyList(),
+)
 
 /**
  * The thread card's reactions: chips only once given (a count of 1 or more, never "👍 0"), yours
@@ -35,6 +43,11 @@ internal object ReactionRules {
     /** [list] after you add ([on]) or take back your [key], as shown at once before the server answers. */
     fun toggled(list: List<PinReaction>, key: String, on: Boolean): List<PinReaction> = list.map { r ->
         if (r.key != key || r.mine == on) r else r.copy(count = (r.count + if (on) 1 else -1).coerceAtLeast(0), mine = on)
+    }
+
+    /** The five as emoji reactions (a server that sent the five's keys only), those given, in the API's order. */
+    fun emojiOf(list: List<PinReaction>): List<ReviewReactionUi> = list.mapNotNull { r ->
+        EMOJI[r.key]?.takeIf { r.count > 0 || r.mine }?.let { ReviewReactionUi(it, r.count.coerceAtLeast(0), r.mine) }
     }
 
     /** Whether [key] is yours now. */

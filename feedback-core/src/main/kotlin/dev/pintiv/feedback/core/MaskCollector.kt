@@ -12,12 +12,23 @@ import android.widget.TextView
 /**
  * Walks a window's view tree on the main thread and returns the rectangles to mask, in window pixels.
  *
- * Masked: password text fields (by input type or transformation), views marked `pintivMasked = true`, every
- * web view not marked `pintivMasked = false`, and what a [PintivViewMaskSource] reports inside a view it handles
- * (Compose). Fails closed: past [MAX_VIEWS] views or [MAX_MASKS] masks the walk returns null, and the capture
- * returns no screenshot rather than one that might miss a mask.
+ * What is masked follows [hiding] (the project's Screenshot privacy). At [ScreenshotHiding.STANDARD] (the default):
+ * sensitive fields ([SensitiveFields]: password input types or transformations, and password, one-time code and card
+ * autofill hints), views marked `pintivMasked = true`, every web view not marked `pintivMasked = false`, views pintiv
+ * can't see into (Flutter, Compose without `feedback-compose`), and what a [PintivViewMaskSource] reports inside a
+ * view it handles (Compose). At [ScreenshotHiding.SECURE_FIELDS_ONLY]: the same without the app's own marks
+ * (`pintivMasked = true`, and `Modifier.pintivMask()` through [PintivHidingMaskSource]). At [ScreenshotHiding.NONE]:
+ * password and one-time-code fields only ([SensitiveFields.isAlwaysCovered], and what a [PintivHidingMaskSource]
+ * reports at that level; a Compose view whose source can't read it is masked whole), and the walk still finds the
+ * surfaces the capture copies. Fails closed: past [MAX_VIEWS] views or
+ * [MAX_MASKS] masks the walk returns null, and the capture returns no screenshot rather than one that might miss a
+ * mask.
  */
-internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
+@OptIn(PintivCaptureInternalApi::class)
+internal class MaskCollector(
+    private val sources: List<PintivViewMaskSource>,
+    private val hiding: ScreenshotHiding = ScreenshotHiding.STANDARD,
+) {
     class TooManyException : Exception()
 
     var viewsVisited: Int = 0
@@ -57,9 +68,7 @@ internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
             if (v.visibility != View.VISIBLE && v.animation == null) continue
             // A running LayoutTransition draws views that are leaving, which the walk can't reach: fail closed.
             if (v is ViewGroup && v.layoutTransition?.isRunning == true) throw TransitionRunningException()
-            val marked = v.pintivMasked
-            val masked = insideMasked || marked == true || isPasswordField(v) || (v is WebView && marked != false) ||
-                isSelfDrawingHost(v)
+            val masked = insideMasked || isMasked(v, hiding)
             if (masked) {
                 add(rectOf(v), out)
                 // The box covers everything inside it, unless the view lets its children draw outside its bounds.
@@ -69,18 +78,16 @@ internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
             // A SurfaceView's content is a separate surface, outside the window's own; a TextureView's isn't drawn by
             // a software canvas. The capture copies both separately.
             if (v is SurfaceView) surfaceViews.add(v) else if (v is TextureView) textureViews.add(v)
-            val source = sources.firstOrNull { safeHandles(it, v) } ?: if (ComposeMasks.isComposeHost(v)) {
-                ComposeMasks.MissingSource
-            } else {
-                null
-            }
+            val source = sourceFor(v)
             if (source != null) {
                 val found = ArrayList<PxRect>()
                 val ok = try {
-                    source.collect(v) { l, t, r, b ->
+                    val sink = PintivViewMaskSource.MaskSink { l, t, r, b ->
                         if (found.size >= MAX_MASKS) throw TooManyException()
                         found.add(PxRect(l, t, r, b))
                     }
+                    // A source that doesn't follow the level reports all it finds: over-masking, never under.
+                    if (source is PintivHidingMaskSource) source.collect(v, sink, hiding) else source.collect(v, sink)
                 } catch (e: TooManyException) {
                     throw e
                 } catch (_: Throwable) {
@@ -96,6 +103,20 @@ internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
             }
             if (v is ViewGroup) pushChildren(v, stack, false)
         }
+    }
+
+    /**
+     * Who reads inside [v], if anyone. At [ScreenshotHiding.NONE] only a source that follows the level
+     * ([PintivHidingMaskSource]: pintiv's Compose source, which then reports password and one-time-code fields only)
+     * is asked, and a Compose view without one isn't masked whole: nothing but those fields is masked there.
+     */
+    private fun sourceFor(v: View): PintivViewMaskSource? {
+        val found = if (hiding == ScreenshotHiding.NONE) {
+            sources.firstOrNull { it is PintivHidingMaskSource && safeHandles(it, v) }
+        } else {
+            sources.firstOrNull { safeHandles(it, v) }
+        }
+        return found ?: fallbackSource(hiding, ComposeMasks.isComposeHost(v))
     }
 
     private fun pushChildren(v: ViewGroup, stack: ArrayDeque<Pair<View, Boolean>>, insideMasked: Boolean) {
@@ -121,6 +142,27 @@ internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
         const val MAX_VIEWS: Int = 20_000
         const val MAX_MASKS: Int = 1_000
 
+        /**
+         * Whether [v] itself is masked at [hiding] (its children aside). The app's own mark (`pintivMasked = true`)
+         * counts at [ScreenshotHiding.STANDARD] only; sensitive fields, web views (unless opted out with
+         * `pintivMasked = false`) and views pintiv can't see into at [ScreenshotHiding.STANDARD] and
+         * [ScreenshotHiding.SECURE_FIELDS_ONLY]; password and one-time-code fields only at [ScreenshotHiding.NONE]
+         * (`pintivMasked = false` never unmasks them).
+         */
+        fun isMasked(v: View, hiding: ScreenshotHiding): Boolean {
+            if (hiding == ScreenshotHiding.NONE) return SensitiveFields.isAlwaysCovered(v)
+            val marked = v.pintivMasked
+            if (marked == true && hiding == ScreenshotHiding.STANDARD) return true
+            return SensitiveFields.isSensitive(v) || (v is WebView && marked != false) || isSelfDrawingHost(v)
+        }
+
+        /**
+         * The source for a view no source handles: [ComposeMasks.MissingSource] (masked whole) for a Compose host,
+         * except at [ScreenshotHiding.NONE], where nothing but detected password and one-time-code fields is masked.
+         */
+        fun fallbackSource(hiding: ScreenshotHiding, composeHost: Boolean): PintivViewMaskSource? =
+            if (composeHost && hiding != ScreenshotHiding.NONE) ComposeMasks.MissingSource else null
+
         fun isPasswordInputType(inputType: Int): Boolean {
             val cls = inputType and InputType.TYPE_MASK_CLASS
             val variation = inputType and InputType.TYPE_MASK_VARIATION
@@ -136,18 +178,12 @@ internal class MaskCollector(private val sources: List<PintivViewMaskSource>) {
 
         /**
          * UI toolkits that draw their own widgets into one view (Flutter), where the view walk can't find password
-         * fields: masked whole, matched by class name so pintiv doesn't depend on them.
+         * fields: masked whole, matched by class name so pintiv doesn't depend on them
+         * ([MatchedClassNames.FLUTTER_HOSTS], kept by this module's consumer rules; a subclass counts too).
          */
-        private val SELF_DRAWING_HOSTS = setOf(
-            "io.flutter.embedding.android.FlutterView",
-            "io.flutter.embedding.android.FlutterSurfaceView",
-            "io.flutter.embedding.android.FlutterTextureView",
-            "io.flutter.view.FlutterView",
-        )
+        fun isSelfDrawingHost(v: View): Boolean = MatchedClassNames.isNamedAny(v.javaClass, MatchedClassNames.FLUTTER_HOSTS)
 
-        fun isSelfDrawingHost(v: View): Boolean = isSelfDrawingClass(v.javaClass.name)
-
-        fun isSelfDrawingClass(name: String): Boolean = name in SELF_DRAWING_HOSTS
+        fun isSelfDrawingClass(name: String): Boolean = name in MatchedClassNames.FLUTTER_HOSTS
 
         fun isPasswordField(v: View): Boolean {
             if (v !is TextView) return false

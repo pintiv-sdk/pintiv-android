@@ -53,11 +53,13 @@ internal object FeedbackFlow {
         }
 
         override fun postDelayed(r: Runnable, delayMillis: Long) {
-            main.postDelayed(r, delayMillis)
+            // Guarded, with [r] as the message's token so that [cancel] still finds it (postAtTime with a token is API 1).
+            main.postAtTime(safeRunnable("flow") { r.run() }, r, SystemClock.uptimeMillis() + delayMillis)
         }
 
         override fun cancel(r: Runnable) {
             main.removeCallbacks(r)
+            main.removeCallbacksAndMessages(r)
         }
     }
 
@@ -65,14 +67,59 @@ internal object FeedbackFlow {
     val drafts = DraftStore({ SystemClock.elapsedRealtime() }, mainScheduler)
 
     /** `Pintiv.reset()`: the kept draft goes, an open flow closes keeping nothing, and the network draft is forgotten. */
-    fun onReset() {
-        // Nothing held or waiting is sent for the user before.
+    fun onReset(ticket: Int = -1) {
+        // The comments held for Undo or queued go to the outbox for the person who wrote them (sent later as them,
+        // never listed to the next person); then nothing held or waiting is sent from this flow.
+        keepHeldForSender(ticket)
         dropHeld()
         drafts.clear()
         PinsEnvironment.reset()
         // At once: the next user never sees the previous one's screen, not even while the app settles.
         session?.let { close(it, immediate = true) }
         NetworkSender.forget()
+    }
+
+    /**
+     * The fail-safe's shutdown (an error of pintiv's own): an open flow closes at once (a comment held behind the Sent
+     * toast still uploads, as at any close). Main thread.
+     */
+    fun closeForFailSafe() {
+        val s = session ?: return
+        // The window goes first, on its own, whatever the rest of the close does.
+        try {
+            s.dialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        close(s, immediate = true)
+    }
+
+    /** Whether a reset has something of the flow's to forget: an open flow, a kept draft, a comment held or queued. */
+    fun hasSomethingToForget(): Boolean =
+        session != null || queue.isNotEmpty() || inFlight != null || drafts.holdsDraft
+
+    /**
+     * `Pintiv.reset()`: each comment still held for Undo or queued (not yet handed to the network) is kept for the
+     * person who wrote it ([ticket]: the network's, taken before the reset), quietly.
+     */
+    private fun keepHeldForSender(ticket: Int) {
+        if (ticket < 0) return
+        val pending = ArrayList<Draft>()
+        session?.held?.let { h -> if (h.state == HoldState.HOLDING) h.draft?.let { pending.add(it) } }
+        for (q in queue) if (q.state == HoldState.QUEUED) q.draft?.let { pending.add(it) }
+        if (pending.isEmpty()) return
+        val current = sender
+        for (d in pending) {
+            try {
+                SubmissionBuilder.prepare(
+                    d, AndroidImageCodec, { r -> decoder().post(safeRunnable("keep held send") { r.run() }) },
+                    { r -> main.post(safeRunnable("keep held send") { r.run() }) },
+                ) { sub ->
+                    if (sub != null) safely("keep held") { current.keepForSender(ticket, sub) }
+                }
+            } catch (t: Throwable) {
+                UiLog.w("keeping a held comment failed: ${t.javaClass.simpleName}")
+            }
+        }
     }
 
     /**
@@ -175,6 +222,9 @@ internal object FeedbackFlow {
         } catch (_: Throwable) {
             false
         }
+        // The app's identity may cover the person's update emails (the config's `updates`): no pintiv sign-in then.
+        s.appUpdatesEmail = appUpdatesEmail()
+        readAppName(s, activity.applicationContext)
         // A session stored on an earlier launch is read off the main thread; the composer updates when it's known.
         if (!s.signedIn) {
             safely("signed in") {
@@ -197,8 +247,23 @@ internal object FeedbackFlow {
         // Pins: decided once per open, from the config and the install's level. The app's version is
         // read on the background thread, before anything pins does there.
         s.pinsSetup = PinsEnvironment.setup()
+        // App Review (a tester build with it on): this screen's key as its captures send it, read from the config in
+        // memory. Nothing is fetched until pin mode shows.
+        s.reviewSetup = safelyOr<ReviewSetup?>("review pins open setup", null) {
+            ReviewPinsEnvironment.setup(ScreenKeys.key(activity, screenId ?: activity.javaClass.simpleName))
+        }
         s.features = FeaturesEnvironment.setup()
         if (s.pinsSetup != null) readAppVersion(s, activity.applicationContext)
+        // Sample feedback: only with a sandbox key and the config's switch (on screen only, never sent). The app's tab
+        // bar is looked for once, now, for its label (at most 2,000 views).
+        s.samples = SandboxSamplesEnvironment.setup(activity.applicationContext)
+        if (s.samples != null) {
+            s.navBarTopOnScreen = try {
+                TourAnchors.navBarTop(activity.window?.decorView)
+            } catch (_: Throwable) {
+                null
+            }
+        }
         val kept = drafts.take(scope)
         if (kept != null) {
             restore(s, kept)
@@ -215,8 +280,44 @@ internal object FeedbackFlow {
         s.captureOrientation = activity.resources.configuration.orientation
         // The view tree's identities and frames in the same frame as the capture: one bounded walk.
         s.anchors = dev.pintiv.feedback.core.AnchorCapture.snapshot(activity)
-        PintivCapture.capture(activity) { result -> safely("capture result") { onCaptured(s, result, screenId) } }
+        // Screenshot privacy: the level of the config in use now (the open asked for a fresh one first).
+        s.screenshotHiding = ScreenshotHidingEnvironment.level()
+        captureFor(s, java.lang.ref.WeakReference(activity), screenId, 0)
     }
+
+    /**
+     * Feedback's masked capture. One capture runs at a time: while another is running (App Review's, in a tester
+     * build), this one waits for it (50 ms at a time, [BUSY_RETRIES] times at most) instead of going text-only.
+     */
+    private fun captureFor(s: Session, ref: java.lang.ref.WeakReference<Activity>, screenId: String?, attempt: Int) {
+        val activity = ref.get()
+        if (activity == null || s.closed || session !== s) return
+        PintivCapture.capture(activity, ScreenshotHidingEnvironment.options(s.screenshotHiding)) { result ->
+            safely("capture result") {
+                val busy = result is CaptureResult.Unavailable && result.reason == dev.pintiv.feedback.core.UnavailableReason.BUSY
+                if (busy && attempt < BUSY_RETRIES && !s.closed && session === s) {
+                    mainScheduler.postDelayed(Runnable { safely("capture retry") { captureFor(s, ref, screenId, attempt + 1) } }, 50)
+                } else {
+                    onCaptured(s, result, screenId)
+                }
+            }
+        }
+    }
+
+    /** The app's name, for the Updates popover ("From your … account"): read off the main thread, never logged. */
+    private fun readAppName(s: Session, app: android.content.Context?) {
+        val ctx = app ?: return
+        offMain(Runnable {
+            s.appName = try {
+                UpdatesRules.appName(ctx.applicationInfo?.loadLabel(ctx.packageManager))
+            } catch (_: Throwable) {
+                null
+            }
+        })
+    }
+
+    /** Feedback's capture waits at most this many times 50 ms for another capture to end. */
+    private const val BUSY_RETRIES: Int = 60
 
     private fun readAppVersion(s: Session, app: android.content.Context?) {
         val ctx = app ?: return
@@ -290,7 +391,10 @@ internal object FeedbackFlow {
                 s.pins = PinState(decoded.width, decoded.height)
                 s.mode = OverlayMode.SCREENSHOT
                 s.stage = Stage.PLACING
-                s.draft = Draft(jpeg, result.width, result.height, appMasks, screenId, scope = scope, capture = s.captureFacts)
+                s.draft = Draft(
+                    jpeg, result.width, result.height, appMasks, screenId, scope = scope, capture = s.captureFacts,
+                    screenshotHiding = s.screenshotHiding,
+                )
                 FlowStats.lastScreenshotRecycled = false
                 show(s)
             } else {
@@ -314,14 +418,16 @@ internal object FeedbackFlow {
     /** Decodes [jpeg] on the background thread and hands the bitmap (or null) back on the main thread. */
     private fun decodeOffMain(jpeg: ByteArray, done: (Bitmap?) -> Unit) {
         decoder().post {
-            val bmp = try {
-                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                })
-            } catch (_: Throwable) {
-                null
+            safely("screenshot decode") {
+                val bmp = try {
+                    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply {
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    })
+                } catch (_: Throwable) {
+                    null
+                }
+                main.post { safely("decoded") { done(bmp) } }
             }
-            main.post { safely("decoded") { done(bmp) } }
         }
     }
 
@@ -329,6 +435,12 @@ internal object FeedbackFlow {
     private fun restore(s: Session, d: Draft) {
         s.draft = d
         s.signedIn = s.signedIn || d.wantsUpdates
+        // A kept draft's choice was made under the app's identity for one person: for anyone else (or no one) now,
+        // the server decides again.
+        if (d.updatesChoiceFor != UpdatesRules.ownerKey(s.appUpdatesEmail)) {
+            d.updatesChoice = null
+            d.updatesChoiceFor = null
+        }
         host?.emit(PintivEvent.DRAFT_RESTORED)
         val jpeg = d.screenshotJpeg
         if (jpeg == null) {
@@ -364,18 +476,20 @@ internal object FeedbackFlow {
             close(s)
             return
         }
-        val theme = host?.theme ?: PintivTheme.DEFAULT
+        val hostTheme = host?.theme ?: PintivTheme.DEFAULT
         try {
             // A framework theme, not the host activity's: the host's fonts and text styles never reach the overlay.
-            // In dark mode the comment sheet is dark too; the frozen screen keeps the app's theme.
+            // In dark mode (the app's, or Branding's forced theme) the comment sheet is dark too; the frozen screen keeps
+            // the app's theme, with Branding's accent of the mode on its pins, border and tint.
             val night = ChooserPalette.isNight(activity)
-            val sheetTheme = SheetTheme.of(theme, night)
-            val frameworkTheme = if (sheetTheme === SheetTheme.DARK) {
+            val sheetTheme = SheetTheme.of(hostTheme, night)
+            val theme = BrandingEnvironment.apply(hostTheme, night)
+            val frameworkTheme = if (SheetTheme.isDark(sheetTheme)) {
                 android.R.style.Theme_Material_NoActionBar
             } else {
                 android.R.style.Theme_Material_Light_NoActionBar
             }
-            val themed = android.view.ContextThemeWrapper(activity, frameworkTheme)
+            val themed = BrandingEnvironment.themed(activity, frameworkTheme, night)
             // An app that hides the status bar itself keeps it hidden: pintiv neither hides nor shows it then.
             val hostShowsBar = try {
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -495,6 +609,8 @@ internal object FeedbackFlow {
 
     private fun setStage(s: Session, stage: Stage) {
         if (s.closed) return
+        // The Updates popover belongs to the dock: any other stage closes it.
+        if (stage != Stage.COMPOSING && stage != Stage.PINNED) s.updatesPopover = false
         s.stage = stage
         root(s)?.applyStage()
         countComposer(s)
@@ -510,6 +626,10 @@ internal object FeedbackFlow {
     /** The back gesture: it steps back one screen, and cancels from the first. Ignored while sending. */
     private fun onBack(s: Session) {
         if (s.closed) return
+        // Your feedback's ⋮ menu or Delete's question open: back closes it (Cancel) first.
+        if (root(s)?.pinsLayer?.onBack() == true) return
+        // App Review's review pin thread open: back closes it first.
+        if (root(s)?.reviewLayer?.onBack() == true) return
         // "Send without the screenshot?" open: back keeps it (the default).
         if (root(s)?.closeScreenshotConfirm() == true) {
             host?.emit(PintivEvent.SCREENSHOT_REMOVE_CANCELLED, dev.pintiv.feedback.PintivEventProperties(via = "keep"))
@@ -633,7 +753,7 @@ internal object FeedbackFlow {
             override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
                 current.send(submission) { outcome ->
                     // Sent, or saved on the device to send later: either way the kept draft goes.
-                    if (outcome.isSuccess || outcome == SendOutcome.SavedOffline) {
+                    if (outcome.isSuccess || outcome.isSaved) {
                         main.post { safely("sent draft") { drafts.dropIfKey(submission.idempotencyKey) } }
                     }
                     done(outcome)
@@ -641,9 +761,15 @@ internal object FeedbackFlow {
             }
         }
         val started = controller.send(d.comment, tracked) { done ->
-            SubmissionBuilder.prepare(d, AndroidImageCodec, { decoder().post(it) }, { main.post(it) }, done)
+            SubmissionBuilder.prepare(
+                d, AndroidImageCodec, { r -> decoder().post(safeRunnable("send prepare") { r.run() }) },
+                { r -> main.post(safeRunnable("send prepare") { r.run() }) }, done,
+            )
         }
         if (!started) return
+        SandboxSamples.noteReportSent(dev.pintiv.feedback.Pintiv.currentProjectKey)
+        // Send tapped: the next reset() is a full one.
+        safely("reset note") { dev.pintiv.feedback.net.PintivNetwork.noteSomethingToForget() }
         s.sendCountsItself = current.countsItsOwnEvents
         host?.emit(if (retry) PintivEvent.TRY_AGAIN_TAPPED else PintivEvent.SEND_TAPPED)
         if (!retry) emitCommentSent(s, d)
@@ -671,12 +797,15 @@ internal object FeedbackFlow {
             }
             SendState.SAVED -> {
                 // Offline: no connection, so the report was saved on the device: the sheet closes as after a send, and
-                // "Saved. Sends when you're back online." shows. It isn't "sent": "Go to the screen" doesn't count it.
+                // "Saved on your device. We'll send it when you're back online." shows ("Saved. Sends in a little
+                // while." when the server was busy: online, 429 or 5xx). It isn't "sent": "Go to the screen" doesn't
+                // count it.
                 // Only this comment's own kept copy goes (one kept after a failed pin-mode upload stays).
+                val later = s.send?.lastOutcome == SendOutcome.SavedLater
                 s.draft?.let { drafts.dropIfKey(it.idempotencyKey) }
                 Haptics.sent(root)
                 close(s)
-                OfflineOutbox.reportSaved()
+                OfflineOutbox.reportSaved(later)
                 return
             }
             SendState.FAILED -> {
@@ -742,8 +871,10 @@ internal object FeedbackFlow {
         root(s)?.render()
         root(s)?.let { r ->
             r.post {
-                @Suppress("DEPRECATION")
-                r.announceForAccessibility(r.context.getString(R.string.pintiv_screenshot_removed))
+                safely("dock announce") {
+                    @Suppress("DEPRECATION")
+                    r.announceForAccessibility(r.context.getString(R.string.pintiv_screenshot_removed))
+                }
                 safely("dock focus") { r.dock.focusField() }
             }
         }
@@ -779,6 +910,7 @@ internal object FeedbackFlow {
         s.held?.let { releaseHeld(it) }
         val sent = SentComment(d.pin, d)
         sent.owner = java.lang.ref.WeakReference(s)
+        sent.offlineAtSend = Connectivity.isOffline
         DockRules.remember(s.sent, sent)
         s.held = sent
         // Only this comment's own kept copy goes (one kept after a failed upload stays for the next open).
@@ -793,6 +925,10 @@ internal object FeedbackFlow {
         root?.clearPinForNext()
         root?.refreshSentMarkers()
         root?.applyStage()
+        // Sample feedback: a 🔥 and a sample reply land on it (on screen only; the comment goes as always).
+        root?.samplesCommentSent(sent.pin, d.comment)
+        // Send tapped: the next reset() is a full one.
+        safely("reset note") { dev.pintiv.feedback.net.PintivNetwork.noteSomethingToForget() }
         val hold = when {
             retry -> 0L
             else -> holdForTests ?: DockRules.holdMillis(root?.context?.let { accessibilityOn(it) } == true)
@@ -823,7 +959,7 @@ internal object FeedbackFlow {
                 screenshot = DockRules.screenshotProp(d.hasScreenshot, s.screenshotRemovedByPerson),
                 imagesCount = d.images.size,
                 drew = d.drawing.marks.isNotEmpty() || d.drawing.hides.isNotEmpty(),
-                updates = d.wantsUpdates,
+                updates = UpdatesRules.commentSentUpdates(s.appUpdatesEmail != null, d.updatesChoice, d.wantsUpdates),
             ),
         )
     }
@@ -835,6 +971,9 @@ internal object FeedbackFlow {
         sent.release = null
         sent.state = HoldState.QUEUED
         sent.owner?.get()?.let { s -> if (s.held === sent) s.held = null }
+        // Test feedback is on its way: Sample feedback is done for this key in this launch (the server's `sandboxSamples`
+        // turns false; a cached config may still say true).
+        SandboxSamples.noteReportSent(dev.pintiv.feedback.Pintiv.currentProjectKey)
         queue.addLast(sent)
         pump()
     }
@@ -857,11 +996,15 @@ internal object FeedbackFlow {
             h.release = null
             h.state = HoldState.UNDONE
             h.draft = null
+            h.images = emptyList()
+            InstantPins.landed(h, null)
         }
         session?.held = null
         for (q in queue) {
             q.state = HoldState.UNDONE
             q.draft = null
+            q.images = emptyList()
+            InstantPins.landed(q, null)
         }
         queue.clear()
         // The one uploading: its answer changes nothing, and it's never kept for whoever comes next.
@@ -869,6 +1012,8 @@ internal object FeedbackFlow {
             f.controller?.abandon()
             f.state = HoldState.UNDONE
             f.draft = null
+            f.images = emptyList()
+            InstantPins.landed(f, null)
         }
         inFlight = null
     }
@@ -887,8 +1032,12 @@ internal object FeedbackFlow {
             next.controller = c
             val current = sender
             next.countsItself = current.countsItsOwnEvents
+            next.deletesItself = current.deletesWithdrawnItself
             val started = c.send(d.comment, tracked(current)) { done ->
-                SubmissionBuilder.prepare(d, AndroidImageCodec, { decoder().post(it) }, { main.post(it) }, done)
+                SubmissionBuilder.prepare(
+                    d, AndroidImageCodec, { r -> decoder().post(safeRunnable("send prepare") { r.run() }) },
+                    { r -> main.post(safeRunnable("send prepare") { r.run() }) }, done,
+                )
             }
             if (started) return
             inFlight = null
@@ -901,7 +1050,7 @@ internal object FeedbackFlow {
     private fun tracked(current: FeedbackSender) = object : FeedbackSender {
         override fun send(submission: Submission, done: (SendOutcome) -> Unit) {
             current.send(submission) { outcome ->
-                if (outcome.isSuccess || outcome == SendOutcome.SavedOffline) {
+                if (outcome.isSuccess || outcome.isSaved) {
                     main.post { safely("sent draft") { drafts.dropIfKey(submission.idempotencyKey) } }
                 }
                 done(outcome)
@@ -912,28 +1061,185 @@ internal object FeedbackFlow {
     private fun onHeldState(sent: SentComment, state: SendState) {
         // Dropped (a reset, another key or host): nothing more of it.
         if (sent.state == HoldState.UNDONE) return
-        when (state) {
-            SendState.IDLE, SendState.SENDING, SendState.STILL_SENDING -> return
-            SendState.SENT -> {
-                sent.state = HoldState.SENT
-                if (!sent.countsItself) host?.emit(PintivEvent.SUBMITTED)
-                sent.draft = null
-            }
-            SendState.SAVED -> {
-                // No connection: saved on the device (images too), it sends itself when the connection is back.
-                sent.state = HoldState.SAVED
-                sent.draft = null
-                val s = sent.owner?.get()
-                if (s != null && !s.closed && session === s) showNote(s, R.string.pintiv_toast_saved_offline) else OfflineOutbox.reportSaved()
-            }
-            SendState.FAILED -> {
-                sent.state = HoldState.FAILED
-                if (!sent.countsItself || sent.controller?.lastOutcome == SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
-                heldFailed(sent)
+        if (state == SendState.IDLE || state == SendState.SENDING || state == SendState.STILL_SENDING) return
+        // Its upload has ended: its images were only for its thread until then.
+        sent.images = emptyList()
+        if (sent.deleted) {
+            deletedUploadEnded(sent, state)
+        } else {
+            when (state) {
+                SendState.SENT -> {
+                    sent.state = HoldState.SENT
+                    if (!sent.countsItself) host?.emit(PintivEvent.SUBMITTED)
+                    sent.draft = null
+                    // Landed: its server ID opens its real thread from now on, and what waited for it goes now.
+                    landedNow(sent, submissionIdOf(sent))
+                }
+                SendState.SAVED -> {
+                    // No connection: saved on the device (images too), it sends itself when the connection is back.
+                    sent.state = HoldState.SAVED
+                    sent.draft = null
+                    InstantPins.landed(sent, null)
+                    // Online at Send: retried quietly, nothing shown. Offline at Send: today's words
+                    // ("Sends in a little while" when the server answered busy after all).
+                    if (InstantPins.savedShows(sent.offlineAtSend)) {
+                        val later = sent.controller?.lastOutcome == SendOutcome.SavedLater
+                        val s = sent.owner?.get()
+                        if (s != null && !s.closed && session === s) {
+                            showNote(s, if (later) R.string.pintiv_toast_saved_later else R.string.pintiv_toast_saved_offline)
+                        } else {
+                            OfflineOutbox.reportSaved(later)
+                        }
+                    } else {
+                        OfflineOutbox.reportSavedQuietly()
+                    }
+                }
+                SendState.FAILED -> {
+                    sent.state = HoldState.FAILED
+                    if (!sent.countsItself || sent.controller?.lastOutcome == SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
+                    InstantPins.landed(sent, null)
+                    heldFailed(sent)
+                }
+                else -> Unit
             }
         }
         if (inFlight === sent) inFlight = null
         pump()
+    }
+
+    /** The server's ID for [sent]'s feedback, from its send's answer, or null. */
+    private fun submissionIdOf(sent: SentComment): String? = (sent.controller?.lastOutcome as? SendOutcome.Response)?.submissionId
+
+    /** [sent] landed as [id]: what waited for it (an archive, a reply, a reaction, its open thread) goes now. */
+    private fun landedNow(sent: SentComment, id: String?) {
+        InstantPins.landed(sent, id)
+        val s = sent.owner?.get() ?: return
+        if (s.closed || session !== s) return
+        // Sample feedback's "Your feedback" box was its pin's only until now: from here its real thread opens.
+        if (id != null) root(s)?.samplesOwnLanded(sent)
+    }
+
+    /**
+     * The person deleted [sent] while it was on its way, and its upload has now ended: landed, it's deleted on the
+     * server (counted once the server took it); otherwise nothing of it is left (out of the outbox, never put back in
+     * the field nor kept), counted as deleted now.
+     */
+    private fun deletedUploadEnded(sent: SentComment, state: SendState) {
+        sent.draft = null
+        when (state) {
+            SendState.SENT -> {
+                sent.state = HoldState.SENT
+                if (!sent.countsItself) host?.emit(PintivEvent.SUBMITTED)
+                val id = submissionIdOf(sent)
+                InstantPins.landed(sent, null)
+                // The network deletes it itself (on the server it was sent to, and counts it then); else it's done here.
+                if (sent.deletesItself) return
+                if (id != null) deleteLanded(id, 1) else UiLog.d("deleted pin landed without an ID")
+            }
+            SendState.SAVED -> {
+                // Saved after all (the outbox didn't know yet): taken out again; it never sends (counted then).
+                sent.state = HoldState.SAVED
+                InstantPins.landed(sent, null)
+                sent.key?.let { k -> safely("withdraw") { sender.outbox?.withdraw(k) } }
+            }
+            else -> {
+                sent.state = HoldState.FAILED
+                // Refused by the server: counted as ever. Stopped here because it was deleted (never handed over): not.
+                if (!sent.countsItself && sent.controller?.lastOutcome != SendOutcome.LocalFailure) host?.emit(PintivEvent.SUBMIT_FAILED)
+                InstantPins.landed(sent, null)
+                // Nothing of it reached the server: as Undo.
+                host?.emit(PintivEvent.COMMENT_UNDONE)
+            }
+        }
+    }
+
+    /** A pin deleted during its upload landed as [id]: deleted on the server now, tried a few times at most. */
+    private fun deleteLanded(id: String, attempt: Int) {
+        val client = PinsEnvironment.client() ?: return UiLog.d("deleted pin: no pins client")
+        try {
+            client.deleteFeedback(id) { answer ->
+                safely("delete landed") {
+                    when {
+                        answer is PinsAnswer.Ok -> host?.emit(PintivEvent.COMMENT_DELETED)
+                        // Off for pins: nothing more. Not found may only mean the server doesn't list it yet: tried again.
+                        (answer as? PinsAnswer.Failed)?.failure == PinsFailure.FEATURE_OFF -> UiLog.d("deleted pin: feature off")
+                        attempt < InstantPins.DELETE_TRIES ->
+                            main.postDelayed({ safely("delete landed") { deleteLanded(id, attempt + 1) } }, InstantPins.deleteRetryMillis(attempt))
+                        else -> UiLog.d("deleted pin: delete failed $attempt times")
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            failed("delete landed pin", t)
+        }
+    }
+
+    /**
+     * Delete on a comment sent in this pin mode that hasn't landed ([InstantPins.Delete]): its pin goes at once, and it's
+     * never sent (held: as Undo; queued: out of the queue; on its way or saved: out of the outbox, and deleted on the
+     * server if it lands anyway). False when there's nothing to delete this way (the caller shows today's failure).
+     */
+    fun deleteSent(sent: SentComment): Boolean {
+        val s = sent.owner?.get()
+        when (InstantPins.delete(sent.state, sent.serverId, sent.deleted)) {
+            InstantPins.Delete.AS_UNDO -> {
+                sent.release?.let { main.removeCallbacks(it) }
+                sent.release = null
+                sent.state = HoldState.UNDONE
+                sent.draft = null
+                if (s != null) {
+                    if (s.held === sent) s.held = null
+                    s.toastHide?.let { main.removeCallbacks(it) }
+                    if (!s.closed) root(s)?.hideToast()
+                }
+                // As Undo: nothing was sent, and it's counted as Undo is.
+                host?.emit(PintivEvent.COMMENT_UNDONE)
+            }
+            InstantPins.Delete.DROP_UNSENT -> {
+                queue.remove(sent)
+                sent.state = HoldState.UNDONE
+                sent.draft = null
+                // Never handed over: nothing was sent, as Undo.
+                host?.emit(PintivEvent.COMMENT_UNDONE)
+            }
+            InstantPins.Delete.WITHDRAW -> {
+                sent.deleted = true
+                // Out of the outbox (on the device, after a relaunch too): never sent again. Saved on the device, the
+                // outbox counts it (taken out unsent, or deleted on the server if a flush sent it meanwhile); on its way,
+                // it's decided when its upload ends.
+                sent.key?.let { k -> safely("withdraw") { sender.outbox?.withdraw(k) } }
+                if (sent.state == HoldState.SAVED && !sent.offlineAtSend) OfflineOutbox.forgetQuiet()
+            }
+            InstantPins.Delete.ON_SERVER, InstantPins.Delete.NONE -> return false
+        }
+        sent.images = emptyList()
+        InstantPins.landed(sent, null)
+        if (s != null) {
+            s.sent.remove(sent)
+            if (!s.closed && session === s) {
+                root(s)?.refreshSentMarkers()
+                root(s)?.samplesSentGone(sent)
+            }
+        }
+        return true
+    }
+
+    /** A sent comment's pin changed (archived, put back, deleted on the server): the frozen screen draws it again. */
+    fun sentChanged(sent: SentComment) {
+        val s = sent.owner?.get() ?: return
+        if (s.closed || session !== s) return
+        root(s)?.refreshSentMarkers()
+    }
+
+    /**
+     * A comment sent in this pin mode was tapped: Sample feedback's "Your feedback" box while it's that box's pin and
+     * hasn't landed; otherwise its thread, from its own words (pins on).
+     */
+    fun sentPinTapped(s: Session, sent: SentComment) {
+        if (s.closed || session !== s || !InstantPins.opens(sent)) return
+        val r = root(s) ?: return
+        if (InstantPins.sampleBoxOpens(sent) && r.samplesOpenOwn(sent)) return
+        r.pinsLayer?.openSent(sent)
     }
 
     /**
@@ -953,7 +1259,15 @@ internal object FeedbackFlow {
             announce(s, root(s)?.context?.getString(R.string.pintiv_error_send))
         } else {
             drafts.keep(d)
-            s?.let { if (!it.closed && session === it) showNote(it, R.string.pintiv_toast_kept) }
+            s?.let {
+                if (!it.closed && session === it) {
+                    showNote(it, R.string.pintiv_toast_kept)
+                    // Kept for the next open, not sent: its pin and its thread go from this screen.
+                    it.sent.remove(sent)
+                    root(it)?.pinsLayer?.closeSentThread(sent)
+                    root(it)?.refreshSentMarkers()
+                }
+            }
         }
         sent.draft = null
     }
@@ -962,12 +1276,15 @@ internal object FeedbackFlow {
     private fun putBack(s: Session, sent: SentComment, d: Draft) {
         s.draft = d
         if (s.held === sent) s.held = null
-        // Its "you" pin goes: it's being written again, not sent.
+        // Its "you" pin goes: it's being written again, not sent (its thread, if open, closes).
         s.sent.remove(sent)
+        root(s)?.pinsLayer?.closeSentThread(sent)
         root(s)?.hideToast()
         s.toastHide?.let { main.removeCallbacks(it) }
         sent.pin?.let { p -> root(s)?.restorePin(p) }
         root(s)?.refreshSentMarkers()
+        // Sample feedback: the comment came back, so its card and the timed 🔥 and reply go.
+        root(s)?.samplesCommentUndone()
         setStage(s, Stage.COMPOSING)
         root(s)?.dock?.focusField()
     }
@@ -975,10 +1292,13 @@ internal object FeedbackFlow {
     /** The next comment's draft: the same screenshot, masks, drawing and updates choice; no text, no pin. */
     private fun nextDraft(d: Draft): Draft = Draft(
         d.screenshotJpeg, d.imageWidth, d.imageHeight, d.appMasks, d.screenId, scope = d.scope, capture = d.capture,
+        screenshotHiding = d.screenshotHiding,
     ).also { n ->
         n.replaceMasks(d.customerMasks)
         n.drawing = d.drawing
         n.wantsUpdates = d.wantsUpdates
+        n.updatesChoice = d.updatesChoice
+        n.updatesChoiceFor = d.updatesChoiceFor
     }
 
     private fun showSentToast(s: Session, withUndo: Boolean, millis: Long, textRes: Int = R.string.pintiv_toast_sent) {
@@ -1015,6 +1335,8 @@ internal object FeedbackFlow {
         sent.release = null
         sent.state = HoldState.UNDONE
         sent.draft = null
+        sent.images = emptyList()
+        InstantPins.landed(sent, null)
         s.sent.remove(sent)
         host?.emit(PintivEvent.COMMENT_UNDONE)
         // The next comment hadn't started (its pin would have released this one): its empty draft goes.
@@ -1027,8 +1349,10 @@ internal object FeedbackFlow {
         if (text == null) return
         val root = root(s) ?: return
         root.post {
-            @Suppress("DEPRECATION")
-            root.announceForAccessibility(text)
+            safely("sheet announce") {
+                @Suppress("DEPRECATION")
+                root.announceForAccessibility(text)
+            }
         }
     }
 
@@ -1037,6 +1361,97 @@ internal object FeedbackFlow {
         val d = s.draft
         if (d != null && d.comment.isNotBlank()) drafts.keep(d)
         close(s)
+    }
+
+    // ---- Updates ----
+
+    /** Where update emails go when the app's identity covers the person (the config's `updates`); null otherwise. */
+    private fun appUpdatesEmail(): String? = try {
+        signInClient.appUpdatesEmail()
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Follows the app's identity while feedback is open: when it no longer covers the person (signed out of the app, or
+     * someone else identified), the popover goes and a choice made under it is dropped (the server decides again;
+     * pintiv's own sign-in is offered). When the person is now covered, Updates is on. True when it changed.
+     */
+    private fun syncAppUpdates(s: Session): Boolean {
+        val now = appUpdatesEmail()
+        val before = s.appUpdatesEmail
+        if (!UpdatesRules.dropsChoice(before, now)) return false
+        s.appUpdatesEmail = now
+        s.updatesPopover = false
+        s.draft?.updatesChoice = null
+        s.draft?.updatesChoiceFor = null
+        return true
+    }
+
+    /**
+     * The dock's Updates chip. When the app's identity covers the person: while updates are on, the popover shows (or
+     * goes, on a second tap); while they're off, the tap turns them back on and shows the popover. Never pintiv's
+     * sign-in for them. Otherwise, as before: sign-in when not signed in, nothing when signed in.
+     */
+    private fun updatesTapped(s: Session) {
+        if (s.closed || s.send?.isBusy == true) return
+        syncAppUpdates(s)
+        val d = s.draft
+        when (UpdatesRules.chipTapped(s.appUpdatesEmail != null, d?.updatesChoice, s.updatesPopover, s.signedIn)) {
+            UpdatesTap.OPEN_SIGN_IN -> return openSignIn(s)
+            UpdatesTap.NOTHING -> Unit
+            UpdatesTap.HIDE_POPOVER -> s.updatesPopover = false
+            UpdatesTap.SHOW_POPOVER -> showUpdatesPopover(s)
+            UpdatesTap.TURN_ON -> {
+                d?.updatesChoice = true
+                d?.updatesChoiceFor = UpdatesRules.ownerKey(s.appUpdatesEmail)
+                host?.emit(PintivEvent.UPDATES_TOGGLED, dev.pintiv.feedback.PintivEventProperties(via = UpdatesRules.VIA_APP, on = true))
+                // One announcement, so the popover's words don't cut "Updates on." off.
+                showUpdatesPopover(s, prefix = root(s)?.context?.getString(R.string.pintiv_updates_on_spoken)?.let { "$it " }.orEmpty())
+            }
+        }
+        root(s)?.applyStage(animate = false)
+    }
+
+    private fun showUpdatesPopover(s: Session, prefix: String = "") {
+        s.updatesPopover = true
+        host?.emit(PintivEvent.UPDATES_POPOVER_SHOWN)
+        root(s)?.let { r ->
+            r.applyStage(animate = false)
+            r.post { safely("updates popover announce") { r.updatesPopover?.announce(prefix) } }
+        }
+    }
+
+    /** A tap on the popover ("Tap to turn off"): update emails off for this feedback; the chip shows plain "Updates". */
+    private fun updatesPopoverTapped(s: Session) {
+        if (s.closed || !s.updatesPopover) return
+        // Another person since it showed: the popover goes, and nothing is toggled for them.
+        if (syncAppUpdates(s)) return root(s)?.applyStage(animate = false) ?: Unit
+        val d = s.draft
+        s.updatesPopover = false
+        if (d != null && UpdatesRules.popoverTurnsOff(s.appUpdatesEmail != null, d.updatesChoice, popoverShown = true)) {
+            d.updatesChoice = false
+            d.updatesChoiceFor = UpdatesRules.ownerKey(s.appUpdatesEmail)
+            host?.emit(PintivEvent.UPDATES_TOGGLED, dev.pintiv.feedback.PintivEventProperties(via = UpdatesRules.VIA_APP, on = false))
+            announce(s, root(s)?.context?.getString(R.string.pintiv_updates_off_spoken))
+        }
+        root(s)?.applyStage(animate = false)
+    }
+
+    /** The popover closes without a change: a touch outside it, another chip, typing, Send. */
+    private fun hideUpdatesPopover(s: Session) {
+        if (!s.updatesPopover) return
+        s.updatesPopover = false
+        root(s)?.applyStage(animate = false)
+    }
+
+    /** The popover's two lines: "Updates go to <email>", "From your <app> account. Tap to turn off." */
+    private fun updatesPopoverText(s: Session): Pair<String, String>? {
+        val email = s.appUpdatesEmail ?: return null
+        val ctx = root(s)?.context ?: return null
+        val app = s.appName
+        return ctx.getString(R.string.pintiv_updates_popover_title, email) to
+            if (app != null) ctx.getString(R.string.pintiv_updates_popover_detail, app) else ctx.getString(R.string.pintiv_updates_popover_detail_no_app)
     }
 
     // ---- Sign-in ----
@@ -1048,7 +1463,8 @@ internal object FeedbackFlow {
     }
 
     private fun openSignIn(s: Session) {
-        if (s.signedIn || methods().isEmpty() || s.send?.isBusy == true) return
+        // Never for a person the app's identity covers: their updates go to the app's email.
+        if (s.signedIn || s.appUpdatesEmail != null || appUpdatesEmail() != null || methods().isEmpty() || s.send?.isBusy == true) return
         s.signInStep = SignInView.Step.CHOOSE
         s.signInEmail = ""
         host?.emit(PintivEvent.SIGN_IN_SHOWN)
@@ -1064,6 +1480,7 @@ internal object FeedbackFlow {
         s.signedIn = true
         s.draft?.wantsUpdates = true
         if (!signInClient.countsItsOwnEvents) host?.emit(PintivEvent.SIGN_IN_COMPLETED)
+        host?.emit(PintivEvent.UPDATES_TOGGLED, dev.pintiv.feedback.PintivEventProperties(via = UpdatesRules.VIA_PINTIV, on = true))
         announce(s, root(s)?.context?.getString(R.string.pintiv_signin_done))
         setStage(s, Stage.COMPOSING)
     }
@@ -1141,12 +1558,27 @@ internal object FeedbackFlow {
 
         override fun signInMethods(): List<SignInMethod> = methods()
         override fun pinsSetup(): PinsSetup? = s.pinsSetup
+        override fun reviewSetup(): ReviewSetup? = s.reviewSetup
         override fun pinsScreen(): String? = s.draft?.screenId
         override fun runningVersion(): String? = s.appVersion
         override fun emit(event: PintivEvent, properties: dev.pintiv.feedback.PintivEventProperties) {
             host?.emit(event, properties)
         }
-        override fun showUpdatesRow(): Boolean = methods().isNotEmpty()
+        override fun updatesChip(): UpdatesChip {
+            // Follows the app's identity on every render (it may have identified someone else, or the config's answer
+            // for this person came in after feedback opened).
+            syncAppUpdates(s)
+            return UpdatesRules.chip(methods().isNotEmpty(), s.signedIn, s.appUpdatesEmail != null, s.draft?.updatesChoice)
+        }
+
+        override fun updatesPopoverText(): Pair<String, String>? {
+            syncAppUpdates(s)
+            return updatesPopoverText(s)
+        }
+
+        override fun onUpdatesPopoverTapped() = updatesPopoverTapped(s)
+
+        override fun onUpdatesPopoverDismissed() = hideUpdatesPopover(s)
 
         // Composer
         override fun onCommentFocused() {
@@ -1156,7 +1588,10 @@ internal object FeedbackFlow {
 
         override fun onCommentChanged(text: String) {
             val d = s.draft ?: return
+            val typed = text != d.comment
             d.comment = text.take(Draft.MAX_COMMENT_CHARS)
+            // Typing closes the Updates popover (nothing changes). After the draft took the text: the dock binds it.
+            if (typed) hideUpdatesPopover(s)
             // The tour's comment-box tip: typing is its step.
             root(s)?.onCommentTyped(text)
             s.similar?.onTextChanged(d.comment)
@@ -1176,6 +1611,7 @@ internal object FeedbackFlow {
 
         override fun onTypeChosen(type: FeedbackType?) {
             val d = s.draft ?: return
+            hideUpdatesPopover(s)
             if (s.send?.isBusy == true) return
             d.type = type
             if (type != null) host?.emit(PintivEvent.TYPE_CHOSEN)
@@ -1189,10 +1625,13 @@ internal object FeedbackFlow {
             setStage(s, Stage.REVIEW)
         }
 
-        override fun onUpdates() = openSignIn(s)
+        override fun onUpdates() = updatesTapped(s)
 
         /** The Screenshot chip opens the screenshot's review (Hide, Draw, Remove), as on the web and iOS. */
+        override fun onMoreChip() = hideUpdatesPopover(s)
+
         override fun onScreenshotChip() {
+            hideUpdatesPopover(s)
             val d = s.draft ?: return
             if (s.send?.isBusy == true || !d.hasScreenshot || s.bitmap == null) return
             host?.emit(PintivEvent.SCREENSHOT_REVIEWED)
@@ -1211,7 +1650,10 @@ internal object FeedbackFlow {
             }
         }
 
-        override fun onImagesChip() = pickImages(s)
+        override fun onImagesChip() {
+            hideUpdatesPopover(s)
+            pickImages(s)
+        }
 
         override fun onRemoveImage(index: Int) {
             val d = s.draft ?: return
@@ -1262,6 +1704,7 @@ internal object FeedbackFlow {
         }
 
         override fun onDrawChip() {
+            hideUpdatesPopover(s)
             val r = root(s) ?: return
             if (s.send?.isBusy == true || r.drawingLayer == null || s.draft?.hasScreenshot != true) return
             r.hideKeyboard()
@@ -1281,7 +1724,12 @@ internal object FeedbackFlow {
             val r = root(s) ?: return
             PoweredBy.open(r) { host?.emit(it) }
         }
-        override fun onSend() = send(s, retry = false)
+        override fun onSend() {
+            hideUpdatesPopover(s)
+            // The choice sent is the person's now: another person since it was made drops it.
+            syncAppUpdates(s)
+            send(s, retry = false)
+        }
         override fun onTryAgain() = send(s, retry = true)
         override fun onClose() = keepAndClose(s)
 
@@ -1402,8 +1850,13 @@ internal object FeedbackFlow {
         val d = s.dialog
         s.dialog = null
         val removeOverlay = {
+            // Each on its own: a release that fails never leaves pintiv's overlay window on the app.
             try {
+                dev.pintiv.feedback.core.PintivFailSafe.checkFault("overlay release")
                 d?.root?.release()
+            } catch (_: Throwable) {
+            }
+            try {
                 d?.dismiss()
             } catch (_: Throwable) {
             }

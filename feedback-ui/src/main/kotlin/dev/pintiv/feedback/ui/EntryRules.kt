@@ -158,7 +158,7 @@ internal object EntryCalls {
 
 /**
  * What a Send feedback button does now: [action], the [where] it resolved to (null without `buttons`), and for Ask
- * first the ideas board link (null: the chooser offers "Point out something" alone).
+ * first the ideas board's URL (null: the chooser offers "Point out something" alone).
  */
 internal class FeedbackPlan(val action: EntryAction, val where: ButtonWhere?, val boardUrl: String? = null) {
     /** Ask first's chooser: "Point out something" following [where], then the ideas board when there's a link. */

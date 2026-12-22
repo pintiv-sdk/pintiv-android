@@ -106,7 +106,7 @@ internal class ScreenshotView(
             if (handedBack) return false
             if (draggingPin || panning || scaling || downOnPin || longPressed) return false
             // Pins on: a tap with a thread open only closes it (PinsLayer decides).
-            if (tapInterceptor?.invoke(e.x, e.y) == true) return true
+            if (intercepts(e.x, e.y)) return true
             val t = transform ?: return false
             val p = OverlayGeometry.viewToImage(e.x, e.y, t, shift, imageW, imageH) ?: return false
             placePin(p, viaAccessibility = false)
@@ -316,6 +316,12 @@ internal class ScreenshotView(
     /** Pins on: asked first on a tap that would place the pin; true when it took the tap. */
     var tapInterceptor: ((Float, Float) -> Boolean)? = null
 
+    /** Sample feedback: asked before [tapInterceptor] (an open sample card closes, and the tap drops nothing). */
+    var samplesTapInterceptor: (() -> Boolean)? = null
+
+    private fun intercepts(x: Float, y: Float): Boolean =
+        samplesTapInterceptor?.invoke() == true || tapInterceptor?.invoke(x, y) == true
+
     /** Where a point 0 to 1 across and down the screenshot is now, in view pixels (zoom, pan and shift included). */
     fun normalizedToView(nx: Double, ny: Double): Pair<Float, Float>? {
         val t = transform ?: return null
@@ -364,9 +370,11 @@ internal class ScreenshotView(
             duration = 250
             interpolator = DecelerateInterpolator()
             addUpdateListener {
-                shift = it.animatedValue as Float
-                listener.onPinMoved()
-                invalidate()
+                safely("pin shift animation") {
+                    shift = it.animatedValue as Float
+                    listener.onPinMoved()
+                    invalidate()
+                }
             }
             start()
         }
@@ -424,10 +432,12 @@ internal class ScreenshotView(
             duration = 220
             interpolator = OvershootInterpolator(2f)
             addUpdateListener {
-                val f = it.animatedValue as Float
-                pinScale = 0.5f + 0.5f * f
-                pinAlpha = (f * 2f).coerceAtMost(1f)
-                invalidate()
+                safely("pin drop animation") {
+                    val f = it.animatedValue as Float
+                    pinScale = 0.5f + 0.5f * f
+                    pinAlpha = (f * 2f).coerceAtMost(1f)
+                    invalidate()
+                }
             }
             start()
         }
@@ -453,7 +463,7 @@ internal class ScreenshotView(
             gestures.onTouchEvent(event)
             handleTouch(event)
         } catch (t: Throwable) {
-            UiLog.w("touch failed: ${t.javaClass.simpleName}")
+            failed("overlay touch", t)
         }
         return true
     }
@@ -543,43 +553,45 @@ internal class ScreenshotView(
     // ---- Accessibility ----
 
     /** TalkBack's double-tap: place the pin in the middle (touches never call this; the gestures handle them). */
-    override fun performClick(): Boolean {
+    override fun performClick(): Boolean = safelyOr("pin place click", true) {
         super.performClick()
         // Pins on: with a thread open, the first double-tap only closes it, as a touch does.
-        if (tapInterceptor?.invoke(width / 2f, height / 2f) == true) return true
+        if (intercepts(width / 2f, height / 2f)) return@safelyOr true
         placePinAtCenter()
-        return true
+        true
     }
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        info.addAction(
-            AccessibilityNodeInfo.AccessibilityAction(
-                dev.pintiv.feedback.ui.R.id.pintiv_action_place_pin,
-                context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_place_pin),
-            ),
-        )
-        // Drag to scroll for TalkBack: "Scroll the app first" does the same switch as a drag.
-        if (dragToScroll != null && pins?.hasPin != true) {
+        safely("pin accessibility") {
+            super.onInitializeAccessibilityNodeInfo(info)
             info.addAction(
                 AccessibilityNodeInfo.AccessibilityAction(
-                    dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first,
-                    context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_scroll_first),
+                    dev.pintiv.feedback.ui.R.id.pintiv_action_place_pin,
+                    context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_place_pin),
                 ),
             )
+            // Drag to scroll for TalkBack: "Scroll the app first" does the same switch as a drag.
+            if (dragToScroll != null && pins?.hasPin != true) {
+                info.addAction(
+                    AccessibilityNodeInfo.AccessibilityAction(
+                        dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first,
+                        context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_scroll_first),
+                    ),
+                )
+            }
         }
     }
 
-    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = safelyOr("pin accessibility action", false) {
         if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first) {
-            return dragToScroll?.invoke(null) == true
+            return@safelyOr dragToScroll?.invoke(null) == true
         }
         if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_place_pin) {
-            if (tapInterceptor?.invoke(width / 2f, height / 2f) == true) return true
+            if (intercepts(width / 2f, height / 2f)) return@safelyOr true
             placePinAtCenter()
-            return true
+            return@safelyOr true
         }
-        return super.performAccessibilityAction(action, arguments)
+        super.performAccessibilityAction(action, arguments)
     }
 }
 

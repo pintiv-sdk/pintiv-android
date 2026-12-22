@@ -18,6 +18,11 @@ public class DraftScreenshot(
     public val safeAreaTop: Double,
     public val safeAreaBottom: Double,
     public val keyboardVisible: Boolean,
+    /**
+     * The Screenshot privacy level the screenshot was masked at ([ScreenshotHidingValue]), sent as
+     * `meta.screenshotHiding` with it, for pintiv's product analytics only; null: not sent.
+     */
+    public val screenshotHiding: String? = null,
 ) {
     internal val jpeg: ByteArray = jpeg.copyOf()
     public val byteCount: Int get() = jpeg.size
@@ -78,7 +83,7 @@ internal class DraftContent(
     var pinX: Double? = null,
     var pinY: Double? = null,
     var screenshot: DraftScreenshot? = null,
-    /** `meta.updates`: true when the person asked for update emails, null when they didn't choose. */
+    /** `meta.updates`: true (asked for update emails), false (turned off for this feedback) or null (no choice). */
     var wantsUpdates: Boolean? = null,
     /** `meta.context`: the app's context when the draft was made (fixed, so every retry sends the same body). */
     var context: Map<String, String> = emptyMap(),

@@ -29,9 +29,11 @@ internal class OverlayDialog(
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        configureWindow()
+        safely("overlay dialog setup") {
+            super.onCreate(savedInstanceState)
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            configureWindow()
+        }
     }
 
     private fun configureWindow() {

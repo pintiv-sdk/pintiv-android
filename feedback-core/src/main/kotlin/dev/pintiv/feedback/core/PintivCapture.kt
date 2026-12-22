@@ -1,4 +1,4 @@
-@file:OptIn(PintivDebugApi::class)
+@file:OptIn(PintivDebugApi::class, PintivCaptureInternalApi::class)
 
 package dev.pintiv.feedback.core
 
@@ -53,27 +53,36 @@ public object PintivCapture {
     public fun capture(activity: Activity, options: CaptureOptions = CaptureOptions(), callback: CaptureCallback) {
         var claimed = false
         try {
+            PintivFailSafe.checkFault("capture entry")
             PintivLog.init(activity.applicationInfo)
             if (Looper.myLooper() != Looper.getMainLooper()) {
-                mainHandler.post { callback.onResult(CaptureResult.Unavailable(UnavailableReason.NOT_MAIN_THREAD)) }
+                mainHandler.post { PintivFailSafe.host { callback.onResult(CaptureResult.Unavailable(UnavailableReason.NOT_MAIN_THREAD)) } }
                 return
             }
-            if (!PintivSettings.isCaptureEnabled) {
-                mainHandler.post { callback.onResult(CaptureResult.Unavailable(UnavailableReason.DISABLED)) }
+            // After an error of pintiv's own (the fail-safe tripped), nothing is captured until the process restarts: a
+            // mask that failed to apply must never let content through.
+            if (!PintivSettings.isCaptureEnabled || PintivFailSafe.isTripped) {
+                mainHandler.post { PintivFailSafe.host { callback.onResult(CaptureResult.Unavailable(UnavailableReason.DISABLED)) } }
                 return
             }
             if (!busy.compareAndSet(false, true)) {
-                mainHandler.post { callback.onResult(CaptureResult.Unavailable(UnavailableReason.BUSY)) }
+                mainHandler.post { PintivFailSafe.host { callback.onResult(CaptureResult.Unavailable(UnavailableReason.BUSY)) } }
                 return
             }
             claimed = true
             Session(activity, options, callback).start()
-        } catch (_: Throwable) {
-            // Session.start() reports its own failures; this is for anything before it.
+        } catch (t: Throwable) {
+            // Session.start() reports its own failures; this is for anything before it (reported too, unless memory ran out).
             try {
                 if (claimed) busy.set(false)
-                mainHandler.post { callback.onResult(CaptureResult.Unavailable(UnavailableReason.ERROR)) }
+                mainHandler.post { PintivFailSafe.host { callback.onResult(CaptureResult.Unavailable(UnavailableReason.ERROR)) } }
             } catch (_: Throwable) {
+            }
+            if (t !is OutOfMemoryError) {
+                try {
+                    PintivFailSafe.caught(PintivFailSafe.Part.CAPTURE, t, "capture entry")
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -146,7 +155,7 @@ public object PintivCapture {
         @Volatile
         private var peakBitmapBytes = 0L
         private val sources = ComposeMasks.sources()
-        private val timeout = Runnable { fail(UnavailableReason.TIMEOUT) }
+        private val timeout = PintivFailSafe.runnable(PintivFailSafe.Part.CAPTURE, "capture timeout", Runnable { fail(UnavailableReason.TIMEOUT) })
 
         private inline fun <T> onMain(block: () -> T): T {
             val t0 = SystemClock.elapsedRealtimeNanos()
@@ -162,8 +171,8 @@ public object PintivCapture {
                 onMain { begin() }
             } catch (_: OutOfMemoryError) {
                 fail(UnavailableReason.ERROR)
-            } catch (_: Throwable) {
-                fail(UnavailableReason.ERROR)
+            } catch (t: Throwable) {
+                failed("capture start", t)
             }
         }
 
@@ -195,7 +204,7 @@ public object PintivCapture {
                 Shot(w, method)
             }
 
-            val collector = MaskCollector(sources)
+            val collector = MaskCollector(sources, options.hiding)
             val loc = IntArray(2)
             var surfaceCount = 0
             var textureFrames = 0
@@ -384,8 +393,22 @@ public object PintivCapture {
         private inline fun safely(block: () -> Unit) {
             try {
                 block()
-            } catch (_: Throwable) {
+            } catch (_: OutOfMemoryError) {
                 fail(UnavailableReason.ERROR)
+            } catch (t: Throwable) {
+                failed("capture step", t)
+            }
+        }
+
+        /**
+         * An error of pintiv's own in the capture: the capture ends ([UnavailableReason.ERROR]) and the fail-safe is told
+         * (reported, feedback off until the process restarts). Running out of memory only ends the capture.
+         */
+        private fun failed(site: String, t: Throwable) {
+            fail(UnavailableReason.ERROR)
+            try {
+                PintivFailSafe.caught(PintivFailSafe.Part.CAPTURE, t, site)
+            } catch (_: Throwable) {
             }
         }
 
@@ -410,7 +433,7 @@ public object PintivCapture {
                         if (shots.any { it.window.isSecure || !it.window.root.isAttachedToWindow }) {
                             return@onMain fail(UnavailableReason.SECURE_WINDOW.takeIf { shots.any { s -> s.window.isSecure } } ?: UnavailableReason.COPY_FAILED)
                         }
-                        val collector = MaskCollector(sources)
+                        val collector = MaskCollector(sources, options.hiding)
                         for (s in shots) {
                             val again = collector.collect(s.window.root) ?: return@onMain fail(UnavailableReason.MASKING_FAILED)
                             // The copy may hold any frame between the two walks: each mask spans both positions, and
@@ -422,8 +445,10 @@ public object PintivCapture {
                         }
                         worker().post { compose() }
                     }
-                } catch (_: Throwable) {
+                } catch (_: OutOfMemoryError) {
                     fail(UnavailableReason.ERROR)
+                } catch (t: Throwable) {
+                    failed("capture masks", t)
                 }
             }
         }
@@ -498,8 +523,10 @@ public object PintivCapture {
                     peakBitmapBytes = peakBitmapBytes,
                 )
                 succeed(CaptureResult.Success(jpeg, outW, outH, stats))
-            } catch (_: Throwable) {
+            } catch (_: OutOfMemoryError) {
                 fail(UnavailableReason.ERROR)
+            } catch (t: Throwable) {
+                failed("capture compose", t)
             } finally {
                 out?.let { recycle(it) }
             }
@@ -542,11 +569,11 @@ public object PintivCapture {
             if (!done.compareAndSet(false, true)) return
             try {
                 worker().removeCallbacks(timeout)
-                worker().post { shots.forEach { release(it) } }
+                worker().post { PintivFailSafe.run(PintivFailSafe.Part.CAPTURE, "capture release") { shots.forEach { release(it) } } }
             } catch (_: Throwable) {
             }
             busy.set(false)
-            mainHandler.post { callback.onResult(r) }
+            mainHandler.post { PintivFailSafe.host { callback.onResult(r) } }
         }
     }
 
@@ -587,7 +614,9 @@ public object PintivCapture {
                 val request = PixelCopy.Request.Builder.ofWindow(root).build()
                 val executor = Executor { r -> handler.post(r) }
                 PixelCopy.request(request, executor) { result ->
-                    done(if (result.status == PixelCopy.SUCCESS) result.bitmap else null)
+                    PintivFailSafe.run(PintivFailSafe.Part.CAPTURE, "capture copy result") {
+                        done(if (result.status == PixelCopy.SUCCESS) result.bitmap else null)
+                    }
                 }
             } catch (_: Throwable) {
                 handler.post { done(null) }
@@ -602,7 +631,9 @@ public object PintivCapture {
                     .setDestinationBitmap(dest)
                     .build()
                 val executor = Executor { r -> handler.post(r) }
-                PixelCopy.request(request, executor) { result -> done(result.status == PixelCopy.SUCCESS) }
+                PixelCopy.request(request, executor) { result ->
+                    PintivFailSafe.run(PintivFailSafe.Part.CAPTURE, "capture copy result") { done(result.status == PixelCopy.SUCCESS) }
+                }
             } catch (_: Throwable) {
                 handler.post { done(false) }
             }

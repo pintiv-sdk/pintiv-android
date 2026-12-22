@@ -42,18 +42,20 @@ internal class MarkAvatarDrawable(context: Context, private val fg: Int, private
     override fun getIntrinsicHeight(): Int = size
 
     override fun draw(canvas: Canvas) {
-        val b = bounds
-        val d = minOf(b.width(), b.height()).toFloat()
-        val cx = b.exactCenterX()
-        val cy = b.exactCenterY()
-        canvas.drawCircle(cx, cy, d / 2f, circle)
-        // The mark at 58% of the circle's height, centred.
-        val h = d * 0.58f
-        val s = h / PinGlyph.HEIGHT
-        m.setScale(s, s)
-        m.postTranslate(cx - PinGlyph.WIDTH * s / 2f, cy - h / 2f)
-        glyph.transform(m, drawn)
-        canvas.drawPath(drawn, mark)
+        safely("pin avatar draw") {
+            val b = bounds
+            val d = minOf(b.width(), b.height()).toFloat()
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            canvas.drawCircle(cx, cy, d / 2f, circle)
+            // The mark at 58% of the circle's height, centred.
+            val h = d * 0.58f
+            val s = h / PinGlyph.HEIGHT
+            m.setScale(s, s)
+            m.postTranslate(cx - PinGlyph.WIDTH * s / 2f, cy - h / 2f)
+            glyph.transform(m, drawn)
+            canvas.drawPath(drawn, mark)
+        }
     }
 
     override fun setAlpha(alpha: Int) {
@@ -72,7 +74,11 @@ internal class MarkAvatarDrawable(context: Context, private val fg: Int, private
         const val TESTER_FG: Int = 0xFF7A7F9C.toInt()
         const val TESTER_BG: Int = 0xFFE8EAF2.toInt()
 
-        fun you(context: Context, theme: PintivTheme, sizeDp: Float) = MarkAvatarDrawable(context, Color.WHITE, SheetTheme.pinColor(theme), sizeDp)
+        fun you(context: Context, theme: PintivTheme, sizeDp: Float): MarkAvatarDrawable {
+            val fill = SheetTheme.pinColor(theme)
+            // White on pintiv's blue (the design's rule); on a Branding accent, white or near-black, whichever reads better.
+            return MarkAvatarDrawable(context, BrandingEnvironment.onFill(fill, Color.WHITE), fill, sizeDp)
+        }
         fun tester(context: Context, sizeDp: Float) = MarkAvatarDrawable(context, TESTER_FG, TESTER_BG, sizeDp)
     }
 }
@@ -80,8 +86,9 @@ internal class MarkAvatarDrawable(context: Context, private val fg: Int, private
 /**
  * A pin's thread (Material): the header (back, the pin's number or your mark, the type, the status,
  * close); the feedback and its replies, each with its avatar, author and age, and its text and reactions starting under
- * the author's name; the feedback's reactions as chips once given (yours outlined in brand) and ☺ with today's five
- * choices; Reply at the bottom, in the dock's style. Never a screenshot, never a name.
+ * the author's name; each message's reactions as chips once given (yours outlined in brand, any emoji) and ☺ (or a long
+ * press on the message) with pintiv's five and + for every emoji (the full picker); Reply at the bottom, in the dock's
+ * style. Never a screenshot, never a name.
  */
 @SuppressLint("ViewConstructor")
 internal class PinThreadCard(
@@ -92,16 +99,25 @@ internal class PinThreadCard(
     private val actions: Actions,
 ) : LinearLayout(context) {
     class Actions(
-        /** The new state, and the state before the tap (put back if the server refuses). */
-        val upvote: (Boolean, UpvoteState) -> Unit,
         val reply: (String, (PinReply?) -> Unit) -> Unit,
         val close: () -> Unit,
-        /** A reaction other than 👍 added or taken back; the reactions before the tap, put back on a refusal. */
-        val react: (String, Boolean, List<PinReaction>) -> Unit = { _, _, _ -> },
+        /**
+         * A reaction added or taken back (👍 on the feedback is the upvote): the message ([MessageReactions.FEEDBACK] or
+         * a reply's ID), the emoji, on, where it was picked, and done with the message's reactions now (null: refused,
+         * put back).
+         */
+        val react: (String, String, Boolean, String?, (List<ReviewReactionUi>?) -> Unit) -> Unit = { _, _, _, _, done -> done(null) },
+        /** A message's + : the full emoji picker opens for it. */
+        val openPicker: (String) -> Unit = {},
         /** Back: the card closes, pin mode stays on the pins. */
         val back: () -> Unit = close,
         /** One of your images' bytes, from its link (null: it shows nothing). */
         val image: (String, (ByteArray?) -> Unit) -> Unit = { _, done -> done(null) },
+        /**
+         * The ⋮ on your own feedback (reply ID null) or on one of your replies was tapped: the menu opens under the
+         * given view.
+         */
+        val more: (View, String?) -> Unit = { _, _ -> },
     )
 
     private val scroll = ScrollView(context)
@@ -110,24 +126,50 @@ internal class PinThreadCard(
     private val chip = TextView(context)
     private val backButton = ImageView(context)
     private val closeButton = ImageView(context)
+    private val moreButton = ImageView(context)
+
+    /** "Couldn't archive. Try again." or "Couldn't delete. Try again.", under the comment. */
+    private val actionFailure = TextView(context)
+
+    /** Your replies' ⋮ and failure lines, by reply ID (the replies shown now). */
+    private val replyMores = LinkedHashMap<String, View>()
+    private val replyFailures = HashMap<String, TextView>()
+    /** In the order shown (oldest first): the debug API's "the nth reply" reads it. */
+    private val replyBoxes = LinkedHashMap<String, View>()
     private val badge = TextView(context)
     private val commentAuthor = TextView(context)
+
+    /**
+     * The comment's author, then each reply's: the name shown and, for someone the app identified, their initial (debug
+     * API). Declared before `init`, which binds the comment's author.
+     */
+    // Who wrote the comment, and each reply shown by its ID, as (name, initial when identified): debug API and tests.
+    private var commentAuthorShown: Pair<String, String?>? = null
+    private val replyAuthorsShown = LinkedHashMap<String, Pair<String, String?>>()
     private val commentAge = TextView(context)
     private val commentAvatar = ImageView(context)
     private val comment = TextView(context)
     private val commentImages = LinearLayout(context)
-    private val reactionsRow = WrapRow(context)
-    private val choices = LinearLayout(context)
     private val replies = LinearLayout(context)
     private val status = TextView(context)
-    private val field = EditText(context)
+    private val field = EditText(context).also { BrandingEnvironment.tintField(it, theme) }
     private val send = RoundSendButton(context, theme)
     private val failure = TextView(context)
-    private var reactions: List<PinReaction> = ReactionRules.full(emptyList(), pin.upvotes, pin.upvoted)
+    /** Every message's reactions: the feedback's ([MessageReactions.FEEDBACK]; 👍 its upvotes) and each reply's. */
+    private val reactions = MessageReactions(upvoteOn = MessageReactions.FEEDBACK) { key, emoji, on, from, done -> actions.react(key, emoji, on, from, done) }
     private var sending = false
-    private var choicesOpen = false
-    private val reactionViews = LinkedHashMap<String, TextView>()
-    private lateinit var addReaction: TextView
+
+    /** Each message's reactions row, its ☺ and its choices, by its key (the feedback's first). */
+    private val messageViews = LinkedHashMap<String, MessageReactionViews>()
+
+    private class MessageReactionViews(val row: WrapRow, val add: TextView, val choices: LinearLayout) {
+        /** The chips shown, by the five's key or the emoji itself. */
+        val chips = LinkedHashMap<String, TextView>()
+    }
+
+    /** The message whose choices are open, and how they opened (`picker` from ☺, `long_press`). */
+    private val choices = MessageReactions.Choices()
+    private val choicesFor: String? get() = choices.openFor
 
     var pointerX: Float = 0f
         set(value) {
@@ -174,7 +216,9 @@ internal class PinThreadCard(
         status.apply {
             style(Type.BODY_SMALL, theme.onSurfaceVariant)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            setText(R.string.pintiv_thread_loading)
+            // Nothing shows while the thread loads (it opens from what the pin has); only a second failed load shows
+            // its line. Screen readers still hear "Loading…" ([speakLoadingSoon]).
+            visibility = GONE
         }
         body.addView(status, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         scroll.isVerticalScrollBarEnabled = false
@@ -182,8 +226,10 @@ internal class PinThreadCard(
         card.addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         card.addView(buildInput(), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(card, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        bindTop(if (pin.mine) ThreadAuthor.YOU else ThreadAuthor.TESTER, null, pin.type, pin.statusId)
+        bindTop(if (pin.mine) ThreadAuthor.YOU else ThreadAuthor.TESTER, pin.byline, null, pin.type, pin.statusId)
         comment.text = pin.preview
+        reactions[MessageReactions.FEEDBACK] = MessageReactions.withUpvotes(emptyList(), pin.upvotes, pin.upvoted)
+        reactions.onChange = { safely("reactions") { renderReactions() } }
         renderReactions()
     }
 
@@ -237,6 +283,10 @@ internal class PinThreadCard(
         }
         top.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         top.addView(View(context), LayoutParams(0, 1, 1f))
+        // ⋮ on your own feedback only: Archive, then Delete.
+        iconButton(moreButton, IconDrawable(context, Icon.MORE_VERT, 4f, theme.onSurfaceVariant), R.string.pintiv_thread_more) { actions.more(moreButton, null) }
+        moreButton.visibility = if (OwnActions.items(pin.mine, reply = false).isEmpty()) GONE else VISIBLE
+        top.addView(moreButton, LayoutParams(dp(48), dp(48)))
         iconButton(closeButton, IconDrawable(context, Icon.CLOSE, 12f, theme.onSurfaceVariant), R.string.pintiv_thread_close) { actions.close() }
         top.addView(closeButton, LayoutParams(dp(48), dp(48)))
         return top
@@ -251,17 +301,23 @@ internal class PinThreadCard(
         avatar.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         row.addView(avatar, LayoutParams(dp(AVATAR_DP), dp(AVATAR_DP)).apply { marginEnd = dp(GAP_DP) })
         author.style(Type.LABEL_LARGE, theme.onSurface)
+        // A name from the server (up to 40 characters) stays on one line, leaving room for the badge and the age.
+        author.maxLines = 1
+        author.ellipsize = android.text.TextUtils.TruncateAt.END
+        author.maxWidth = dp(AUTHOR_MAX_DP)
         row.addView(author)
         if (team) {
             row.addView(TextView(context).apply {
                 style(Type.LABEL_MEDIUM, theme.onPrimaryContainer)
                 setText(R.string.pintiv_team_badge)
+                maxLines = 1
                 setPadding(dp(8), dp(1), dp(8), dp(1))
                 background = rounded(theme.primaryContainer, dpF(10f))
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         }
         age.style(Type.BODY_SMALL, theme.onSurfaceVariant)
+        age.maxLines = 1
         row.addView(age, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         return row
     }
@@ -278,10 +334,28 @@ internal class PinThreadCard(
         commentImages.orientation = HORIZONTAL
         commentImages.visibility = GONE
         box.addView(commentImages, indented().apply { topMargin = dp(8) })
-        // The reactions, under the text: chips once given, then ☺.
-        reactionsRow.gapX = dp(8)
-        reactionsRow.gapY = dp(4)
-        addReaction = TextView(context).apply {
+        actionFailure.apply {
+            style(Type.BODY_SMALL, theme.onErrorContainer)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+            visibility = GONE
+        }
+        // The reactions, under the text: chips once given, then ☺; its choices under them.
+        addReactionViews(box, MessageReactions.FEEDBACK, afterRow = actionFailure)
+        // A long press on the comment opens its choices (as iOS's long press does).
+        ReactionViews.longPress(comment, enabled = { loaded }) { openChoices(MessageReactions.FEEDBACK, MessageReactions.FROM_LONG_PRESS) }
+        return box
+    }
+
+    /**
+     * A message's reactions under its text: the chips row (ending with ☺), [afterRow] (the feedback's failure line) and
+     * the choices (pintiv's five, then +), indented under the author's name.
+     */
+    private fun addReactionViews(box: LinearLayout, key: String, afterRow: View? = null) {
+        val row = WrapRow(context).apply {
+            gapX = dp(8)
+            gapY = dp(4)
+        }
+        val add = TextView(context).apply {
             text = "☺"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setTextColor(theme.onSurfaceVariant)
@@ -294,39 +368,27 @@ internal class PinThreadCard(
             background = ripple(null, android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.BLACK)
             }, SheetTheme.ripple(theme))
-            setOnClickListener { safely("reaction choices") { setChoicesOpen(!choicesOpen) } }
+            tag = "pintiv.thread.addReaction.$key"
+            setOnClickListener { safely("reaction choices") { openChoices(key, MessageReactions.FROM_PICKER) } }
         }
-        box.addView(reactionsRow, indented())
-        // ☺'s choices: today's five, on the feedback only.
-        choices.apply {
-            orientation = HORIZONTAL
-            background = rounded(theme.surfaceContainer, dpF(24f), theme.outlineVariant, dp(1))
-            setPadding(dp(4), 0, dp(4), 0)
-            visibility = GONE
-            if (android.os.Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = context.getString(R.string.pintiv_reaction_choices)
-        }
-        for (k in ReactionRules.KEYS) {
-            choices.addView(TextView(context).apply {
-                text = ReactionRules.EMOJI[k]
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                gravity = Gravity.CENTER
-                minWidth = dp(48)
-                minHeight = dp(48)
-                isClickable = true
-                isFocusable = true
-                tag = "choice.$k"
-                contentDescription = context.getString(R.string.pintiv_reaction_choice, context.getString(nameOf(k)))
-                background = ripple(null, android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.BLACK)
-                }, SheetTheme.ripple(theme))
-                setOnClickListener { safely("reaction choice") { setChoicesOpen(false); toggle(k) } }
-            }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        }
-        box.addView(choices, indented().apply {
-            width = LayoutParams.WRAP_CONTENT
-            topMargin = dp(4)
-        })
-        return box
+        box.addView(row, indented())
+        if (afterRow != null) box.addView(afterRow, indented().apply { topMargin = dp(4) })
+        val choices = ReactionViews.choices(
+            context, theme,
+            onPick = { emoji ->
+                // Where they came from is read before they close (a long press's `long_press`).
+                val from = choices.pick(key)
+                renderChoices()
+                toggle(key, emoji, from)
+            },
+            onMore = {
+                closeChoices()
+                if (loaded) actions.openPicker(key)
+            },
+        )
+        // Not indented: the five and + need their 48 dp each, on a narrow card too.
+        box.addView(choices, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        messageViews[key] = MessageReactionViews(row, add, choices)
     }
 
     private fun buildInput(): View {
@@ -379,26 +441,41 @@ internal class PinThreadCard(
     fun cardWidth(rootWidth: Int): Int = minOf(dp(360), (rootWidth - dp(32)).coerceAtLeast(dp(200)))
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST))
+        try {
+            super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST))
+        } catch (t: Throwable) {
+            setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+            failed("thread card measure", t)
+        }
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        // The pointer toward the pin, above the card (or below it when the card sits above the pin).
-        val px = pointerX.coerceIn(dpF(20f), (width - dpF(20f)).coerceAtLeast(dpF(20f)))
-        pointerPath.reset()
-        val h = dpF(8f)
-        if (pointerUp) {
-            pointerPath.moveTo(px - h, h + 1); pointerPath.lineTo(px, 0f); pointerPath.lineTo(px + h, h + 1)
-        } else {
-            val b = height.toFloat()
-            pointerPath.moveTo(px - h, b - h - 1); pointerPath.lineTo(px, b); pointerPath.lineTo(px + h, b - h - 1)
+        safely("thread card draw") {
+            // The pointer toward the pin, above the card (or below it when the card sits above the pin).
+            val px = pointerX.coerceIn(dpF(20f), (width - dpF(20f)).coerceAtLeast(dpF(20f)))
+            pointerPath.reset()
+            val h = dpF(8f)
+            if (pointerUp) {
+                pointerPath.moveTo(px - h, h + 1); pointerPath.lineTo(px, 0f); pointerPath.lineTo(px + h, h + 1)
+            } else {
+                val b = height.toFloat()
+                pointerPath.moveTo(px - h, b - h - 1); pointerPath.lineTo(px, b); pointerPath.lineTo(px + h, b - h - 1)
+            }
+            pointerPath.close()
+            canvas.drawPath(pointerPath, pointerPaint)
+            super.dispatchDraw(canvas)
         }
-        pointerPath.close()
-        canvas.drawPath(pointerPath, pointerPaint)
-        super.dispatchDraw(canvas)
     }
 
     // ---- Binding ----
+
+    /** Someone the app identified: their initial, as the server gives it, on the warm disc; else [avatarFor]. */
+    private fun avatarFor(author: ThreadAuthor, byline: Byline?): Drawable =
+        if (byline != null && byline.identified) {
+            InitialDrawable(byline.initial, SheetTheme.onIdentifiedAvatar(theme), SheetTheme.identifiedAvatar(theme), context.dpF(13f))
+        } else {
+            avatarFor(author)
+        }
 
     private fun avatarFor(author: ThreadAuthor): Drawable = when (author) {
         ThreadAuthor.YOU -> MarkAvatarDrawable.you(context, theme, AVATAR_DP.toFloat())
@@ -415,7 +492,7 @@ internal class PinThreadCard(
         }
     } ?: ""
 
-    private fun bindTop(author: ThreadAuthor, createdAt: Long?, type: FeedbackType?, statusId: String?) {
+    private fun bindTop(author: ThreadAuthor, byline: Byline?, createdAt: Long?, type: FeedbackType?, statusId: String?) {
         // The header: the pin's number, or your mark; the type ("Feedback" without one); the status.
         if (pin.mine) {
             badge.text = ""
@@ -447,45 +524,153 @@ internal class PinThreadCard(
         } else {
             chip.visibility = GONE
         }
-        commentAvatar.setImageDrawable(avatarFor(author))
-        commentAuthor.setText(AuthorLabels.commentLabel(author))
+        commentAvatar.setImageDrawable(avatarFor(author, byline))
+        commentAuthor.text = AuthorLabels.commentName(author, byline) { context.getString(it) }
+        commentAuthorShown = commentAuthor.text.toString() to byline?.takeIf { it.identified }?.initial
         commentAge.text = ageOf(createdAt)
     }
 
     fun bindThread(t: PinThread) {
-        bindTop(t.author, t.createdAtMillis, t.type, t.statusId)
+        bindTop(t.author, t.byline ?: pin.byline, t.createdAtMillis, t.type, t.statusId)
+        // The thread says whose it is; ⋮ follows it.
+        moreButton.visibility = if (OwnActions.items(pin.mine || t.author == ThreadAuthor.YOU, reply = false).isEmpty()) GONE else VISIBLE
         comment.text = t.comment
         bindImages(commentImages, t.imageUrls)
-        // A reaction waiting for its answer keeps the card's state; its answer sets it.
-        if (!reactionBusy) {
-            reactions = ReactionRules.full(t.reactions, t.upvotes, t.upvoted)
-            renderReactions()
-        }
+        // Every emoji given (a server without them: the five); a reaction waiting for its answer keeps its own state.
+        val given = t.emojiReactions.ifEmpty { ReactionRules.emojiOf(t.reactions) }
+        reactions[MessageReactions.FEEDBACK] = MessageReactions.withUpvotes(given, t.upvotes, t.upvoted)
         replies.removeAllViews()
-        for (r in t.replies.takeLast(MAX_REPLIES_SHOWN)) addReply(r)
+        replyAuthorsShown.clear()
+        replyMores.clear()
+        replyFailures.clear()
+        replyBoxes.clear()
+        replyAuthors.clear()
+        messageViews.keys.retainAll(setOf(MessageReactions.FEEDBACK))
+        val shown = t.replies.takeLast(MAX_REPLIES_SHOWN)
+        reactions.retain(setOf(MessageReactions.FEEDBACK) + shown.map { it.id })
+        for ((i, r) in shown.withIndex()) addReply(r, OwnActions.replyDeletable(shown.map { it.author }, i))
         status.visibility = GONE
         loaded = true
+        renderReactions()
     }
 
-    private fun addReply(r: PinReply) {
+    /** Who wrote the reply [id] (the reaction events' `target`), or null when it isn't shown. */
+    fun replyAuthor(id: String): ThreadAuthor? = replyAuthors[id]
+
+    private val replyAuthors = HashMap<String, ThreadAuthor>()
+
+    /** [deletable]: your own reply with no team reply after it (the server's cut-off; the web SDK's rule too). */
+    private fun addReply(r: PinReply, deletable: Boolean = r.author == ThreadAuthor.YOU) {
         val box = LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(0, dp(12), 0, dp(4))
             isFocusable = true
         }
-        val avatar = ImageView(context).apply { setImageDrawable(avatarFor(r.author)) }
-        val author = TextView(context).apply { setText(AuthorLabels.replyLabel(r.author)) }
+        val avatar = ImageView(context).apply { setImageDrawable(avatarFor(r.author, r.byline)) }
+        val author = TextView(context).apply { text = AuthorLabels.replyName(r.author, r.byline) { context.getString(it) } }
         val age = TextView(context).apply { text = ageOf(r.createdAtMillis) }
-        box.addView(authorRow(avatar, author, age, team = r.author == ThreadAuthor.TEAM))
+        val row = authorRow(avatar, author, age, team = r.author == ThreadAuthor.TEAM)
+        // Your own replies get ⋮ with Delete only.
+        val own = deletable && OwnActions.items(r.author == ThreadAuthor.YOU, reply = true).isNotEmpty()
+        if (own) {
+            row.addView(View(context), LayoutParams(0, 1, 1f))
+            val more = ImageView(context)
+            iconButton(more, IconDrawable(context, Icon.MORE_VERT, 4f, theme.onSurfaceVariant), R.string.pintiv_reply_more) { actions.more(more, r.id) }
+            row.addView(more, LayoutParams(dp(48), dp(48)))
+            replyMores[r.id] = more
+        }
+        box.addView(row)
         box.addView(TextView(context).apply { style(Type.BODY_LARGE, theme.onSurface); text = r.text }, indented().apply { topMargin = dp(4) })
         if (r.imageUrls.isNotEmpty()) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
             box.addView(row, indented().apply { topMargin = dp(8) })
             bindImages(row, r.imageUrls)
         }
-        box.contentDescription = listOf(author.text, age.text, r.text).filter { it.isNotEmpty() }.joinToString(". ")
+        // Its reactions (any emoji; 👍 is ordinary on a reply), with ☺, the five and +; a long press opens them too.
+        replyAuthors[r.id] = r.author
+        if (r.id !in messageViews) {
+            reactions[r.id] = r.reactions
+            addReactionViews(box, r.id)
+            ReactionViews.longPress(box, enabled = { loaded }) { openChoices(r.id, MessageReactions.FROM_LONG_PRESS) }
+        }
+        if (own) {
+            val failed = TextView(context).apply {
+                style(Type.BODY_SMALL, theme.onErrorContainer)
+                setText(R.string.pintiv_delete_failed)
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
+                visibility = GONE
+            }
+            box.addView(failed, indented().apply { topMargin = dp(4) })
+            replyFailures[r.id] = failed
+            // Its ⋮ stays reachable for TalkBack: the reply isn't read as one block.
+            box.isFocusable = false
+        } else {
+            box.contentDescription = listOf(author.text, age.text, r.text).filter { it.isNotEmpty() }.joinToString(". ")
+        }
+        replyBoxes[r.id] = box
         replies.addView(box)
+        replyAuthorsShown[r.id] = author.text.toString() to r.byline?.takeIf { it.identified }?.initial
+        renderReactions()
     }
+
+    // ---- Archive and Delete ----
+
+    /** A failed Archive ([archive]) or Delete on the feedback: the line under the comment. Null hides it. */
+    fun showActionFailed(archive: Boolean?) {
+        if (archive == null) {
+            actionFailure.visibility = GONE
+            return
+        }
+        actionFailure.setText(if (archive) R.string.pintiv_archive_failed else R.string.pintiv_delete_failed)
+        actionFailure.visibility = VISIBLE
+    }
+
+    /** A failed delete of your reply [replyId] ([failed]), or the line hidden again. */
+    fun showReplyDeleteFailed(replyId: String, failed: Boolean) {
+        replyFailures[replyId]?.visibility = if (failed) VISIBLE else GONE
+    }
+
+    /** Your reply [replyId] can't be deleted any more (the team acted since): its ⋮ goes. */
+    fun closeReply(replyId: String) {
+        replyMores[replyId]?.let { more ->
+            more.visibility = GONE
+            more.isEnabled = false
+        }
+    }
+
+    /** Whether your [index]th reply still shows its ⋮ (debug API and tests). */
+    fun replyHasMore(index: Int): Boolean = replyMores.values.toList().getOrNull(index)?.visibility == VISIBLE
+
+    /** Your reply [replyId] was deleted: it leaves the thread. True when it was shown. */
+    fun removeReply(replyId: String): Boolean {
+        val box = replyBoxes.remove(replyId) ?: return false
+        replyMores.remove(replyId)
+        replyFailures.remove(replyId)
+        replyAuthorsShown.remove(replyId)
+        messageViews.remove(replyId)
+        if (choicesFor == replyId) choices.close()
+        replies.removeView(box)
+        return true
+    }
+
+    /** Your reply [replyId]'s failure line, or null when it doesn't show (debug API and tests). */
+    fun replyFailureText(index: Int): String? =
+        replyFailures[replyMores.keys.toList().getOrNull(index)]?.takeIf { it.visibility == VISIBLE }?.text?.toString()
+
+    /** The replies shown now, oldest first (debug API and tests). */
+    val replyCount: Int get() = replies.childCount
+
+    /** The failure line under the comment, or null when none shows (debug API and tests). */
+    val actionFailureText: String? get() = actionFailure.takeIf { it.visibility == VISIBLE }?.text?.toString()
+
+    /** The status line under the thread when it shows, else null (debug API and tests). */
+    val statusText: String? get() = status.takeIf { it.visibility == VISIBLE }?.text?.toString()
+
+    /** The comment as shown (debug API and tests). */
+    val commentText: String get() = comment.text?.toString().orEmpty()
+
+    /** Whether the ⋮ shows on the feedback (debug API and tests). */
+    val hasMore: Boolean get() = moreButton.visibility == VISIBLE
 
     /**
      * Your images on a comment or reply (up to 3), small, under the text: each loads from its link and is decoded off the
@@ -504,7 +689,8 @@ internal class PinThreadCard(
                 background = rounded(theme.surfaceContainer, dpF(8f))
                 clipToOutline = true
                 outlineProvider = object : android.view.ViewOutlineProvider() {
-                    override fun getOutline(view: View, outline: android.graphics.Outline) = outline.setRoundRect(0, 0, view.width, view.height, view.dpF(8f))
+                    override fun getOutline(view: View, outline: android.graphics.Outline) =
+                        safely("thread image outline") { outline.setRoundRect(0, 0, view.width, view.height, view.dpF(8f)) }
                 }
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }
@@ -519,96 +705,157 @@ internal class PinThreadCard(
         }
     }
 
+    /** Today's line, after a second failed load: "Couldn't load this thread." */
     fun showLoadFailed() {
         status.setText(R.string.pintiv_thread_failed)
         status.visibility = VISIBLE
     }
 
-    // ---- Reactions ----
+    /** Whether the thread's own copy (the server's, or a just-sent pin's words) is bound. */
+    val isLoaded: Boolean get() = loaded
 
-    /** A reaction request is waiting for the server: the chips take no tap meanwhile. */
-    private var reactionBusy = false
+    /**
+     * The person acted on the card (a touch on it, a reaction, a reply) after a quiet failed load: called once, then
+     * cleared (the layer tries again, quietly).
+     */
+    var onActed: (() -> Unit)? = null
 
-    private fun nameOf(key: String): Int = when (key) {
-        "thumbs_up" -> R.string.pintiv_reaction_thumbs_up
-        "eyes" -> R.string.pintiv_reaction_eyes
-        "heart" -> R.string.pintiv_reaction_heart
-        "tada" -> R.string.pintiv_reaction_tada
-        else -> R.string.pintiv_reaction_joy
+    private fun acted() {
+        val a = onActed ?: return
+        onActed = null
+        safely("thread acted") { a() }
     }
 
-    private fun setChoicesOpen(open: Boolean) {
-        choicesOpen = open
-        choices.visibility = if (open) VISIBLE else GONE
-        addReaction.isSelected = open
+    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
+        safely("thread card touch") { if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) acted() }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    /**
+     * The thread is on its way: nothing shows, but a screen reader hears "Loading…" when it hasn't come within
+     * [InstantPins.SPOKEN_LOADING_AFTER_MILLIS] (so a thread fetched ahead says nothing).
+     */
+    fun speakLoadingSoon() {
+        postDelayed({
+            safely("thread loading spoken") {
+                if (!loaded && isAttachedToWindow && touchExploration()) {
+                    @Suppress("DEPRECATION")
+                    announceForAccessibility(context.getString(R.string.pintiv_thread_loading))
+                }
+            }
+        }, InstantPins.SPOKEN_LOADING_AFTER_MILLIS)
+    }
+
+    private fun touchExploration(): Boolean = try {
+        (context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager)?.isTouchExplorationEnabled == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    // ---- Reactions ----
+
+    /** ☺ or a long press: the message's choices open (another's close), or close when they're the ones open. */
+    private fun openChoices(key: String, from: String) {
+        if (!loaded && from == MessageReactions.FROM_LONG_PRESS) return
+        if (choicesFor == key && from == MessageReactions.FROM_PICKER) {
+            closeChoices()
+            return
+        }
+        choices.open(key, from)
+        renderChoices()
+        // The choices come under the message: the card's scroll brings them (all of their 48 dp) into view.
+        messageViews[key]?.choices?.let { c ->
+            c.post {
+                safely("reaction choices into view") {
+                    if (choicesFor == key && c.isAttachedToWindow) c.requestRectangleOnScreen(android.graphics.Rect(0, 0, c.width, c.height), false)
+                }
+            }
+        }
+        if (from == MessageReactions.FROM_LONG_PRESS) {
+            messageViews[key]?.choices?.let { c -> c.post { safely("reaction choices a11y") { c.getChildAt(0)?.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED) } } }
+        }
+    }
+
+    private fun closeChoices() {
+        if (choicesFor == null) return
+        val was = choicesFor
+        choices.close()
+        renderChoices()
+        // Leaving them, TalkBack goes back to the message's ☺.
+        val talkBack = try {
+            (context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager)?.isTouchExplorationEnabled == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (talkBack) messageViews[was]?.add?.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+    }
+
+    private fun renderChoices() {
+        for ((k, v) in messageViews) {
+            val open = choicesFor == k
+            v.choices.visibility = if (open) VISIBLE else GONE
+            v.add.isSelected = open
+        }
     }
 
     /** Whether the thread has loaded: until then the chips take no tap (as on the web), so nothing is sent blind. */
     private var loaded = false
 
-    /** A chip or a choice: yours is added or taken back, shown at once; the server's answer sets the counts. */
-    private fun toggle(key: String) {
-        if (reactionBusy || !loaded) return
-        val before = reactions
-        val on = !ReactionRules.isMine(reactions, key)
-        reactionBusy = true
-        reactions = ReactionRules.toggled(reactions, key, on)
-        renderReactions()
-        if (key == ReactionRules.UPVOTE) {
-            val b = before.first { it.key == key }
-            actions.upvote(on, UpvoteState(b.count, b.mine))
-        } else {
-            actions.react(key, on, before)
-        }
+    /** A chip, a choice or a pick in the full picker: yours is added or taken back, shown at once; the answer sets it. */
+    private fun toggle(key: String, emoji: String, from: String?) {
+        acted()
+        if (!loaded) return
+        reactions.toggle(key, emoji, from)
     }
 
-    /** The upvote's answer came (either way). */
-    fun upvoteDone() {
-        reactionBusy = false
+    /** The full picker's pick for the message [key]. */
+    fun pickFromPicker(key: String, emoji: String, from: String) {
+        if (key == MessageReactions.FEEDBACK || key in messageViews) toggle(key, emoji, from)
     }
 
-    fun setUpvote(count: Int, on: Boolean) {
-        reactions = reactions.map { if (it.key == ReactionRules.UPVOTE) it.copy(count = count.coerceAtLeast(0), mine = on) else it }
-        renderReactions()
-    }
+    /** Whether your [emoji] is on the message [key] (the full picker tints it). */
+    fun isMine(key: String, emoji: String): Boolean = reactions.isMine(key, emoji)
 
-    /** A reaction's answer: the five now ([state]), or the ones from before the tap on a refusal. */
-    fun reactionDone(state: ReactionsState?, before: List<PinReaction>) {
-        reactionBusy = false
-        reactions = if (state != null) ReactionRules.full(state.reactions, state.upvotes, state.upvoted) else before
-        renderReactions()
-    }
+    /** The message [key]'s reactions shown now (the routes merge their answers with them). */
+    fun given(key: String): List<ReviewReactionUi> = reactions.given(key)
 
     private fun renderReactions() {
-        reactionsRow.removeAllViews()
-        reactionViews.clear()
-        for (r in ReactionRules.shown(reactions)) {
-            val v = TextView(context).apply {
-                text = context.getString(R.string.pintiv_reaction_chip, ReactionRules.EMOJI[r.key] ?: "", r.count)
-                style(Type.LABEL_LARGE, if (r.mine) theme.primary else theme.onSurface)
-                gravity = Gravity.CENTER
-                minHeight = dp(48)
-                val inset = dp(8)
-                val shape = if (r.mine) {
-                    rounded(theme.primaryContainer, dpF(16f), theme.primary, dp(2))
-                } else {
-                    rounded(theme.surfaceContainer, dpF(16f), theme.outlineVariant, dp(1))
-                }
-                background = ripple(InsetDrawable(shape, 0, inset, 0, inset), InsetDrawable(rounded(Color.BLACK, dpF(16f)), 0, inset, 0, inset), SheetTheme.ripple(theme))
-                // After the background (an inset drawable's padding would replace it).
-                setPadding(dp(12), 0, dp(12), 0)
-                isClickable = true
-                isFocusable = true
-                contentDescription = context.resources.getQuantityString(
-                    if (r.mine) R.plurals.pintiv_reaction_chip_yours else R.plurals.pintiv_reaction_chip_description,
-                    r.count, context.getString(nameOf(r.key)), r.count,
-                )
-                setOnClickListener { safely("reaction chip") { toggle(r.key) } }
+        for ((key, v) in messageViews) {
+            v.row.removeAllViews()
+            v.chips.clear()
+            for (r in reactions.given(key)) {
+                val id = ReviewReactions.keyOf(r.emoji) ?: r.emoji
+                val chip = chip(key, r)
+                v.chips[id] = chip
+                v.row.addView(chip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
             }
-            reactionViews[r.key] = v
-            reactionsRow.addView(v, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+            v.row.addView(v.add, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        reactionsRow.addView(addReaction, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+        renderChoices()
+    }
+
+    private fun chip(key: String, r: ReviewReactionUi): TextView = TextView(context).apply {
+        val count = r.count.coerceAtLeast(0)
+        text = context.getString(R.string.pintiv_reaction_chip, r.emoji, count)
+        style(Type.LABEL_LARGE, if (r.mine) theme.primary else theme.onSurface)
+        gravity = Gravity.CENTER
+        minHeight = dp(48)
+        val inset = dp(8)
+        val shape = if (r.mine) {
+            rounded(theme.primaryContainer, dpF(16f), theme.primary, dp(2))
+        } else {
+            rounded(theme.surfaceContainer, dpF(16f), theme.outlineVariant, dp(1))
+        }
+        background = ripple(InsetDrawable(shape, 0, inset, 0, inset), InsetDrawable(rounded(Color.BLACK, dpF(16f)), 0, inset, 0, inset), SheetTheme.ripple(theme))
+        // After the background (an inset drawable's padding would replace it).
+        setPadding(dp(12), 0, dp(12), 0)
+        isClickable = true
+        isFocusable = true
+        contentDescription = context.resources.getQuantityString(
+            if (r.mine) R.plurals.pintiv_reaction_chip_yours else R.plurals.pintiv_reaction_chip_description,
+            count, ReactionViews.nameOf(context, r.emoji), count,
+        )
+        setOnClickListener { safely("reaction chip") { toggle(key, r.emoji, MessageReactions.FROM_CHIP) } }
     }
 
     // ---- Reply ----
@@ -622,6 +869,7 @@ internal class PinThreadCard(
     }
 
     private fun sendReply() {
+        acted()
         val text = field.text?.toString()?.trim() ?: return
         if (text.isEmpty() || sending) return
         sending = true
@@ -632,7 +880,7 @@ internal class PinThreadCard(
             if (reply != null) {
                 field.setText("")
                 addReply(reply)
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                scroll.post(safeRunnable("thread reply scroll") { scroll.fullScroll(View.FOCUS_DOWN) })
             } else {
                 failure.visibility = VISIBLE
             }
@@ -648,21 +896,37 @@ internal class PinThreadCard(
         }
     }
 
-    /** Debug API and device tests: "Upvote" (👍's chip, else ☺), "Field", "Send", "Add", "Back", "Close", "Choice.<key>", "Chip.<key>". */
-    fun control(name: String): View? = when {
-        // 👍's chip; with none given yet, ☺'s choices open and 👍 there is the control.
-        name == "Upvote" -> reactionViews[ReactionRules.UPVOTE] ?: run {
-            if (!choicesOpen) setChoicesOpen(true)
-            choices.findViewWithTag<View>("choice.${ReactionRules.UPVOTE}")
+    /**
+     * Debug API and device tests: "Upvote" (👍's chip, else ☺'s 👍), "Field", "Send", "Add", "Back", "Close", "More" (⋮),
+     * "ReplyMore.<n>" (your nth reply's ⋮), "Choice.<key or emoji>" and "ChoiceMore" (the open choices' + ), "Chip.<key
+     * or emoji>" (the feedback's), "ReplyAdd.<n>" and "ReplyChip.<n>.<key or emoji>" (the nth reply's, from 0).
+     */
+    fun control(name: String): View? {
+        val feedback = messageViews[MessageReactions.FEEDBACK]
+        val open = choicesFor?.let { messageViews[it] }
+        fun choice(id: String): View? = (ReactionRules.EMOJI[id] ?: id).let { e -> open?.choices?.findViewWithTag<View>("choice.$e") }
+        fun reply(n: String?): MessageReactionViews? = n?.toIntOrNull()?.let { replyBoxes.keys.toList().getOrNull(it) }?.let { messageViews[it] }
+        return when {
+            // 👍's chip; with none given yet, ☺'s choices open and 👍 there is the control.
+            name == "Upvote" -> feedback?.chips?.get(ReactionRules.UPVOTE) ?: run {
+                if (choicesFor != MessageReactions.FEEDBACK) openChoices(MessageReactions.FEEDBACK, MessageReactions.FROM_PICKER)
+                choice(ReactionRules.UPVOTE)
+            }
+            name == "Field" -> field
+            name == "Send" -> send
+            name == "Add" -> feedback?.add
+            name == "Back" -> backButton
+            name == "Close" -> closeButton
+            name == "More" -> moreButton.takeIf { it.visibility == VISIBLE }
+            // The Nth of your replies' ⋮, from 0, oldest first.
+            name.startsWith("ReplyMore.") -> name.removePrefix("ReplyMore.").toIntOrNull()?.let { replyMores.values.toList().getOrNull(it) }
+            name == "ChoiceMore" -> open?.choices?.findViewWithTag<View>("choice.more")
+            name.startsWith("Choice.") -> choice(name.removePrefix("Choice."))
+            name.startsWith("Chip.") -> feedback?.chips?.get(name.removePrefix("Chip."))
+            name.startsWith("ReplyAdd.") -> reply(name.removePrefix("ReplyAdd."))?.add
+            name.startsWith("ReplyChip.") -> name.removePrefix("ReplyChip.").split('.', limit = 2).let { p -> reply(p.getOrNull(0))?.chips?.get(p.getOrNull(1) ?: "") }
+            else -> null
         }
-        name == "Field" -> field
-        name == "Send" -> send
-        name == "Add" -> addReaction
-        name == "Back" -> backButton
-        name == "Close" -> closeButton
-        name.startsWith("Choice.") -> choices.findViewWithTag<View>("choice.${name.removePrefix("Choice.")}")?.takeIf { choicesOpen }
-        name.startsWith("Chip.") -> reactionViews[name.removePrefix("Chip.")]
-        else -> null
     }
 
     fun typeReply(text: String): Boolean {
@@ -673,15 +937,28 @@ internal class PinThreadCard(
     val isReplyFailed: Boolean get() = failure.visibility == VISIBLE
 
     /** 👍's chip text ("👍 5"), or "" when none is given (no chip). */
-    val upvoteText: String get() = reactionViews[ReactionRules.UPVOTE]?.text?.toString() ?: ""
+    val upvoteText: String get() = messageViews[MessageReactions.FEEDBACK]?.chips?.get(ReactionRules.UPVOTE)?.text?.toString() ?: ""
 
-    /** A chip's TalkBack label (debug API and device tests). */
-    fun chipDescription(key: String): String? = reactionViews[key]?.contentDescription?.toString()
+    /** A feedback chip's TalkBack label, by the five's key or the emoji (debug API and device tests). */
+    fun chipDescription(key: String): String? = messageViews[MessageReactions.FEEDBACK]?.chips?.get(key)?.contentDescription?.toString()
 
-    /** The reactions shown, as "key:count:mine" (debug API). */
-    val reactionsShown: List<String> get() = ReactionRules.shown(reactions).map { "${it.key}:${it.count}:${it.mine}" }
+    /**
+     * Who wrote the comment and each reply shown, as "name" or "name (initial)" for someone the app identified, shown
+     * with their initial (debug API and device tests; never logged).
+     */
+    val authorsShown: List<String> get() = (listOfNotNull(commentAuthorShown) + replyAuthorsShown.values).map { (name, initial) -> if (initial != null) "$name ($initial)" else name }
 
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+    /** The feedback's reactions shown, as "key:count:mine" (the five's keys, any other emoji itself; debug API). */
+    val reactionsShown: List<String> get() = reactionsShown(MessageReactions.FEEDBACK)
+
+    /** The message [key]'s reactions shown, as "key:count:mine". */
+    fun reactionsShown(key: String): List<String> =
+        reactions.given(key).map { "${ReviewReactions.keyOf(it.emoji) ?: it.emoji}:${it.count}:${it.mine}" }
+
+    /** The nth reply's ID (from 0, oldest first), or null. */
+    fun replyId(index: Int): String? = replyBoxes.keys.toList().getOrNull(index)
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) = safely("thread card a11y") {
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = "android.widget.FrameLayout"
     }
@@ -691,6 +968,9 @@ internal class PinThreadCard(
         const val MAX_REPLIES_SHOWN: Int = 200
         const val AVATAR_DP: Int = 28
         const val GAP_DP: Int = 10
+
+        /** The author's name at most this wide (then "…"). */
+        const val AUTHOR_MAX_DP: Int = 160
     }
 }
 
@@ -717,7 +997,7 @@ internal object ThreadImages {
 }
 
 /** A round avatar with one letter (the team's). */
-internal class InitialDrawable(private val letter: String, fg: Int, bg: Int, textPx: Float) : Drawable() {
+internal class InitialDrawable(private val letter: String, fg: Int, bg: Int, private val textPx: Float) : Drawable() {
     private val circle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = fg
@@ -727,9 +1007,16 @@ internal class InitialDrawable(private val letter: String, fg: Int, bg: Int, tex
     }
 
     override fun draw(canvas: Canvas) {
-        val b = bounds
-        canvas.drawCircle(b.exactCenterX(), b.exactCenterY(), minOf(b.width(), b.height()) / 2f, circle)
-        canvas.drawText(letter, b.exactCenterX(), b.exactCenterY() - (text.descent() + text.ascent()) / 2f, text)
+        safely("thread avatar draw") {
+            val b = bounds
+            val d = minOf(b.width(), b.height()).toFloat()
+            canvas.drawCircle(b.exactCenterX(), b.exactCenterY(), d / 2f, circle)
+            // A wide initial (the server's, any script) shrinks to fit the circle, down to half its size.
+            text.textSize = textPx
+            val w = text.measureText(letter)
+            if (d > 0f && w > d * 0.7f) text.textSize = textPx * maxOf(0.5f, d * 0.7f / w)
+            canvas.drawText(letter, b.exactCenterX(), b.exactCenterY() - (text.descent() + text.ascent()) / 2f, text)
+        }
     }
 
     override fun setAlpha(alpha: Int) {

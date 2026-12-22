@@ -67,7 +67,7 @@ internal class ComposerView(
     private val reviewLabel = TextView(context)
     private val shotColumn = LinearLayout(context)
     val removeShot = TextView(context)
-    val comment = EditText(context)
+    val comment = EditText(context).also { BrandingEnvironment.tintField(it, theme) }
     private val chips = WrapRow(context)
     val ideaChip = ChipView(context, theme, dev.pintiv.feedback.ui.R.string.pintiv_type_idea)
     val problemChip = ChipView(context, theme, dev.pintiv.feedback.ui.R.string.pintiv_type_problem)
@@ -191,7 +191,7 @@ internal class ComposerView(
         thumbColumn.addView(thumbnail, LayoutParams(dp(72), dp(160)))
         reviewLabel.apply {
             setText(dev.pintiv.feedback.ui.R.string.pintiv_review)
-            style(Type.LABEL_MEDIUM, theme.primary)
+            style(Type.LABEL_MEDIUM, BrandingEnvironment.accentText(theme))
             gravity = Gravity.CENTER
             minHeight = dp(32)
             importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -249,7 +249,7 @@ internal class ComposerView(
                 }
             })
             setAccessibilityDelegate(object : AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) = safely("composer comment accessibility") {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     AccessibilityHint.apply(info, (host as? android.widget.TextView)?.text,
                         context.getString(dev.pintiv.feedback.ui.R.string.pintiv_comment_description))
@@ -464,7 +464,7 @@ internal class ChipView(context: Context, private val theme: PintivTheme, privat
         }
     }
 
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) = safely("composer chip accessibility") {
         super.onInitializeAccessibilityNodeInfo(info)
         info.isCheckable = true
         info.isChecked = isChecked
@@ -531,29 +531,34 @@ internal class WrapRow(context: Context) : ViewGroup(context) {
     var gapY: Int = 0
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val maxW = MeasureSpec.getSize(widthMeasureSpec).let { if (it == 0) Int.MAX_VALUE else it } - paddingLeft - paddingRight
-        var x = 0
-        var y = 0
-        var rowH = 0
-        var widest = 0
-        for (i in 0 until childCount) {
-            val c = getChildAt(i)
-            if (c.visibility == GONE) continue
-            c.measure(MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-            if (x > 0 && x + c.measuredWidth > maxW) {
-                x = 0
-                y += rowH + gapY
-                rowH = 0
+        try {
+            val maxW = MeasureSpec.getSize(widthMeasureSpec).let { if (it == 0) Int.MAX_VALUE else it } - paddingLeft - paddingRight
+            var x = 0
+            var y = 0
+            var rowH = 0
+            var widest = 0
+            for (i in 0 until childCount) {
+                val c = getChildAt(i)
+                if (c.visibility == GONE) continue
+                c.measure(MeasureSpec.makeMeasureSpec(maxW, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                if (x > 0 && x + c.measuredWidth > maxW) {
+                    x = 0
+                    y += rowH + gapY
+                    rowH = 0
+                }
+                x += c.measuredWidth + gapX
+                widest = maxOf(widest, x - gapX)
+                rowH = maxOf(rowH, c.measuredHeight)
             }
-            x += c.measuredWidth + gapX
-            widest = maxOf(widest, x - gapX)
-            rowH = maxOf(rowH, c.measuredHeight)
+            val w = resolveSize(widest + paddingLeft + paddingRight, widthMeasureSpec)
+            setMeasuredDimension(w, resolveSize(y + rowH + paddingTop + paddingBottom, heightMeasureSpec))
+        } catch (t: Throwable) {
+            setMeasuredDimension(View.getDefaultSize(0, widthMeasureSpec), View.getDefaultSize(0, heightMeasureSpec))
+            failed("composer chips measure", t)
         }
-        val w = resolveSize(widest + paddingLeft + paddingRight, widthMeasureSpec)
-        setMeasuredDimension(w, resolveSize(y + rowH + paddingTop + paddingBottom, heightMeasureSpec))
     }
 
-    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) = safely("composer chips layout") {
         val maxW = r - l - paddingLeft - paddingRight
         var x = 0
         var y = 0

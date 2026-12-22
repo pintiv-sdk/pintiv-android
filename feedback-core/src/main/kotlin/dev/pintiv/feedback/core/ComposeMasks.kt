@@ -11,7 +11,6 @@ import android.view.View
  */
 internal object ComposeMasks {
     private const val SOURCE_CLASS = "dev.pintiv.feedback.compose.PintivComposeMaskSource"
-    private const val COMPOSE_HOST_CLASS = "androidx.compose.ui.platform.AndroidComposeView"
 
     @Volatile
     private var loaded = false
@@ -31,13 +30,20 @@ internal object ComposeMasks {
         return listOfNotNull(source)
     }
 
+    /**
+     * Whether [v] is a Compose host: by its class's name ([MatchedClassNames.COMPOSE_HOST], kept by this module's
+     * consumer rules), or, when the app has `feedback-compose`, by its type (its source's `handles`: Compose's
+     * `RootForTest`), which holds whatever R8 named it.
+     */
     fun isComposeHost(v: View): Boolean {
-        var c: Class<*>? = v.javaClass
-        var depth = 0
-        while (c != null && depth < 8) {
-            if (c.name == COMPOSE_HOST_CLASS) return true
-            c = c.superclass
-            depth++
+        if (MatchedClassNames.isNamed(v.javaClass, MatchedClassNames.COMPOSE_HOST)) return true
+        for (s in sources()) {
+            val handled = try {
+                s.handles(v)
+            } catch (_: Throwable) {
+                false
+            }
+            if (handled) return true
         }
         return false
     }

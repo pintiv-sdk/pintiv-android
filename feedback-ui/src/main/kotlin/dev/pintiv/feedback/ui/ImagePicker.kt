@@ -261,16 +261,19 @@ internal class PintivImagePickerActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        launched = savedInstanceState?.getBoolean(STATE_LAUNCHED, false) ?: false
-        if (launched) return
-        try {
-            launched = true
-            @Suppress("DEPRECATION")
-            startActivityForResult(ImagePicker.pickIntent(this, pendingMaxOr3()), REQUEST)
-        } catch (t: Throwable) {
-            UiLog.w("no image picker: ${t.javaClass.simpleName}")
-            ImagePicker.cancel()
-            finish()
+        // The super calls stay outside the guards: the system requires them.
+        safely("image picker open") {
+            launched = savedInstanceState?.getBoolean(STATE_LAUNCHED, false) ?: false
+            if (launched) return@safely
+            try {
+                launched = true
+                @Suppress("DEPRECATION")
+                startActivityForResult(ImagePicker.pickIntent(this, pendingMaxOr3()), REQUEST)
+            } catch (t: Throwable) {
+                UiLog.w("no image picker: ${t.javaClass.simpleName}")
+                ImagePicker.cancel()
+                finish()
+            }
         }
     }
 
@@ -279,12 +282,12 @@ internal class PintivImagePickerActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         // Gone for good without an answer (the system finished it): the pick ends with nothing, so another can start.
-        if (isFinishing) ImagePicker.cancel()
+        safely("image picker destroy") { if (isFinishing) ImagePicker.cancel() }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean(STATE_LAUNCHED, launched)
+        safely("image picker state") { outState.putBoolean(STATE_LAUNCHED, launched) }
     }
 
     @Deprecated("Activity API")
@@ -304,7 +307,8 @@ internal class PintivImagePickerActivity : Activity() {
             }
             // Read while this activity lives (the grant to the chosen images ends with it), then it goes.
             ImagePicker.deliver(contentResolver, uris) { close() }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            failed("image picker answer", t)
             ImagePicker.cancel()
             close()
         }

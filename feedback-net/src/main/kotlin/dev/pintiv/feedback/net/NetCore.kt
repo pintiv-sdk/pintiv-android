@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * [scheduler]; callbacks, events and draft changes are posted to [main]. Nothing here throws to the caller.
  */
 internal class NetCore(
-    private val projectKey: String,
+    val projectKey: String,
     val baseUrl: String,
     private val transport: HttpTransport,
     private val scheduler: Scheduler,
@@ -35,6 +35,19 @@ internal class NetCore(
     private val configTimer: (delayMillis: Long, task: Runnable) -> Unit = { d, t -> scheduler.schedule(d, t) },
     /** Offline: the reports saved with no connection (one for every core: it keeps each report's project and server). */
     private val outbox: Outbox? = null,
+    /**
+     * Whether `reset()` has anything to forget: told when an identity token, a non-empty context or a sign-in session
+     * (just before it's saved) is set, and before a submission, pin reply, reaction or upvote is staged or sent. Null:
+     * not tracked (every reset is a full one).
+     */
+    private val resetState: ResetState? = null,
+    /**
+     * The host app's version and build number (App Review's `X-Pintiv-App-Version` and `X-Pintiv-App-Build`): read on
+     * the executor, at the first config fetch (never at configure); null when they can't be read or don't fit.
+     */
+    private val appBuild: () -> AppBuild? = { null },
+    /** App Review's requests: their own serial lane (the app: [ReviewExecutor]), never the config's and sends' threads. */
+    private val reviewScheduler: Scheduler = scheduler,
 ) {
     val api = ApiClient(baseUrl, build)
 
@@ -86,8 +99,22 @@ internal class NetCore(
     private var context: Map<String, String> = emptyMap()
 
     fun identify(token: String?) {
+        if (token != null) resetState?.changed()
+        val before = identityToken
         identityToken = token?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_IDENTITY_TOKEN && isHeaderToken(it) }
         if (token != null && identityToken == null) NetLog.d("identify: token ignored (empty, too long or not a header value)")
+        // Someone else (or no one): what the config said about the person before is theirs alone.
+        val now = identityToken
+        if (before != null && (now == null || !samePerson(before, now))) forgetAppUpdates()
+        // A new person: the next open asks for the config with their token, even within the minimum gap.
+        if (now != null && (before == null || !samePerson(before, now))) configBounds.skipGapOnce()
+    }
+
+    /** Whether two identity tokens are the same person: the same `sub`, or (without one) the same token. */
+    private fun samePerson(a: String, b: String): Boolean {
+        if (a == b) return true
+        val sa = IdentityClaims.subject(a) ?: return false
+        return sa == IdentityClaims.subject(b)
     }
 
     /**
@@ -95,6 +122,7 @@ internal class NetCore(
      * is dropped, silently (the spec's limits). Kept in memory and sent as `meta.context` with each new draft.
      */
     fun setContext(values: Map<String, String>?) {
+        if (!values.isNullOrEmpty()) resetState?.changed()
         val kept = LinkedHashMap<String, String>()
         for ((k, v) in values.orEmpty()) {
             if (kept.size >= MAX_CONTEXT_KEYS) break
@@ -116,34 +144,133 @@ internal class NetCore(
     fun isTester(): Boolean = build.isTester || IdentityClaims.isTester(identityToken)
 
     /**
-     * Clears identity, context, the session (also revoking it on the server, best effort) and the draft, and forgets
-     * what is kept for the other API hosts.
+     * Clears identity, context, the session (also revoking it on the server, best effort) and the draft, gives the
+     * installation a new ID, and forgets what is kept for the other API hosts. The reports saved offline stay: each
+     * keeps the identity and installation ID it was saved under, sends as its sender, and is never listed to the next
+     * person (listing needs the installation ID of now). The outbox's hashing key stays too.
      */
-    fun reset() {
+    fun reset(done: () -> Unit = {}) {
+        // [done] runs once all of the reset's file and Keystore work below has finished (any thread).
+        val remaining = AtomicInteger(2)
+        val finished = {
+            if (remaining.decrementAndGet() == 0) {
+                try {
+                    done()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        // The person before, as they were: a send of theirs that this reset reaches, and the comments their flow still
+        // held, are kept in the outbox under them ([keepForSender]), never under the next person.
+        val previousInstall = synchronized(installIdLock) { installId }
+        val before = Sender(previousInstall, identityToken, context, if (sessionLoaded) session else null)
+        rememberSender(resetEpoch.get(), before)
+        // A send begun before is the user before's: its late events are delivered as stale (never counted). Bumped
+        // before the identity goes, so a report staged meanwhile is never staged under nobody.
+        resetEpoch.incrementAndGet()
         identityToken = null
+        forgetAppUpdates()
         context = emptyMap()
         // A new installation ID: nothing sent after a reset links back to the user before it. In memory at once (every
         // request reads it from here), saved on the executor.
         val fresh = UUID.randomUUID().toString()
-        // A send begun before is the user before's: its late events are delivered as stale (never counted).
-        resetEpoch.incrementAndGet()
         synchronized(installIdLock) { installId = fresh }
         scheduler.execute {
-            store.replaceInstallId(fresh)
-            // The other hosts' sessions and IDs go too (locally): nothing kept for this user survives a reset.
-            store.forgetOtherHosts()
+            try {
+                // Under the senders' lock: a keep for the person before reads their ID (not in memory) before this.
+                synchronized(senderLock) {
+                    store.replaceInstallId(fresh)
+                    before.replaced = true
+                }
+                // The other hosts' sessions and IDs go too (locally): nothing kept for this user survives a reset.
+                store.forgetOtherHosts()
+            } finally {
+                finished()
+            }
         }
         cancelPendingSignIn(PintivError(PintivError.Kind.CANCELLED), emitFailed = false)
         discardDraft()
-        clearSession(revoke = true)
-        // The reports saved offline go too (at once in memory, then on disk), and with them the hashing key.
-        dropOutbox(OutboxExpiry.SIGN_OUT, forgetKey = true)
+        // The revoke goes with the installation ID before (or a throwaway one): never linking the person before's
+        // session to the next person's ID.
+        clearSession(revoke = true, cleared = finished, revokeInstallId = previousInstall ?: UUID.randomUUID().toString())
     }
 
-    private fun dropOutbox(reason: OutboxExpiry, forgetKey: Boolean) {
+    /** The person before a reset, as they were when it ran: what their kept reports are saved under. */
+    private class Sender(
+        /** Null when it wasn't in memory at the reset: read from the store, under [senderLock], until [replaced]. */
+        @Volatile var installId: String?,
+        val identityToken: String?,
+        val context: Map<String, String>,
+        val session: StoredSession?,
+    ) {
+        /** The reset's new ID is in the store: the one before can't be read from it any more. Under [senderLock]. */
+        @Volatile var replaced: Boolean = false
+    }
+
+    /** The person before each recent reset, by the reset epoch they used (the last few only). */
+    private val senders = java.util.concurrent.ConcurrentHashMap<Int, Sender>()
+
+    /** Held while the reset replaces the stored install ID: the ID before is read from the store before that. */
+    private val senderLock = Any()
+
+    private fun rememberSender(epoch: Int, sender: Sender) {
+        senders[epoch] = sender
+        senders.keys.filter { it < epoch - MAX_SENDERS }.forEach { senders.remove(it) }
+    }
+
+    /** The reset epoch now: what [keepForSender] is told, taken before `reset()` runs. */
+    fun senderTicket(): Int = resetEpoch.get()
+
+    /** Worker only: the outbox's user for the person of reset epoch [ticket] (now, when no reset came since), or null. */
+    private fun outboxUserOf(ticket: Int): Pair<OutboxUser, Map<String, String>>? {
+        if (ticket == resetEpoch.get()) return outboxUser() to context
+        val p = senders[ticket] ?: return null
+        // Not in memory at the reset: the store still has it until the reset's replace, which reads it first.
+        val id = p.installId ?: synchronized(senderLock) {
+            p.installId ?: if (p.replaced) null else store.installId().also { p.installId = it }
+        } ?: return null
+        return OutboxUser(
+            projectKey = projectKey,
+            scope = sessionScope,
+            installId = id,
+            identityToken = p.identityToken,
+            customerId = p.session?.let { customerOf(it) },
+            sessionToken = p.session?.token,
+        ) to p.context
+    }
+
+    /**
+     * A comment the person of reset epoch [ticket] sent (held for Undo, or queued) that a `reset()` reached before it
+     * went: kept in the outbox under them (their install ID, identity and sign-in, their context), quietly. It sends
+     * later as them and is never listed to the next person. Never throws.
+     */
+    fun keepForSender(ticket: Int, content: DraftContent) {
         val o = outbox ?: return
-        val e = o.markDropped(forgetKey)
-        scheduler.execute { o.removeDropped(reason, e) }
+        try {
+            scheduler.execute {
+                try {
+                    val (user, ctx) = outboxUserOf(ticket) ?: return@execute
+                    val c = content.copy()
+                    c.context = ctx
+                    if (c.screenshot != null && c.screenId != null && c.screenId in cachedConfig()?.excludedScreenIds.orEmpty()) {
+                        c.screenshot = null
+                        c.pinX = null
+                        c.pinY = null
+                        c.anchorJson = null
+                    }
+                    if (c.comment.isBlank() || ApiClient.codePoints(c.comment) > MAX_COMMENT) return@execute
+                    val meta = api.submissionMeta(c, device())
+                    val kept = o.save(
+                        user, UUID.randomUUID().toString(), meta, c.screenshot?.jpeg, c.comment, o.currentEpoch, c.images,
+                        quiet = true,
+                    )
+                    NetLog.d("reset: a held comment ${if (kept) "kept for its sender" else "couldn't be kept"}")
+                } catch (t: Throwable) {
+                    NetLog.d("reset: keeping a held comment failed (${t.javaClass.simpleName})")
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     // --- Session ---
@@ -191,6 +318,10 @@ internal class NetCore(
     /** Worker only: keeps [s] unless the session was reset or signed out since [epoch]. */
     private fun keepSession(s: StoredSession, epoch: Int): Boolean = synchronized(sessionLock) {
         if (sessionEpoch.get() != epoch) return false
+        try {
+            resetState?.changedNow()
+        } catch (_: Throwable) {
+        }
         if (!store.saveSession(s, sessionScope)) NetLog.d("session kept in memory only")
         session = s
         sessionLoaded = true
@@ -213,7 +344,7 @@ internal class NetCore(
      * Forgets the session at once in memory (any thread), then clears the file and, with [revoke], revokes it on the
      * server (best effort) on the executor. [done] runs on the main thread after.
      */
-    private fun clearSession(revoke: Boolean, done: (() -> Unit)? = null) {
+    private fun clearSession(revoke: Boolean, cleared: () -> Unit = {}, done: (() -> Unit)? = null, revokeInstallId: String? = null) {
         val epoch = sessionEpoch.incrementAndGet()
         val known = if (sessionLoaded) session else null
         val wasLoaded = sessionLoaded
@@ -221,20 +352,29 @@ internal class NetCore(
         sessionLoaded = true
         signedInCustomer = null
         scheduler.execute {
-            val old = synchronized(sessionLock) {
-                // Not read yet: read it now, only to revoke it.
-                val s = known ?: if (!wasLoaded) store.loadSession(sessionScope) else null
-                store.clearSession()
-                // A sign-in that passed its check just before this sign-out: undo it too.
-                if (sessionEpoch.get() == epoch) {
-                    session = null
-                    signedInCustomer = null
+            val old = try {
+                synchronized(sessionLock) {
+                    // Not read yet: read it now, only to revoke it.
+                    val s = known ?: if (!wasLoaded) store.loadSession(sessionScope) else null
+                    store.clearSession()
+                    // A sign-in that passed its check just before this sign-out: undo it too.
+                    if (sessionEpoch.get() == epoch) {
+                        session = null
+                        signedInCustomer = null
+                    }
+                    s
                 }
-                s
+            } finally {
+                // Cleared on disk (the revoke below is the server's, best effort).
+                try {
+                    cleared()
+                } catch (_: Throwable) {
+                }
             }
             if (revoke && old != null) {
                 try {
-                    val r = transport.execute(api.deleteSession(credentials(), old.token))
+                    val c = revokeInstallId?.let { Credentials(projectKey, it) } ?: credentials()
+                    val r = transport.execute(api.deleteSession(c, old.token))
                     NetLog.d("sign-out: ${r.status}")
                 } catch (t: Throwable) {
                     NetLog.d("sign-out: ${t.javaClass.simpleName} (cleared locally)")
@@ -279,6 +419,13 @@ internal class NetCore(
     /** The running request's number: an answer or a timeout for another number is stale. */
     private var configRequestId = 0L
 
+    /**
+     * The config's `updates`: the email the app's identity covers update emails with, and the identity token the
+     * answer was for. The person's own: memory only, never logged, never kept for the next launch, and shown only while
+     * the app's identity is still that person ([appUpdatesEmail]). Under [configLock].
+     */
+    private var appUpdates: Pair<String, String>? = null
+
     /** The request [configRequestId] started with: its open's named button, or null. Under [configLock]. */
     private var configHints: ConfigHints? = null
     private val configWaiters = ArrayList<PintivCallback<SdkConfig?>>()
@@ -288,6 +435,22 @@ internal class NetCore(
     private var disabledByServer = false
 
     fun cachedConfig(): SdkConfig? = synchronized(configLock) { config }
+
+    /**
+     * Where update emails go for the person the app identified, when the last config said their identity covers them
+     * (`updates`, `via` `app`), and only while the app's identity is still that person (the same `sub`; a refreshed
+     * token for them is the same person). Null otherwise: pintiv's own sign-in, as before. Never logged.
+     */
+    fun appUpdatesEmail(): String? {
+        val kept = synchronized(configLock) { appUpdates } ?: return null
+        val now = identityToken ?: return null
+        return if (samePerson(kept.second, now)) kept.first else null
+    }
+
+    /** Forgets the person's updates (a reset, or the app identified someone else). */
+    private fun forgetAppUpdates() {
+        synchronized(configLock) { appUpdates = null }
+    }
 
     /** The remote off switch: the last config said `enabled: false`, or a route answered `403`. */
     val isRemotelyDisabled: Boolean
@@ -403,7 +566,17 @@ internal class NetCore(
     private fun ttlMillis(c: SdkConfig): Long = minOf(CONFIG_TTL_MILLIS, c.cacheSeconds * 1000L)
 
     private fun fetchConfig(id: Long, hints: ConfigHints? = null) {
+        // Whether reset() has anything to forget: read once, here on the worker the first open's config fetch runs on
+        // anyway (never at configure, which starts no thread). The same preferences file as the
+        // credentials below.
+        try {
+            resetState?.let { s -> if (s.isClean == null) s.load() }
+        } catch (_: Throwable) {
+        }
         var fetched: SdkConfig? = null
+        var updatesFetched: Pair<String, String>? = null
+        // A reset() while this runs: its answer may be the person before's, so their updates are never kept.
+        val epoch = resetEpoch.get()
         var turnedOff = false
         try {
             val appIdValue = try {
@@ -411,10 +584,18 @@ internal class NetCore(
             } catch (_: Throwable) {
                 null
             }
-            val r = transport.execute(api.config(credentials(), appIdValue, hints))
+            val app = readAppBuild()
+            // With the identity token and the session: the server finds a due "Is this fixed for you?" by them, and
+            // says whether the identified person's update emails are covered (`updates`).
+            val c = credentials(withSession = true, withIdentity = true)
+            val r = transport.execute(api.config(c, appIdValue, hints, app))
             if (r.isSuccess) {
                 fetched = ApiClient.parseConfig(r.body)
                 if (fetched == null) NetLog.d("config: malformed answer (kept the last copy)")
+                // The person's updates, tied to the token the request carried (none without one, or after a reset).
+                val token = c.identityToken
+                val email = if (token != null && epoch == resetEpoch.get()) ApiClient.parseAppUpdatesEmail(r.body) else null
+                updatesFetched = if (email != null && token != null) email to token else null
             } else {
                 // A 429 (the API's limit) or any other status: the config in use stays.
                 NetLog.d("config: ${r.status} ${ApiClient.errorCode(r.body) ?: ""}")
@@ -433,6 +614,8 @@ internal class NetCore(
             if (fetched != null) {
                 config = fetched
                 configAt = clock.nowMillis()
+                appUpdates = if (epoch == resetEpoch.get()) updatesFetched else null
+                configFetchedWall = System.currentTimeMillis()
                 disabledByServer = !fetched.enabled
             } else if (turnedOff) {
                 disabledByServer = true
@@ -442,7 +625,113 @@ internal class NetCore(
             config to w
         }
         for (w in waiters) deliver(w, PintivResult.Success(result))
+        // Where users may get stuck keeps the newest `stuckSignals` (this worker thread: its preferences file).
+        if (fetched != null) configFetched?.let { f -> try { f(fetched) } catch (_: Throwable) { } }
         configListener?.let { l -> main.post(guarded(Runnable { l(result) })) }
+    }
+
+    /** Told on the worker thread after each config fetched and parsed (Where users may get stuck's flag). */
+    @Volatile
+    var configFetched: ((SdkConfig) -> Unit)? = null
+
+    /** When the config in use was fetched, in wall-clock milliseconds (0 without one). Under [configLock]. */
+    private var configFetchedWall = 0L
+
+    /** The config in use and when it was fetched (wall-clock milliseconds), or null. */
+    fun configWithWallTime(): Pair<SdkConfig, Long>? = synchronized(configLock) { config?.let { it to configFetchedWall } }
+
+    /**
+     * Worker only: `POST /v1/sdk/stuck-signals` carrying [body], with this core's credentials as they are now; null when
+     * the network is off or this core was replaced (nothing sent). A network error throws [IOException].
+     */
+    @Throws(IOException::class)
+    fun sendStuckSignals(body: ByteArray): StuckAnswer? {
+        if (baseUrl == BaseUrls.OFF || retired) return null
+        val appIdValue = try {
+            appId()
+        } catch (_: Throwable) {
+            null
+        }
+        val r = transport.execute(api.stuckSignals(credentials(), body, appIdValue))
+        return StuckAnswer(r.status, r.header("Retry-After"))
+    }
+
+    // --- App Review ---
+
+    /** The app's build as read at the first config fetch (worker), or null before it or when it doesn't fit. */
+    @Volatile
+    private var appBuildRead: AppBuild? = null
+
+    @Volatile
+    private var appBuildLoaded = false
+
+    /** Worker only: the app's build, read once. */
+    private fun readAppBuild(): AppBuild? {
+        if (!appBuildLoaded) {
+            appBuildRead = try {
+                appBuild()
+            } catch (_: Throwable) {
+                null
+            }
+            appBuildLoaded = true
+        }
+        return appBuildRead
+    }
+
+    /**
+     * The build App Review saves screens under: a tester build ([build]) with its version and build number read (at
+     * the first config fetch). Null for a store build, before the first fetch, or when they don't fit the spec.
+     */
+    fun reviewBuildRef(): BuildReviewRef? = BuildReviewRef.of(build, appBuildRead)
+
+    /**
+     * `POST /v1/sdk/review-build/screens` under [ref], one attempt (no retry here). [jpeg] null asks first; with the
+     * masked image, sends it. [cb] gets the answer on the main thread. Never sends a session.
+     */
+    fun reviewBuildScreen(ref: BuildReviewRef, screenKey: String, jpeg: ByteArray?, cb: (BuildReviewResult) -> Unit) {
+        reviewCall("review screen", cb, BuildReviewResult.Companion::parseScreen) { c -> api.reviewBuildScreen(c, ref, screenKey, jpeg) }
+    }
+
+    /** `POST /v1/sdk/review-build/taps` under [ref], one attempt. [cb] gets the answer on the main thread. */
+    fun reviewBuildTaps(ref: BuildReviewRef, fromScreenKey: String, taps: List<BuildReviewTap>, cb: (BuildReviewResult) -> Unit) {
+        reviewCall("review taps", cb, BuildReviewResult.Companion::parseTaps) { c -> api.reviewBuildTaps(c, ref, fromScreenKey, taps) }
+    }
+
+    private fun reviewCall(
+        route: String,
+        cb: (BuildReviewResult) -> Unit,
+        parse: (ByteArray) -> BuildReviewResult,
+        request: (Credentials) -> HttpRequest?,
+    ) {
+        val deliverResult = { r: BuildReviewResult -> main.post(guarded(Runnable { cb(r) })) }
+        try {
+            reviewScheduler.execute {
+                val result: BuildReviewResult = try {
+                    if (baseUrl == BaseUrls.OFF) {
+                        BuildReviewResult.Failed(BuildReviewResult.FailureKind.OFFLINE)
+                    } else {
+                        val req = request(credentials(withIdentity = true))
+                        if (req == null) {
+                            NetLog.d("$route: not sent (invalid request)")
+                            BuildReviewResult.Failed(BuildReviewResult.FailureKind.FAILED)
+                        } else {
+                            val r = transport.execute(req)
+                            // Logs the status and code only: never the screen's key or its image.
+                            NetLog.d("$route: ${r.status}")
+                            if (r.status == 200 || r.status == 201) parse(r.body) else BuildReviewResult.ofStatus(r.status, r.body, r.header("Retry-After"))
+                        }
+                    }
+                } catch (_: IOException) {
+                    BuildReviewResult.Failed(BuildReviewResult.FailureKind.OFFLINE)
+                } catch (t: Throwable) {
+                    NetLog.d("$route: failed (${t.javaClass.simpleName})")
+                    BuildReviewResult.Failed(BuildReviewResult.FailureKind.FAILED)
+                }
+                deliverResult(result)
+            }
+        } catch (_: Throwable) {
+            deliverResult(BuildReviewResult.Failed(BuildReviewResult.FailureKind.FAILED))
+        }
     }
 
     /**
@@ -466,6 +755,8 @@ internal class NetCore(
     // --- Draft ---
 
     fun newDraft(screenshot: DraftScreenshot?, screenId: String?): PintivDraft {
+        // A draft is something to forget: the next reset() is a full one (in memory now, the file on the worker).
+        resetState?.changed()
         val d = drafts.create(screenshot, screenId, context)
         notifyDraft(d, d.version)
         // Gone at 24 hours even if nothing reads it, and the composer is told.
@@ -476,6 +767,7 @@ internal class NetCore(
 
     fun updateDraft(change: (DraftContent) -> Unit): PintivDraft? {
         val d = drafts.update(change)
+        if (d != null) resetState?.changed()
         if (d != null) notifyDraft(d, d.version)
         return d
     }
@@ -528,17 +820,58 @@ internal class NetCore(
             cb?.let { deliver(it, PintivResult.Failure(error)) }
             return
         }
+        // Send tapped: the next reset() is a full one, at once (the file says so before the report is staged or sent).
+        resetState?.changed()
         drafts.current()?.let { notifyDraft(it, it.version) }
         val (key, content) = begun
         // The reset epoch the send began in: its events are stale once a reset() came after.
         if (sendEpochs.size < MAX_SEND_EPOCHS) sendEpochs[key] = resetEpoch.get()
+        // Who was signed in at Send, as known in memory now (volatile reads, no disk): a sign-out after it ends the
+        // session the report was made in.
+        val sent = SentIn(sessionEpoch.get(), sessionLoaded, if (sessionLoaded) session else null)
         // Offline, the report is saved with its screenshot and images, and sends itself later.
-        val save = if (saving) SaveOffline(outboxEpoch) else null
-        scheduler.execute { firstAttempt(key, content, cb, save) }
+        val save = if (saving) SaveOffline(outboxEpoch, resetEpoch.get(), sent) else null
+        scheduler.execute { firstAttempt(key, content, cb, save, sent) }
     }
 
-    /** What a send that may be saved offline keeps: the outbox epoch it began in, and the bytes it sent. */
-    private class SaveOffline(val epoch: Int) {
+    /**
+     * The session a send began in: [epoch] is [sessionEpoch] at Send, and [session] who was signed in then ([known]:
+     * the session was in memory; otherwise it isn't known whether anyone was).
+     */
+    private class SentIn(val epoch: Int, val known: Boolean, val session: StoredSession?)
+
+    /**
+     * Worker: the outbox's user for a send that began in [sent], with no reset since. A sign-out (or reset) since
+     * Send ended the session it was made in: it's saved for whoever was signed in at Send (listed to them only, and
+     * sent signed out of pintiv unless they sign in again), or, when that isn't known, for nobody (listed to nobody,
+     * still sent).
+     */
+    private fun senderUser(sent: SentIn): OutboxUser {
+        val now = outboxUser()
+        if (sessionEpoch.get() == sent.epoch) return now
+        val customer = if (sent.known) sent.session?.let { customerOf(it) } else "ended:${UUID.randomUUID()}"
+        return OutboxUser(
+            projectKey = now.projectKey,
+            scope = now.scope,
+            installId = now.installId,
+            identityToken = now.identityToken,
+            customerId = customer,
+            sessionToken = null,
+        )
+    }
+
+    /**
+     * What a send that may be saved offline keeps: the outbox epoch and the reset epoch it began in, the bytes it sent,
+     * and the report written to the outbox before its first try ([Outbox.stage]), if it could be.
+     */
+    private class SaveOffline(val epoch: Int, val resetEpoch: Int, val sent: SentIn) {
+        @Volatile
+        var stagedId: String? = null
+
+        /** The last answer's `Retry-After`, for the first wait of a report kept after the server was busy. */
+        @Volatile
+        var retryAfter: String? = null
+
         @Volatile
         var meta: ByteArray? = null
 
@@ -552,7 +885,7 @@ internal class NetCore(
         var images: List<ByteArray> = emptyList()
     }
 
-    private fun firstAttempt(key: String, content: DraftContent, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
+    private fun firstAttempt(key: String, content: DraftContent, cb: PintivCallback<String?>?, save: SaveOffline?, sent: SentIn) {
         val remote = cachedConfig()?.excludedScreenIds.orEmpty()
         if (content.screenshot != null && content.screenId != null && content.screenId in remote) {
             // A screen the project excludes (its config may have arrived after the capture): text only.
@@ -564,6 +897,8 @@ internal class NetCore(
         }
         val problem = localProblem(content)
         if (problem != null) return finish(key, problem, null, cb)
+        // Feedback sent or saved: the next reset() is a full one. On disk before the report is staged or sent.
+        resetState?.changedNow()
         val request = try {
             val meta = api.submissionMeta(content, device())
             save?.meta = meta
@@ -575,7 +910,10 @@ internal class NetCore(
             NetLog.d("submit: couldn't build the request (${t.javaClass.simpleName})")
             return finish(key, PintivError(PintivError.Kind.UNKNOWN), null, cb)
         }
-        attempt(key, request, 0, cb, save)
+        // Written to the outbox before the first try: if the process ends while it's sent (the app swiped away, killed
+        // in the background), the next launch sends it, with the same key. Deleted once the send ends otherwise.
+        if (save != null) stage(key, save)
+        attempt(key, request, 0, cb, save, sent)
     }
 
     /** What makes a draft unsendable before any network call. */
@@ -593,13 +931,17 @@ internal class NetCore(
     }
 
     /** Worker only. [retries] is how many retries were made before this try. */
-    private fun attempt(key: String, base: HttpRequest, retries: Int, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
+    private fun attempt(key: String, base: HttpRequest, retries: Int, cb: PintivCallback<String?>?, save: SaveOffline?, sent: SentIn) {
         if (!drafts.isLive(key)) {
             NetLog.d("submit: draft gone (discarded or expired), stopped")
-            return finish(key, PintivError(PintivError.Kind.EXPIRED), null, cb)
+            return finish(key, PintivError(PintivError.Kind.EXPIRED), null, cb, save)
         }
-        // The session and identity token as they are now (a 401 or reset() may have cleared them between tries).
-        val c = credentials(withSession = true, withIdentity = true)
+        // The session and identity token as they are now (a 401 or reset() may have cleared them between tries). A
+        // sign-out or reset since Send ended the session it was made in: it goes signed out of pintiv, never with a
+        // session someone signed in with after.
+        val c = credentials(withSession = sessionEpoch.get() == sent.epoch, withIdentity = true).let {
+            if (it.sessionToken != null && sessionEpoch.get() != sent.epoch) Credentials(it.projectKey, it.installId, it.identityToken, null) else it
+        }
         val headers = base.headers.toMutableMap()
         headers.remove("Authorization")
         headers.remove("X-Pintiv-Session")
@@ -614,10 +956,11 @@ internal class NetCore(
             val r = transport.execute(request)
             if (r.isSuccess) {
                 NetLog.d("submit: ${r.status} after $retries retries")
-                return finish(key, null, ApiClient.parseSubmissionId(r.body), cb)
+                return finish(key, null, ApiClient.parseSubmissionId(r.body), cb, save)
             }
             status = r.status
             retryAfter = r.header("Retry-After")
+            save?.retryAfter = retryAfter
             val code = ApiClient.errorCode(r.body)
             error = PintivError.fromHttp(r.status, code)
             NetLog.d("submit: ${r.status} ${code ?: ""}")
@@ -629,23 +972,70 @@ internal class NetCore(
         } catch (t: Throwable) {
             // Not a network failure (a refused header value, a missing permission): retrying can't help.
             NetLog.d("submit: failed (${t.javaClass.simpleName})")
-            return finish(key, PintivError(PintivError.Kind.UNKNOWN), null, cb)
+            return finish(key, PintivError(PintivError.Kind.UNKNOWN), null, cb, save)
         }
         // Saving offline: no answer at all is saved at once (the person isn't kept waiting through the retries).
         if (!retry.isRetriable(status) || (save != null && status == null)) return finish(key, error, null, cb, save)
         val delay = retry.delayMillis(retries + 1, retryAfter) ?: return finish(key, error, null, cb, save)
         emit(NetEvent.RETRIED, key)
-        scheduler.schedule(delay, Runnable { attempt(key, base, retries + 1, cb, save) })
+        scheduler.schedule(delay, Runnable { attempt(key, base, retries + 1, cb, save, sent) })
+    }
+
+    /**
+     * Worker: writes the send's report to the outbox before its first try (see [Outbox.stage]), under the user who
+     * pressed Send: after a reset() since, the person before it (never the identity or installation ID of now).
+     */
+    private fun stage(key: String, save: SaveOffline) {
+        val o = outbox ?: return
+        val meta = save.meta ?: return
+        // "Not clean" is on disk before this report is.
+        resetState?.writeNow()
+        // A reset() came since Send: it's staged under the person who pressed it (kept for them, see [finish]).
+        val user = if (resetEpoch.get() != save.resetEpoch) {
+            outboxUserOf(save.resetEpoch)?.first ?: return
+        } else {
+            // A sign-out since Send: saved for who was signed in then (or nobody), never for who is now.
+            val now = senderUser(save.sent)
+            if (resetEpoch.get() != save.resetEpoch) outboxUserOf(save.resetEpoch)?.first ?: return else now
+        }
+        save.stagedId = try {
+            o.stage(user, key, meta, save.jpeg, save.comment, save.epoch, save.images)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Worker: saves the send in the outbox when it found no connection. True when it was saved (the draft is gone). */
     private fun savedOffline(key: String, error: PintivError, save: SaveOffline?): Boolean {
         val o = outbox ?: return false
-        if (save == null || !isOffline(error)) return false
+        val staged = save?.stagedId
+        if (save == null || !isOffline(error)) {
+            staged?.let { o.settle(it, keep = false, startedEpoch = save.epoch) }
+            return false
+        }
         val meta = save.meta ?: return false
-        // Discarded, expired, or a reset or another project meanwhile: nothing is kept.
-        if (!drafts.isLive(key)) return false
-        val saved = o.save(outboxUser(), key, meta, save.jpeg, save.comment, save.epoch, save.images)
+        // Discarded, expired, or another project meanwhile: nothing is kept.
+        if (!drafts.isLive(key)) {
+            staged?.let { o.settle(it, keep = false, startedEpoch = save.epoch) }
+            return false
+        }
+        // A reset() came while it was on its way: it sends later as its sender (the identity and install ID of now
+        // are the next person's, so it isn't written again under them).
+        if (resetEpoch.get() != save.resetEpoch) {
+            staged?.let { o.settle(it, keep = true, startedEpoch = save.epoch, quiet = true) }
+            return false
+        }
+        // The server answered (408, 429, 5xx after the retries): it waits before the next trigger sends it again, at
+        // least 30 s, or the answer's Retry-After (an hour at most).
+        val status = error.httpStatus
+        val wait = if (status == null) 0L else maxOf(30_000L, minOf(RetryPolicy.parseRetryAfter(save.retryAfter) ?: 0L, 3_600_000L))
+        // Written before the first try: it's a saved report from now on. Else (it couldn't be), it's written now.
+        val saved = if (staged != null) {
+            o.settle(staged, keep = true, startedEpoch = save.epoch, waitMillis = wait, rateLimited = status == 429)
+        } else {
+            resetState?.writeNow()
+            o.save(senderUser(save.sent), key, meta, save.jpeg, save.comment, save.epoch, save.images, waitMillis = wait, rateLimited = status == 429)
+        }
         if (saved) NetLog.d("submit: saved offline")
         return saved
     }
@@ -657,25 +1047,128 @@ internal class NetCore(
     }
 
     private fun finish(key: String, error: PintivError?, submissionId: String?, cb: PintivCallback<String?>?, save: SaveOffline? = null) {
+        // Stopped by a reset() (its draft gone) after it was staged: never lost, it stays a saved report of its sender
+        // and sends later as them. Nothing of it is shown to the next person.
+        if (error != null && save != null && resetEpoch.get() != save.resetEpoch) {
+            // Kept only when it may still arrive (no connection, the server busy) or the reset stopped it (its draft
+            // gone); a refusal is final, and its staged copy goes.
+            val keep = isOffline(error) || error.kind == PintivError.Kind.EXPIRED
+            save.stagedId?.let { id -> outbox?.settle(id, keep = keep, startedEpoch = save.epoch, quiet = true) }
+            save.stagedId = null
+        }
         if (error != null && savedOffline(key, error, save)) {
-            // Saved: the draft goes (the outbox has it now), and the caller closes as sent.
+            // Saved: the draft goes (the outbox has it now), and the caller closes as sent. Its status (none: no
+            // connection; 408, 429 or 5xx: the server was busy) tells the composer which words fit.
             drafts.endSend(key, error, null)
             discardDraft()
-            cb?.let { deliver(it, PintivResult.Failure(PintivError(PintivError.Kind.SAVED_OFFLINE))) }
+            cb?.let { deliver(it, PintivResult.Failure(PintivError(PintivError.Kind.SAVED_OFFLINE, httpStatus = error.httpStatus))) }
             sendEpochs.remove(key)
             return
         }
+        // Sent: the copy written before the first try goes.
+        if (error == null) save?.stagedId?.let { id -> outbox?.settle(id, keep = false, startedEpoch = save.epoch) }
         val snapshot = drafts.endSend(key, error, submissionId)
         // A sent draft's last change is its SENT snapshot; then there's no draft.
         if (snapshot != null) notifyDraft(snapshot, snapshot.version)
         if (error == null) {
+            // "Is this fixed for you?": this install has sent feedback (the mark, kept on the device). Only for a send
+            // begun by the person now (one a reset() reached is the person before's), its scope taken now, here.
+            val began = sendEpochs[key]
+            if (!retired && (began == null || began == resetEpoch.get())) {
+                onSubmitted?.let { f -> try { f(sentMarkScope()) } catch (_: Throwable) { } }
+            }
             emit(NetEvent.SUBMITTED, key)
+            // Deleted by the person while it was on its way: it's deleted on the server now.
+            noteLanded(key, submissionId)
             cb?.let { deliver(it, PintivResult.Success(submissionId)) }
         } else {
-            emit(NetEvent.SUBMIT_FAILED, key)
+            // A send the person deleted on its way that found no connection or a busy server didn't fail: it was
+            // withdrawn (never kept, never sent again). Only a refusal still counts as a failed submit.
+            val withdrawnQuietly = save != null && isOffline(error) && outbox?.isWithdrawn(key) == true
+            if (!withdrawnQuietly) emit(NetEvent.SUBMIT_FAILED, key)
             cb?.let { deliver(it, PintivResult.Failure(error)) }
         }
         sendEpochs.remove(key)
+    }
+
+    // --- Withdrawn reports ---
+
+    /** The reports this core saw land, idempotency key to feedback ID (the newest [MAX_LANDED], memory only). */
+    private val landedIds = LinkedHashMap<String, String>()
+
+    /**
+     * Worker: [key]'s report landed as [id] (its first send, or a flush). Remembered for a withdraw that comes after;
+     * one already withdrawn is deleted on the server now.
+     */
+    private fun noteLanded(key: String, id: String?) {
+        if (id == null) return
+        try {
+            synchronized(landedIds) {
+                landedIds.remove(key)
+                landedIds[key] = id
+                while (landedIds.size > MAX_LANDED) landedIds.remove(landedIds.keys.first())
+            }
+            val o = outbox ?: return
+            if (o.isWithdrawn(key)) deleteWithdrawn(o, key, id, 1)
+        } catch (t: Throwable) {
+            NetLog.d("withdrawn: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * The person deleted the report sent as [key] before it was known to have landed: it's taken out of the outbox for
+     * good ([Outbox.withdraw]); if it had landed already (a flush sent it meanwhile), it's deleted on the server. Any
+     * thread; the file and network work runs on the worker. Never throws.
+     */
+    fun withdraw(key: String) {
+        val o = outbox ?: return
+        try {
+            o.markWithdrawn(key)
+            scheduler.execute {
+                o.withdraw(key)
+                val id = synchronized(landedIds) { landedIds[key] }
+                if (id != null) deleteWithdrawn(o, key, id, 1)
+            }
+        } catch (t: Throwable) {
+            NetLog.d("withdraw failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Worker: deletes the withdrawn report that landed as [id] (`DELETE /v1/sdk/feedback/{id}`), on this core's own
+     * project and server only. Its ID is kept on disk until the server took it, so a relaunch's flush tries again. Tried
+     * [WITHDRAWN_DELETE_TRIES] times here (a `404` too: the server may not list it yet); [OutboxEvent.WithdrawnDeleted]
+     * once it went.
+     */
+    private fun deleteWithdrawn(o: Outbox, key: String, id: String, attempt: Int) {
+        // Kept first: a core retired meanwhile (another key or server) leaves it to this scope's next flush.
+        o.store.withdrawn.landed(key, id, scope)
+        if (retired) return
+        deleteFeedback(id) { r ->
+            try {
+                when {
+                    r is PintivResult.Success -> scheduler.execute {
+                        o.store.withdrawn.deleted(key)
+                        o.note(OutboxEvent.WithdrawnDeleted)
+                    }
+                    attempt < WITHDRAWN_DELETE_TRIES -> scheduler.schedule(
+                        if (attempt == 1) 2_000L else 10_000L,
+                        Runnable { deleteWithdrawn(o, key, id, attempt + 1) },
+                    )
+                    // Still not found after the tries: it's gone.
+                    (r as? PintivResult.Failure)?.error?.kind == PintivError.Kind.NOT_FOUND -> scheduler.execute { o.store.withdrawn.deleted(key) }
+                    // Otherwise kept: the next flush (a later trigger, or the next launch) tries again.
+                    else -> NetLog.d("withdrawn: delete failed $attempt times")
+                }
+            } catch (t: Throwable) {
+                NetLog.d("withdrawn: ${t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Worker: the withdrawn reports of this project and server that landed and still wait for their delete. */
+    private fun deletePendingWithdrawn(o: Outbox) {
+        for ((key, id) in o.store.withdrawn.landedIn(scope).take(MAX_LANDED)) deleteWithdrawn(o, key, id, WITHDRAWN_DELETE_TRIES)
     }
 
     // --- Outbox ---
@@ -690,13 +1183,19 @@ internal class NetCore(
             installId = c.installId,
             identityToken = identityToken,
             // The person, not the session: a newer session of the same person sends their saved reports.
-            customerId = s?.let { it.email?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { e -> e.isNotEmpty() } ?: "session:${it.token}" },
+            customerId = s?.let { customerOf(it) },
             sessionToken = s?.token,
         )
     }
 
-    /** Worker only: one resend, once, with the report's own key and install ID, and the credentials given. */
-    /** Sends saved reports for a flush begun in reset epoch [epoch] (its failures are stale after a reset). */
+    private fun customerOf(s: StoredSession): String =
+        s.email?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { e -> e.isNotEmpty() } ?: "session:${s.token}"
+
+    /**
+     * Worker only: one resend, once, with the report's own key and install ID (the one it was saved under, even after
+     * a reset), and the credentials given. For a flush begun in reset epoch [epoch] (its failures are stale after a
+     * reset).
+     */
     private fun outboxDeliverer(epoch: Int) = OutboxDeliverer { item, jpeg, images, identity, session ->
         val request = try {
             api.submission(Credentials(projectKey, item.installId, identity, session), item.idempotencyKey, item.meta, jpeg, images = images)
@@ -710,6 +1209,8 @@ internal class NetCore(
             val r = transport.execute(request)
             if (r.isSuccess || r.status == 409) {
                 NetLog.d("outbox: ${r.status}")
+                // Its ID, for a withdraw that comes after (or one that came while it was on its way).
+                if (r.isSuccess) noteLanded(item.idempotencyKey, ApiClient.parseSubmissionId(r.body))
                 Delivery.Sent
             } else {
                 val code = ApiClient.errorCode(r.body)
@@ -734,6 +1235,11 @@ internal class NetCore(
     fun flushOutbox(cb: PintivCallback<Int>?) {
         val o = outbox ?: return cb?.let { deliver(it, PintivResult.Success(0)) } ?: Unit
         scheduler.execute {
+            // Withdrawn reports that landed and whose delete hasn't gone yet (one try each per flush).
+            try {
+                deletePendingWithdrawn(o)
+            } catch (_: Throwable) {
+            }
             // The flush's events are stale once a reset() or another key or host came after it began.
             val epoch = resetEpoch.get()
             val n = o.flush({ outboxUser() }, outboxDeliverer(epoch), { isRemotelyDisabled }, { retired || resetEpoch.get() != epoch })
@@ -878,8 +1384,10 @@ internal class NetCore(
 
     /** Signs out: forgets the session at once and revokes it on the server (best effort). */
     fun signOut(cb: PintivCallback<Unit>?) {
-        dropOutbox(OutboxExpiry.SIGN_OUT, forgetKey = false)
-        clearSession(revoke = true) { cb?.onResult(PintivResult.Success(Unit)) }
+        // The saved reports stay, as on reset(): each still sends as its sender (one made in this session goes signed
+        // out of pintiv), and is listed only to them.
+        // An open My feedback reads its list again: the signed-out customer's saved reports aren't listed any more.
+        clearSession(revoke = true, cleared = { outbox?.listChanged() }, done = { cb?.onResult(PintivResult.Success(Unit)) })
     }
 
     /** Worker only. */
@@ -958,13 +1466,13 @@ internal class NetCore(
     fun sendReply(id: String, text: String, cb: PintivCallback<SdkThreadReply>) {
         if (!PinsParser.isUuid(id)) return failLocally("reply", cb, PintivError.Kind.NOT_FOUND)
         if (!PinsParser.isValidReply(text)) return failLocally("reply", cb, PintivError.Kind.INVALID_REQUEST)
-        sdkCall("reply", cb, PinsParser::reply) { c -> api.reply(c, id, text) }
+        sdkCall("reply", cb, PinsParser::reply, sends = true) { c -> api.reply(c, id, text) }
     }
 
     /** `PUT` ([upvoted]) or `DELETE` `/v1/sdk/feedback/{id}/upvote`. [cb] gets the upvotes now. */
     fun setUpvote(id: String, upvoted: Boolean, cb: PintivCallback<UpvoteState>) {
         if (!PinsParser.isUuid(id)) return failLocally("upvote", cb, PintivError.Kind.NOT_FOUND)
-        sdkCall("upvote", cb, PinsParser::upvote) { c -> api.upvote(c, id, upvoted) }
+        sdkCall("upvote", cb, PinsParser::upvote, sends = true) { c -> api.upvote(c, id, upvoted) }
     }
 
     /**
@@ -973,7 +1481,52 @@ internal class NetCore(
      */
     fun setReaction(id: String, key: ReactionKey, on: Boolean, cb: PintivCallback<ReactionState>) {
         if (!PinsParser.isUuid(id)) return failLocally("reaction", cb, PintivError.Kind.NOT_FOUND)
-        sdkCall("reaction", cb, PinsParser::reactionState) { c -> api.reaction(c, id, key, on) }
+        sdkCall("reaction", cb, PinsParser::reactionState, sends = true) { c -> api.reaction(c, id, key, on) }
+    }
+
+    /**
+     * Any one [emoji] on the feedback [id] ([replyId] null: `.../reactions/{emoji}`, 👍 the upvote) or on one of its
+     * replies (`.../replies/{replyId}/reactions/{emoji}`), added ([on]) or taken back. [from]: where it was picked (on an
+     * added one). A bad ID fails [PintivError.Kind.NOT_FOUND], a bad emoji [PintivError.Kind.INVALID_REQUEST], with
+     * nothing sent. [cb] gets the message's reactions now (on the feedback, with its upvotes).
+     */
+    fun setEmojiReaction(id: String, replyId: String?, emoji: String, on: Boolean, from: String?, cb: PintivCallback<ReactionState>) {
+        if (!PinsParser.isUuid(id) || (replyId != null && !PinsParser.isUuid(replyId))) return failLocally("reaction", cb, PintivError.Kind.NOT_FOUND)
+        if (!ReviewPinsParser.isEmoji(emoji)) return failLocally("reaction", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("reaction", cb, PinsParser::emojiReactionState, sends = true) { c -> api.emojiReaction(c, id, replyId, emoji, on, from) }
+    }
+
+    // --- App Review's review pins ---
+
+    /** App Review in pin mode, from the config in memory and the build read at the first fetch: null when it's off. */
+    fun reviewPinsSetup(): ReviewPinsSetup? = ReviewPinsSetup.make(cachedConfig(), build, appBuildRead)
+
+    /**
+     * `GET /v1/sdk/review-build/pins` for [screen] of the build [app]: the team's review pins. One attempt. A screen key
+     * the spec refuses fails [PintivError.Kind.INVALID_REQUEST] with nothing sent.
+     */
+    fun fetchReviewPins(screen: String, app: AppBuild, cb: PintivCallback<List<SdkReviewPin>>) {
+        if (!BuildReviewKey.isValid(screen)) return failLocally("review pins", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("review pins", cb, ReviewPinsParser::pins, ownGates = REVIEW_GATES) { c -> api.reviewPins(c, screen, app) }
+    }
+
+    /** A tester's reply on a review pin (text only), with the build's headers. [cb] gets the reply. */
+    fun replyToReviewPin(pinId: String, text: String, app: AppBuild, cb: PintivCallback<ReviewPinReply>) {
+        if (!PinsParser.isUuid(pinId)) return failLocally("review reply", cb, PintivError.Kind.NOT_FOUND)
+        if (!PinsParser.isValidReply(text)) return failLocally("review reply", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("review reply", cb, ReviewPinsParser::reply, sends = true, ownGates = REVIEW_GATES) { c -> api.reviewPinReply(c, pinId, text, app) }
+    }
+
+    /**
+     * A tester's reaction [emoji] on a review pin ([replyId] null) or on one of its replies, added ([on]) or taken
+     * back, with the build's headers. [cb] gets the message's reactions now. No votes: 👍 is an ordinary reaction.
+     */
+    fun setReviewPinReaction(pinId: String, replyId: String?, emoji: String, on: Boolean, app: AppBuild, cb: PintivCallback<List<ReviewReaction>>) {
+        if (!PinsParser.isUuid(pinId) || (replyId != null && !PinsParser.isUuid(replyId))) return failLocally("review reaction", cb, PintivError.Kind.NOT_FOUND)
+        if (!ReviewPinsParser.isEmoji(emoji)) return failLocally("review reaction", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("review reaction", cb, ReviewPinsParser::reactionAnswer, sends = true, ownGates = REVIEW_GATES) { c ->
+            api.reviewPinReaction(c, pinId, replyId, emoji, on, app)
+        }
     }
 
     /**
@@ -984,9 +1537,36 @@ internal class NetCore(
         sdkCall("similar", cb, FeedbackParser::similar) { c -> api.similar(c, screen, text) }
     }
 
-    /** `GET /v1/sdk/me/feedback`: the caller's own feedback, newest first. */
-    fun fetchMyFeedback(cb: PintivCallback<List<MyFeedbackItem>>) {
-        sdkCall("my feedback", cb, { body -> FeedbackParser.myFeedback(body, baseUrl) }) { c -> api.myFeedback(c) }
+    /**
+     * `GET /v1/sdk/me/feedback`: the caller's own feedback, newest first. With [archived] (`?archived=true`), only what
+     * they archived, newest archived first, each with `archivedAt` and `listUntil`.
+     */
+    fun fetchMyFeedback(cb: PintivCallback<List<MyFeedbackItem>>, archived: Boolean = false) {
+        sdkCall(if (archived) "my feedback (archived)" else "my feedback", cb, { body -> FeedbackParser.myFeedback(body, baseUrl) }) { c ->
+            api.myFeedback(c, archived)
+        }
+    }
+
+    /**
+     * `POST` ([on]) or `DELETE /v1/sdk/me/feedback/{id}/archive`: the caller's own feedback archived for them only, or
+     * put back. One attempt, never saved to send later. An [id] that isn't a UUID fails [PintivError.Kind.NOT_FOUND],
+     * with nothing sent.
+     */
+    fun setArchived(id: String, on: Boolean, from: String?, cb: PintivCallback<Unit>) {
+        if (!PinsParser.isUuid(id)) return failLocally("archive", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall(if (on) "archive" else "restore", cb, { Unit }) { c -> api.archive(c, id, on, from) }
+    }
+
+    /** `DELETE /v1/sdk/feedback/{id}`: the caller's own feedback, for everyone. One attempt. */
+    fun deleteFeedback(id: String, cb: PintivCallback<Unit>) {
+        if (!PinsParser.isUuid(id)) return failLocally("delete", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("delete", cb, { Unit }) { c -> api.deleteFeedback(c, id) }
+    }
+
+    /** `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the caller's own reply. One attempt. */
+    fun deleteReply(id: String, replyId: String, cb: PintivCallback<Unit>) {
+        if (!PinsParser.isUuid(id) || !PinsParser.isUuid(replyId)) return failLocally("delete reply", cb, PintivError.Kind.NOT_FOUND)
+        sdkCall("delete reply", cb, { Unit }) { c -> api.deleteReply(c, id, replyId) }
     }
 
     /** `POST /v1/sdk/me/feedback/{id}/seen`. */
@@ -1015,8 +1595,20 @@ internal class NetCore(
      * is [PintivError.Kind.NOT_FOUND] whatever its code; a `403` other than `feature_off` turns the remote off switch
      * on, as on every route; a `401 invalid_session` clears the session it was sent with.
      */
-    private fun <T> sdkCall(route: String, cb: PintivCallback<T>, parse: (ByteArray) -> T?, request: (Credentials) -> HttpRequest?) {
+    /**
+     * [sends]: a pin reply, reaction or upvote: the next reset() is a full one (on disk before it's sent). [ownGates]:
+     * the `403` codes that refuse only this route (App Review's), which never turn feedback off.
+     */
+    private fun <T> sdkCall(
+        route: String,
+        cb: PintivCallback<T>,
+        parse: (ByteArray) -> T?,
+        sends: Boolean = false,
+        ownGates: Set<String> = emptySet(),
+        request: (Credentials) -> HttpRequest?,
+    ) {
         if (isRemotelyDisabled) return failLocally(route, cb, PintivError.Kind.DISABLED)
+        if (sends) resetState?.changed()
         scheduler.execute {
             val result: PintivResult<T> = try {
                 val c = credentials(withSession = true, withIdentity = true)
@@ -1025,6 +1617,7 @@ internal class NetCore(
                     NetLog.d("$route: not sent (invalid request)")
                     PintivResult.Failure(PintivError(PintivError.Kind.INVALID_REQUEST))
                 } else {
+                    if (sends) resetState?.changedNow()
                     val r = transport.execute(req)
                     if (r.isSuccess) {
                         val value = parse(r.body)
@@ -1035,7 +1628,7 @@ internal class NetCore(
                         NetLog.d("$route: ${r.status} ${code ?: ""}")
                         val error = if (r.status == 404) PintivError(PintivError.Kind.NOT_FOUND, code, 404) else PintivError.fromHttp(r.status, code)
                         if (error.kind == PintivError.Kind.INVALID_SESSION) c.sessionToken?.let { dropSession(it) }
-                        if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                        if (PintivError.turnsFeedbackOff(r.status, code) && code !in ownGates) disabledByServer = true
                         PintivResult.Failure(error)
                     }
                 }
@@ -1047,6 +1640,122 @@ internal class NetCore(
                 PintivResult.Failure(PintivError(PintivError.Kind.UNKNOWN))
             }
             deliver(cb, result)
+        }
+    }
+
+    // --- "Is this fixed for you?" ---
+
+    /**
+     * Worker only: whom an answer is saved for in the offline outbox, so it's only ever sent as the person who gave it:
+     * this project and server, the install ID, the identity token's `sub` and who signed in (the outbox keeps a SHA-256
+     * of it, never these). A flush under anyone else (another user identified, signed out, not identified yet) leaves
+     * it waiting.
+     */
+    fun fixAnswerScope(): String {
+        val c = credentials()
+        val sub = IdentityClaims.subject(identityToken).orEmpty()
+        val who = currentSession()?.let { customerOf(it) }.orEmpty()
+        return "$sessionScope|${c.installId}|sub:$sub|signedIn:$who"
+    }
+
+    /** Told on the worker when a submission went through (the sent-feedback mark). */
+    @Volatile
+    var onSubmitted: ((markScope: String) -> Unit)? = null
+
+    /** Whether the app has identified someone (an identity token is set). */
+    val hasIdentity: Boolean get() = identityToken != null
+
+    /** Worker only: the sent-feedback mark's scope: this project, server and install ID. */
+    fun sentMarkScope(): String = "$sessionScope|${credentials().installId}"
+
+    /**
+     * Worker only: the mark's scope when an install ID exists already, else null; never makes one (an install that has
+     * no ID has never sent anything).
+     */
+    fun sentMarkScopeIfAny(): String? = (installId ?: store.peekInstallId())?.let { "$sessionScope|$it" }
+
+    /** The app's version as the fix-ask routes send it (`X-Pintiv-App-Version`): read once, on the worker. */
+    private fun fixAskAppVersion(): String? = readAppBuild()?.version
+
+    /**
+     * Worker only: `POST /v1/sdk/fix-asks/{id}/shown`, one attempt, with the identity token and session as they are
+     * now. True when the server counted it (or had already).
+     */
+    fun sendFixAskShown(askId: String): Boolean {
+        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled) return false
+        return try {
+            val req = api.fixAskShown(credentials(withSession = true, withIdentity = true), askId, fixAskAppVersion()) ?: return false
+            val r = transport.execute(req)
+            NetLog.d("fix ask shown: ${r.status}")
+            if (PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))) disabledByServer = true
+            r.isSuccess
+        } catch (_: IOException) {
+            NetLog.d("fix ask shown: network error")
+            false
+        } catch (t: Throwable) {
+            NetLog.d("fix ask shown: failed (${t.javaClass.simpleName})")
+            false
+        }
+    }
+
+    /**
+     * Worker only: the ask's thumbnail, one request (never tried again: a `404` means the link expired or the ask ended,
+     * a `503` that the server can't make it now; either way the card shows without it). The bytes of a `200` image, else
+     * null. Logs the status only, never the link.
+     */
+    fun fetchFixAskThumbnail(askId: String, url: String): ByteArray? {
+        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled) return null
+        return try {
+            val req = api.fixAskThumbnail(askId, url)
+            if (req == null) {
+                NetLog.d("fix ask thumbnail: not sent (invalid link)")
+                return null
+            }
+            val r = transport.execute(req)
+            val type = r.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
+            val image = type == null || type == "image/jpeg" || type == "image/png" || type == "image/webp"
+            NetLog.d("fix ask thumbnail: ${r.status}")
+            if (r.status == 200 && image && r.body.isNotEmpty()) r.body else null
+        } catch (_: IOException) {
+            NetLog.d("fix ask thumbnail: network error")
+            null
+        } catch (t: Throwable) {
+            NetLog.d("fix ask thumbnail: failed (${t.javaClass.simpleName})")
+            null
+        }
+    }
+
+    /**
+     * Worker only: one try at `POST /v1/sdk/fix-asks/{id}/answer`, with the identity token and session as they are now.
+     * [FixSendOutcome.RETRY] for no connection, a `408`, a `429` or a `5xx` (the answer can wait); [FixSendOutcome.DROP]
+     * for any other refusal (the ask isn't the caller's, it's malformed, feedback is off). Never logs the text.
+     */
+    fun sendFixAnswer(askId: String, answer: FixAnswer, text: String?, jpeg: ByteArray?): FixSendOutcome {
+        if (baseUrl == BaseUrls.OFF || retired) return FixSendOutcome.DROP
+        if (isRemotelyDisabled) return FixSendOutcome.DROP
+        return try {
+            val c = credentials(withSession = true, withIdentity = true)
+            val req = api.fixAskAnswer(c, askId, answer, text, jpeg, fixAskAppVersion()) ?: return FixSendOutcome.DROP
+            val r = transport.execute(req)
+            val code = if (r.isSuccess) null else ApiClient.errorCode(r.body)
+            NetLog.d("fix answer: ${r.status} ${code ?: ""}")
+            when {
+                r.isSuccess -> FixSendOutcome.SENT
+                FixAskRequests.retries(r.status, code) -> {
+                    if (r.status == 401 && code == "invalid_session") c.sessionToken?.let { dropSession(it) }
+                    FixSendOutcome.RETRY
+                }
+                else -> {
+                    if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                    FixSendOutcome.DROP
+                }
+            }
+        } catch (_: IOException) {
+            NetLog.d("fix answer: network error")
+            FixSendOutcome.OFFLINE
+        } catch (t: Throwable) {
+            NetLog.d("fix answer: failed (${t.javaClass.simpleName})")
+            FixSendOutcome.DROP
         }
     }
 
@@ -1080,7 +1789,19 @@ internal class NetCore(
     }
 
     companion object {
+        /** Reports remembered as landed, for a withdraw that comes after. */
+        const val MAX_LANDED: Int = 20
+
+        /** A withdrawn report that landed: its delete is tried this many times, then left to the next flush. */
+        const val WITHDRAWN_DELETE_TRIES: Int = 3
         const val CONFIG_TTL_MILLIS: Long = 10 * 60 * 1000
+
+        /**
+         * App Review's own refusals on the review pin routes (the plan, the app's setting, a build that isn't a
+         * tester's): they turn App Review off for this pin mode, never feedback (`project_archived` and
+         * `feedback_disabled` still do, as on every route).
+         */
+        val REVIEW_GATES: Set<String> = setOf("plan_required", "review_builds_off", "not_a_tester_build")
 
         /** The app coming back to the foreground asks for a config this old or older again. */
         const val FOREGROUND_REFRESH_MILLIS: Long = 60_000
@@ -1093,6 +1814,9 @@ internal class NetCore(
 
         /** Sends tracked for staleness at once (one draft sends at a time; a bound all the same). */
         private const val MAX_SEND_EPOCHS = 64
+
+        /** How many resets back the person before is remembered (for a send or a held comment a reset reached). */
+        private const val MAX_SENDERS = 8
 
         /** Visible ASCII only: what an HTTP header value may hold without the platform refusing it. */
         fun isHeaderToken(s: String): Boolean = s.all { it.code in 0x21..0x7E }

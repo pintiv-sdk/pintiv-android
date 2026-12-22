@@ -50,6 +50,52 @@ internal object AndroidMainThread : MainThread {
 }
 
 /**
+ * App Review's own lane: one background thread, so its uploads never hold the threads the config
+ * and feedback's sends use, its requests go one at a time, and its outbox's saves and deletes run in the order they
+ * were asked for (a `reset()` after a save always deletes it).
+ */
+internal object ReviewExecutor : Scheduler by SerialLane("pintiv-review")
+
+/**
+ * "Is this fixed for you?"'s own lane: one background thread, so an answer and the offline answers'
+ * sends go one at a time (never one answer twice at once), and its saves and deletes run in the order they were asked
+ * for (a `reset()` after a save always deletes it).
+ */
+internal object FixAskExecutor : Scheduler by SerialLane("pintiv-fix-ask")
+
+/** One background thread, made on first use and gone after 15 seconds idle; never throws to the caller. */
+internal class SerialLane(private val name: String) : Scheduler {
+    private val executor by lazy {
+        ScheduledThreadPoolExecutor(1, ThreadFactory { r ->
+            Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Throwable) {
+                }
+                r.run()
+            }, name).apply { isDaemon = true }
+        }).apply {
+            setKeepAliveTime(15, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
+        }
+    }
+
+    override fun execute(task: Runnable) {
+        schedule(0, task)
+    }
+
+    override fun schedule(delayMillis: Long, task: Runnable) {
+        try {
+            executor.schedule(guarded(task), delayMillis.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            NetLog.d("executor refused a task")
+        }
+    }
+}
+
+/**
  * The SDK's own small executor: two background threads at most, created on first use (never at configure) and gone
  * after 15 seconds idle. Its work is bounded by design: one config fetch, one draft's submission and one sign-in call
  * at a time.
@@ -141,12 +187,33 @@ internal object NetEvents {
     }
 }
 
-/** Wraps a task so nothing it throws reaches the thread (or the host app). */
+/**
+ * Wraps a task so nothing it throws reaches the thread (or the host app): an error there is pintiv's own, handed to
+ * [NetFailSafe.sink] (the feedback UI's fail-safe: reported, and feedback off until the app restarts).
+ */
 internal fun guarded(task: Runnable): Runnable = Runnable {
     try {
         task.run()
     } catch (t: Throwable) {
         NetLog.d("background task failed: ${t.javaClass.simpleName}")
+        NetFailSafe.report(t)
+    }
+}
+
+/** Where the network's background errors go (this module has no dependency: the feedback UI sets it). */
+internal object NetFailSafe {
+    @Volatile
+    var sink: ((Throwable) -> Unit)? = null
+
+    /**
+     * An error of pintiv's own, caught in a background task that keeps going (never a network or storage failure, which
+     * stay plain drops): handed to [sink]. Any thread; never throws.
+     */
+    fun report(t: Throwable) {
+        try {
+            sink?.invoke(t)
+        } catch (_: Throwable) {
+        }
     }
 }
 

@@ -55,12 +55,35 @@ internal class OfflineNoteView(context: Context, theme: PintivTheme) : LinearLay
     }
 }
 
+/**
+ * Where a pill goes while feedback mode is up: above the Sent toast (and its Undo), the Done bar and the dock at the
+ * bottom of pintiv's overlay, never over them. Pure (the tests check the math).
+ */
+internal object PillPlacement {
+    /** The gap kept between the pill and the control under it. */
+    const val GAP_DP: Int = 8
+
+    /** What the pill's window pads below the pill (see [PillWindow.view]). */
+    const val PAD_BOTTOM_DP: Int = 24
+
+    /**
+     * The pill window's `y` (px up from its bottom edge, which is at or above the overlay's): with [overlayHeight] the
+     * overlay's height and [tops] the tops of the controls showing at its bottom (overlay px), the pill ends [gapPx]
+     * above the highest. 0 (its usual place) when none shows.
+     */
+    fun lift(overlayHeight: Int, tops: List<Int>, padBottomPx: Int, gapPx: Int): Int {
+        val top = tops.filter { it in 0 until overlayHeight }.minOrNull() ?: return 0
+        return (overlayHeight - top + gapPx - padBottomPx).coerceAtLeast(0)
+    }
+}
+
 /** A pill's window over the resumed activity: not focusable, not touchable (touches go to the app). */
 internal class PillWindow private constructor(
     private val wm: WindowManager,
     private val root: View,
     val pill: OfflineOutbox.Pill,
     val text: String,
+    private val lp: WindowManager.LayoutParams,
 ) {
     /** Set before pintiv removes it, so a removal by its parent sheet closing can be told apart. */
     var removing = false
@@ -75,6 +98,16 @@ internal class PillWindow private constructor(
                 if (!removing) safely("pill lost") { onLost?.invoke() }
             }
         })
+    }
+
+    /** Moves it [y] px up from its usual place (above pintiv's bottom controls, [PillPlacement]). */
+    fun lift(y: Int) {
+        try {
+            if (lp.y == y || !root.isAttachedToWindow) return
+            lp.y = y
+            wm.updateViewLayout(root, lp)
+        } catch (_: Throwable) {
+        }
     }
 
     fun remove() {
@@ -96,6 +129,7 @@ internal class PillWindow private constructor(
     companion object {
         fun text(context: Context, pill: OfflineOutbox.Pill): String = when (pill) {
             OfflineOutbox.Pill.Saved -> context.getString(R.string.pintiv_saved_offline)
+            OfflineOutbox.Pill.SavedLater -> context.getString(R.string.pintiv_saved_later)
             is OfflineOutbox.Pill.Sent -> context.resources.getQuantityString(R.plurals.pintiv_saved_reports_sent, pill.count, pill.count)
         }
 
@@ -116,6 +150,7 @@ internal class PillWindow private constructor(
                 setImageDrawable(
                     when (pill) {
                         OfflineOutbox.Pill.Saved -> IconDrawable(context, Icon.CLOUD_OFF, 20f, theme.inverseOnSurface)
+                        OfflineOutbox.Pill.SavedLater -> IconDrawable(context, Icon.CHECK, 20f, theme.inverseOnSurface)
                         is OfflineOutbox.Pill.Sent -> {
                             // A white check on a green disc.
                             val disc = GradientDrawable().apply {
@@ -139,13 +174,13 @@ internal class PillWindow private constructor(
             return FrameLayout(context).apply {
                 // Never in a screenshot (feedback opened while it shows).
                 pintivExcludedFromCapture = true
-                setPadding(context.dp(24), context.dp(8), context.dp(24), context.dp(24))
+                setPadding(context.dp(24), context.dp(8), context.dp(24), context.dp(PillPlacement.PAD_BOTTOM_DP))
                 addView(row, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL))
             }
         }
 
         /** Over [parent] (pintiv's sheet on top, so the pill shows above it), else over [activity]'s window. */
-        fun show(activity: Activity, theme: PintivTheme, pill: OfflineOutbox.Pill, parent: android.os.IBinder? = null): PillWindow? = try {
+        fun show(activity: Activity, theme: PintivTheme, pill: OfflineOutbox.Pill, parent: android.os.IBinder? = null, lift: Int = 0): PillWindow? = try {
             val wm = activity.windowManager
             val root = view(activity, theme, pill)
             val lp = WindowManager.LayoutParams(
@@ -157,6 +192,8 @@ internal class PillWindow private constructor(
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.BOTTOM
+                // Above the Sent toast, the Done bar and the dock while feedback mode is up.
+                y = lift.coerceAtLeast(0)
                 token = parent ?: activity.window?.decorView?.windowToken
                 title = "pintiv pill"
                 windowAnimations = android.R.style.Animation_Toast
@@ -168,13 +205,15 @@ internal class PillWindow private constructor(
                 // screen (pintiv's sheets hide the bars), so the bar's height is added below the pill.
                 if (android.os.Build.VERSION.SDK_INT < 30) {
                     root.setOnApplyWindowInsetsListener { v, insets ->
-                        @Suppress("DEPRECATION")
-                        v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, v.context.dp(24) + insets.systemWindowInsetBottom)
-                        insets
+                        safelyOr("pill insets", insets) {
+                            @Suppress("DEPRECATION")
+                            v.setPadding(v.paddingLeft, v.paddingTop, v.paddingRight, v.context.dp(PillPlacement.PAD_BOTTOM_DP) + insets.systemWindowInsetBottom)
+                            insets
+                        }
                     }
                 }
                 wm.addView(root, lp)
-                PillWindow(wm, root, pill, text(activity, pill))
+                PillWindow(wm, root, pill, text(activity, pill), lp)
             }
         } catch (t: Throwable) {
             UiLog.d("pill: couldn't show (${t.javaClass.simpleName})")

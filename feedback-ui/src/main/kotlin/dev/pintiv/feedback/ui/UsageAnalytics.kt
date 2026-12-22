@@ -96,8 +96,9 @@ internal object UsageAnalytics {
         }
 
     /**
-     * How the next `opened` came (a shake, the screenshot prompt), and when that was asked: kept through the chooser or
-     * the pick-screen pin a shake opened, until feedback opens, they end without it, or the app's own call opens.
+     * How the next `opened` came (a shake, the screenshot feedback prompt), and when that was asked: kept through the
+     * chooser or the pick-screen pin a shake opened, until feedback opens, they end without it, or the app's own call
+     * opens.
      */
     private var entryHint: Pair<String, Long>? = null
 
@@ -126,6 +127,9 @@ internal object UsageAnalytics {
         PintivEvent.REPORT_SAVED_OFFLINE, PintivEvent.SAVED_REPORT_SENT, PintivEvent.SAVED_REPORT_DISCARDED,
         PintivEvent.SAVED_REPORT_EXPIRED,
     )
+
+    /** The filters `pinsFiltersApplied`'s `filters` may name, as the spec's yes-or-no properties of that event. */
+    val FILTER_NAMES: List<String> = listOf("show", "appVersion", "when", "status", "type")
 
     /** An entry hint older than this is stale (a shake whose open never happened). */
     private const val HINT_MILLIS: Long = 10 * 60 * 1000
@@ -169,7 +173,7 @@ internal object UsageAnalytics {
         sink.flushSoon()
     }
 
-    /** The next `opened` came from a shake (`shake`) or the screenshot prompt (`other`). Main thread. */
+    /** The next `opened` came from a shake (`shake`) or the screenshot feedback prompt (`other`). Main thread. */
     fun hintEntry(entry: String) {
         entryHint = entry to now()
     }
@@ -308,7 +312,7 @@ internal object UsageAnalytics {
         state: UsageFlowState?,
         now: Long,
     ): Map<String, Any?> {
-        val c = HashMap<String, Any?>(16)
+        val c = HashMap<String, Any?>(32)
         c["count"] = p.count
         c["scope"] = p.scope
         c["sent"] = p.sent
@@ -327,6 +331,14 @@ internal object UsageAnalytics {
         c["via"] = p.via
         c["emoji"] = p.emoji
         c["from"] = p.from
+        c["sample"] = p.sample
+        c["size"] = p.size
+        // A reaction's target goes as the spec's `on` (as the iOS SDK sends it); `updatesToggled`'s own `on` (a
+        // boolean) is the only other. No event carries both.
+        c["on"] = p.target ?: p.on
+        // `pinsFiltersApplied`: which filters differ, each as true or false (never a value).
+        p.filters?.let { filters -> for (name in FILTER_NAMES) c[name] = name in filters }
+        c["answer"] = p.answer
         if (flowEntry != null && openedAt != null) {
             c["entry"] = flowEntry
             c["msSinceOpen"] = (now - openedAt).coerceAtLeast(0)

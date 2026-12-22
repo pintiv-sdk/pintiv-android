@@ -196,7 +196,7 @@ internal class PromptPointerView(context: android.content.Context, color: Int) :
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    override fun onDraw(canvas: android.graphics.Canvas) {
+    override fun onDraw(canvas: android.graphics.Canvas) = safely("pin here prompt pointer draw") {
         val w = width.toFloat()
         val h = height.toFloat()
         path.reset()

@@ -35,6 +35,20 @@ internal class Session(activity: Activity) {
     var signInEmail: String = ""
     var signedIn: Boolean = false
 
+    /**
+     * The person the app identified is covered for update emails by its identity (the config's `updates`): where they
+     * go. Null: pintiv's own sign-in, as before. Read when feedback opens and on each tap of Updates. The person's own:
+     * memory only, never logged.
+     */
+    var appUpdatesEmail: String? = null
+
+    /** The Updates popover ("Updates go to …") shows above the dock. */
+    var updatesPopover: Boolean = false
+
+    /** The app's name, for the popover ("From your … account"); read off the main thread when feedback opens. */
+    @Volatile
+    var appName: String? = null
+
     /** The boxes being drawn in review, until Done, back or close. */
     val review: ReviewEdit = ReviewEdit()
 
@@ -66,6 +80,9 @@ internal class Session(activity: Activity) {
     /** The activity window's box on screen when it was captured, and the screen's orientation then. */
     var canvasOnScreen: Box? = null
     var captureFacts: CaptureFacts? = null
+
+    /** The Screenshot privacy level this open's capture used (`standard`, `secure_fields_only` or `none`). */
+    var screenshotHiding: String = "standard"
     var captureOrientation: Int = 0
 
     /** Zoom and pan relative to the resting position, restored after a recreation. */
@@ -81,8 +98,26 @@ internal class Session(activity: Activity) {
     /** Pins on for this pin mode, decided once at open (config, level and any `feature_off`). */
     var pinsSetup: PinsSetup? = null
 
+    /** App Review in pin mode, decided once per open; null: off. */
+    var reviewSetup: ReviewSetup? = null
+
     /** The switchable features (drawing, similar, the footer), decided once at open. */
     var features: FeaturesSetup = FeaturesSetup.NONE
+
+    /** Sample feedback for this pin mode (a sandbox key, the config's `sandboxSamples`), decided once at open; null: none. */
+    var samples: SandboxSamplesSetup? = null
+
+    /**
+     * Sample feedback showed in this pin mode and nothing has taken the screen since (pins): it shows again after the
+     * overlay is rebuilt (a configuration change), even beside the person's own sent pin.
+     */
+    var samplesShowing: Boolean = false
+
+    /** `sandboxSamplesShown` was counted in this pin mode (once, when they first show). */
+    var samplesShownCounted: Boolean = false
+
+    /** The app's tab bar's top on the screen (pixels) when pin mode opened, for Sample feedback's label; null: none. */
+    var navBarTopOnScreen: Float? = null
 
     /** The drawing tools' marks and choices (kept across a recreation). */
     val drawing: DrawingModel = DrawingModel()

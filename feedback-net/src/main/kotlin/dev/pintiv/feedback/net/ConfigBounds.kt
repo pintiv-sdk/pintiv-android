@@ -14,6 +14,9 @@ internal class ConfigBounds {
     /** When the requests went out, the last hour's (at most [MAX_PER_HOUR]), oldest first. */
     private val times = ArrayDeque<Long>()
 
+    /** The next request may skip the minimum gap (not the hourly cap): the app identified someone else. */
+    private var skipGap = false
+
     /**
      * Whether a request may go out at [now], with [config] in use (null: none yet). Drops the times older than an
      * hour first, and any from the future (a clock that went back can't block requests for an hour).
@@ -23,7 +26,7 @@ internal class ConfigBounds {
         if (config == null) return true
         val gap = minOf(MIN_GAP_MILLIS, config.cacheSeconds.coerceAtLeast(0) * 1000L)
         val last = times.lastOrNull()
-        if (last != null && now - last < gap) return false
+        if (last != null && now - last < gap && !skipGap) return false
         times.size < MAX_PER_HOUR
     }
 
@@ -32,8 +35,17 @@ internal class ConfigBounds {
         synchronized(lock) {
             trim(now)
             times.addLast(now)
+            skipGap = false
             while (times.size > MAX_PER_HOUR) times.removeFirst()
         }
+    }
+
+    /**
+     * The app identified someone else: the next request may go out within the minimum gap (still within the hourly
+     * cap), so a config answer for this person (their `updates`) isn't held back by one made for the person before.
+     */
+    fun skipGapOnce() {
+        synchronized(lock) { skipGap = true }
     }
 
     /** How many requests went out in the last hour (tests). */

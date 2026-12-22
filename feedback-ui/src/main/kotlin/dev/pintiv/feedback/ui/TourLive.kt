@@ -15,7 +15,15 @@ import java.util.concurrent.TimeUnit
  * config's tour switches. Never personal data. Read and written on one short-lived background thread, in order (a write
  * never lands before an earlier one); the thread ends when idle, so nothing of pintiv keeps running after launch.
  */
-internal class SettingsTourStore(context: Context) : TourStore {
+internal class SettingsTourStore(
+    context: Context,
+    /**
+     * Run on the store's thread before each load (the first is the launch's): other reads of the same file that
+     * must not start a thread of their own (`reset()`'s flag and whether shake is off). Caught if it
+     * throws.
+     */
+    private val alsoOnLoad: () -> Unit = {},
+) : TourStore {
     private val app: Context = context.applicationContext ?: context
     private val main = Handler(Looper.getMainLooper())
 
@@ -23,6 +31,7 @@ internal class SettingsTourStore(context: Context) : TourStore {
         // When the thread can't take it, the state stays unread: no tip shows in this process, and nothing on disk is
         // overwritten.
         background {
+            safely("tour store also") { alsoOnLoad() }
             val state = TourStateCodec.decode(PintivUiSettings.read(app, KEY))
             main.post { safely("tour state") { done(state) } }
         }
@@ -37,25 +46,36 @@ internal class SettingsTourStore(context: Context) : TourStore {
         background { PintivUiSettings.write(app, KEY, null) }
     }
 
-    private fun background(block: () -> Unit): Boolean = try {
-        executor.execute { safely("tour store") { block() } }
-        true
-    } catch (_: Throwable) {
-        false
-    }
+    private fun background(block: () -> Unit): Boolean = SettingsThread.execute("tour store", block)
 
     companion object {
         const val KEY: String = "tour"
+    }
+}
 
-        /** One thread at most, ended 200 ms after its last task; at most 16 waiting tasks (older work isn't dropped: new is). */
-        private val executor: ThreadPoolExecutor by lazy {
-            ThreadPoolExecutor(1, 1, 200, TimeUnit.MILLISECONDS, LinkedBlockingQueue(16)) { r ->
-                Thread(r, "pintiv-tour").apply {
-                    isDaemon = true
-                    priority = Thread.MIN_PRIORITY
-                }
-            }.apply { allowCoreThreadTimeOut(true) }
-        }
+/**
+ * The short-lived thread for pintiv's small settings reads and writes (`pintiv_sdk.xml`): the tour's state, whether
+ * shake is off, `reset()`'s flag. One thread at most, `pintiv-tour`, ended 200 ms after its last task; at most 16
+ * waiting tasks (older work isn't dropped: new is); tasks run in order. With it, neither `configure` nor the app's
+ * first screen starts any other pintiv thread; the look for saved reports 3 s after the app
+ * comes to the foreground, and the triggers (a screenshot's prompt), start their own later.
+ */
+internal object SettingsThread {
+    private val executor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(1, 1, 200, TimeUnit.MILLISECONDS, LinkedBlockingQueue(16)) { r ->
+            Thread(r, "pintiv-tour").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
+        }.apply { allowCoreThreadTimeOut(true) }
+    }
+
+    /** Runs [block] on the thread, caught as [what]. False when it couldn't be handed over. */
+    fun execute(what: String, block: () -> Unit): Boolean = try {
+        executor.execute { safely(what) { block() } }
+        true
+    } catch (_: Throwable) {
+        false
     }
 }
 

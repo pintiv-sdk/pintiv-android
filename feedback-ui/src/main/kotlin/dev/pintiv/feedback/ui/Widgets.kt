@@ -25,8 +25,19 @@ import dev.pintiv.feedback.PintivTheme
 
 /** The design's icons (Material Symbols, from the design's SVGs), as path data in their own units. */
 internal enum class Icon(val w: Float, val h: Float, val d: String) {
+    /** Material's more_vert: three dots, one above the other (the thread's ⋮). */
+    MORE_VERT(4f, 16f, "M2 4C3.1 4 4 3.1 4 2C4 0.9 3.1 0 2 0C0.9 0 0 0.9 0 2C0 3.1 0.9 4 2 4ZM2 6C0.9 6 0 6.9 0 8C0 9.1 0.9 10 2 10C3.1 10 " +
+        "4 9.1 4 8C4 6.9 3.1 6 2 6ZM2 12C0.9 12 0 12.9 0 14C0 15.1 0.9 16 2 16C3.1 16 4 15.1 4 14C4 12.9 3.1 12 2 12Z"),
+    /** An archive box with a down arrow (⋮ › Archive). */
+    ARCHIVE(18f, 18f, "M1.5 0H16.5L18 3H0L1.5 0ZM0 4H18V16C18 17.1 17.1 18 16 18H2C0.9 18 0 17.1 0 16V4ZM2 6V16H16V6H2ZM9 15L13 11H10.5V8H7.5V11H5L9 15Z"),
+    /** Material's delete (outlined): a trash can (⋮ › Delete). */
+    TRASH(14f, 18f, "M1 16C1 17.1 1.9 18 3 18H11C12.1 18 13 17.1 13 16V4H1V16ZM3 6H11V16H3V6ZM10.5 1L9.5 0H4.5L3.5 1H0V3H14V1H10.5Z"),
+    /** Material's arrow_back (My feedback › Archived's up arrow). */
+    ARROW_BACK(16f, 16f, "M16 7H3.83L9.42 1.41L8 0L0 8L8 16L9.41 14.59L3.83 9H16V7Z"),
     /** Material's filter_list: three lines, each shorter than the last. */
     FILTER(18f, 12f, "M7 12H11V10H7V12ZM0 0V2H18V0H0ZM3 7H15V5H3V7Z"),
+    /** Material's search: a magnifying glass (the emoji picker's search field). */
+    SEARCH(17.49f, 17.49f, "M12.5 11H11.71L11.43 10.73C12.41 9.59 13 8.11 13 6.5C13 2.91 10.09 0 6.5 0C2.91 0 0 2.91 0 6.5C0 10.09 2.91 13 6.5 13C8.11 13 9.59 12.41 10.73 11.43L11 11.71V12.5L16 17.49L17.49 16L12.5 11ZM6.5 11C4.01 11 2 8.99 2 6.5C2 4.01 4.01 2 6.5 2C8.99 2 11 4.01 11 6.5C11 8.99 8.99 11 6.5 11Z"),
     /** The upvote's triangle. */
     TRIANGLE_UP(12f, 10f, "M6 0L12 10H0L6 0Z"),
     /** Send (an arrow up). */
@@ -53,7 +64,7 @@ internal enum class Icon(val w: Float, val h: Float, val d: String) {
     /** A person (your pin when you're not identified). */
     PERSON(16f, 16f, "M8 8C10.21 8 12 6.21 12 4C12 1.79 10.21 0 8 0C5.79 0 4 1.79 4 4C4 6.21 5.79 8 8 8ZM8 10C5.33 10 0 11.34 0 14V16H16V14C16 " +
         "11.34 10.67 10 8 10Z"),
-    /** A plus (add an image). */
+    /** A plus (add an image; a reaction's + for every emoji). */
     PLUS(14f, 14f, "M6 14V8H0V6H6V0H8V6H14V8H8V14H6Z"),
     /** Material's image (the dock's Screenshot chip). */
     IMAGE(18f, 18f, "M16 0H2C0.9 0 0 0.9 0 2V16C0 17.1 0.9 18 2 18H16C17.1 18 18 17.1 18 16V2C18 0.9 17.1 0 16 0ZM16 16H2V2H16V16ZM10.96 " +
@@ -103,7 +114,7 @@ internal class IconDrawable(context: Context, icon: Icon, widthDp: Float, color:
     override fun getIntrinsicWidth(): Int = w
     override fun getIntrinsicHeight(): Int = h
 
-    override fun draw(canvas: Canvas) {
+    override fun draw(canvas: Canvas) = safely("sheet icon") {
         val b = bounds
         canvas.save()
         canvas.translate(b.left + (b.width() - w) / 2f, b.top + (b.height() - h) / 2f)
@@ -194,7 +205,7 @@ internal class PintivButton(
             ButtonKind.FILLED -> theme.onPrimary
             ButtonKind.TONAL -> theme.onPrimaryContainer
             ButtonKind.OUTLINED -> theme.onSurfaceVariant
-            ButtonKind.TEXT -> theme.primary
+            ButtonKind.TEXT -> BrandingEnvironment.accentText(theme)
         })
         val r = dpF(100f)
         val fill = when (kind) {
@@ -265,13 +276,13 @@ internal class SpinnerView(context: Context, color: Int) : View(context) {
      * Turns only while it is really on screen (it and every parent visible, in a visible window): hidden inside the
      * composer until a send starts, it costs the main thread nothing.
      */
-    override fun onVisibilityAggregated(isVisible: Boolean) {
+    override fun onVisibilityAggregated(isVisible: Boolean) = safely("send spinner visibility") {
         super.onVisibilityAggregated(isVisible)
         if (SpinnerPolicy.shouldRun(isVisible, isAttachedToWindow, animationsEnabled(context))) start() else stop()
     }
 
     override fun onDetachedFromWindow() {
-        stop()
+        safely("send spinner detach") { stop() }
         super.onDetachedFromWindow()
     }
 
@@ -281,7 +292,7 @@ internal class SpinnerView(context: Context, color: Int) : View(context) {
             duration = 900
             repeatCount = ValueAnimator.INFINITE
             interpolator = LinearInterpolator()
-            addUpdateListener { angle = it.animatedValue as Float; invalidate() }
+            addUpdateListener { safely("send spinner") { angle = it.animatedValue as Float; invalidate() } }
             start()
         }
     }
@@ -294,7 +305,7 @@ internal class SpinnerView(context: Context, color: Int) : View(context) {
     /** Whether the animation is running (for tests). */
     val isSpinning: Boolean get() = animator != null
 
-    override fun onDraw(canvas: Canvas) {
+    override fun onDraw(canvas: Canvas) = safely("send spinner draw") {
         val s = paint.strokeWidth
         oval.set(s, s, width - s, height - s)
         canvas.drawArc(oval, angle - 90f, 270f, false, paint)

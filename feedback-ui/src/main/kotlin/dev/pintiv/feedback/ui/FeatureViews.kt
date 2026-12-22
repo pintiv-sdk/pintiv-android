@@ -57,11 +57,13 @@ internal class StrokeIconDrawable(context: Context, icon: StrokeIcon, widthDp: F
     override fun getIntrinsicHeight(): Int = h
 
     override fun draw(canvas: Canvas) {
-        val b = bounds
-        canvas.save()
-        canvas.translate(b.left + (b.width() - w) / 2f, b.top + (b.height() - h) / 2f)
-        canvas.drawPath(path, paint)
-        canvas.restore()
+        safely("draw tool icon draw") {
+            val b = bounds
+            canvas.save()
+            canvas.translate(b.left + (b.width() - w) / 2f, b.top + (b.height() - h) / 2f)
+            canvas.drawPath(path, paint)
+            canvas.restore()
+        }
     }
 
     override fun setAlpha(alpha: Int) {
@@ -104,15 +106,17 @@ internal class PintivLogoDrawable(context: Context, heightDp: Float, private val
     override fun getIntrinsicHeight(): Int = Math.round(h)
 
     override fun draw(canvas: Canvas) {
-        val b = bounds
-        canvas.save()
-        canvas.translate(b.left + (b.width() - intrinsicWidth) / 2f, b.top + (b.height() - intrinsicHeight) / 2f)
-        paint.color = markColor
-        canvas.drawPath(mark, paint)
-        canvas.drawPath(dots, paint)
-        paint.color = wordColor
-        canvas.drawPath(word, paint)
-        canvas.restore()
+        safely("branding logo draw") {
+            val b = bounds
+            canvas.save()
+            canvas.translate(b.left + (b.width() - intrinsicWidth) / 2f, b.top + (b.height() - intrinsicHeight) / 2f)
+            paint.color = markColor
+            canvas.drawPath(mark, paint)
+            canvas.drawPath(dots, paint)
+            paint.color = wordColor
+            canvas.drawPath(word, paint)
+            canvas.restore()
+        }
     }
 
     override fun setAlpha(alpha: Int) {

@@ -163,8 +163,8 @@ public object AnchorCapture {
     public var lastSnapshotMicros: Long = 0
         private set
 
-    private const val RECYCLER = "androidx.recyclerview.widget.RecyclerView"
-    private const val NESTED_SCROLL = "androidx.core.widget.NestedScrollView"
+    private const val RECYCLER = MatchedClassNames.RECYCLER_VIEW
+    private const val NESTED_SCROLL = MatchedClassNames.NESTED_SCROLL_VIEW
 
     /** A snapshot of [activity]'s window now, or null when it isn't laid out. */
     public fun snapshot(activity: Activity): AnchorSnapshot? {
@@ -398,16 +398,7 @@ public object AnchorCapture {
         return name
     }
 
-    private fun isA(v: View, name: String): Boolean {
-        var c: Class<*>? = v.javaClass
-        var depth = 0
-        while (c != null && depth < 10) {
-            if (c.name == name) return true
-            c = c.superclass
-            depth++
-        }
-        return false
-    }
+    private fun isA(v: View, name: String): Boolean = MatchedClassNames.isNamed(v.javaClass, name)
 
     /** The first and last adapter positions laid out in [list], or null. */
     private fun listRange(list: ViewGroup, kinds: Kinds): Pair<Int, Int>? {

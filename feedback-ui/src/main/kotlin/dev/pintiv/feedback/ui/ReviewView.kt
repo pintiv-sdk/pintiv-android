@@ -221,8 +221,10 @@ internal class ReviewImageView(
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        layoutImage()
+        safely("review layout") {
+            super.onSizeChanged(w, h, oldw, oldh)
+            layoutImage()
+        }
     }
 
     private fun layoutImage() {
@@ -285,7 +287,7 @@ internal class ReviewImageView(
         try {
             handle(e)
         } catch (t: Throwable) {
-            UiLog.w("review touch failed: ${t.javaClass.simpleName}")
+            failed("review touch", t)
         }
         return true
     }
@@ -329,27 +331,29 @@ internal class ReviewImageView(
     // ---- Accessibility: the person's boxes as actions, to undo without dragging ----
 
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        super.onInitializeAccessibilityNodeInfo(info)
-        masks.forEachIndexed { i, _ ->
-            info.addAction(
-                AccessibilityNodeInfo.AccessibilityAction(
-                    ACTION_BASE + i,
-                    context.getString(dev.pintiv.feedback.ui.R.string.pintiv_show_hidden_area, i + 1),
-                ),
-            )
+        safely("review accessibility") {
+            super.onInitializeAccessibilityNodeInfo(info)
+            masks.forEachIndexed { i, _ ->
+                info.addAction(
+                    AccessibilityNodeInfo.AccessibilityAction(
+                        ACTION_BASE + i,
+                        context.getString(dev.pintiv.feedback.ui.R.string.pintiv_show_hidden_area, i + 1),
+                    ),
+                )
+            }
         }
     }
 
-    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean {
+    override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = safelyOr("review accessibility action", false) {
         // TalkBack's double-tap is consumed here: without it, the framework would simulate a tap at the center,
         // which would show a box hidden there again.
-        if (action == AccessibilityNodeInfo.ACTION_CLICK) return true
+        if (action == AccessibilityNodeInfo.ACTION_CLICK) return@safelyOr true
         val i = action - ACTION_BASE
         if (i in masks.indices) {
             removeMask(masks[i])
-            return true
+            return@safelyOr true
         }
-        return super.performAccessibilityAction(action, arguments)
+        super.performAccessibilityAction(action, arguments)
     }
 
     private companion object {

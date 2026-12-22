@@ -8,6 +8,8 @@ import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowInsets
+import dev.pintiv.feedback.core.PintivDebugApi
+import dev.pintiv.feedback.core.PintivFailSafe
 
 /** Debug-only logging: reasons and counts, never content. Silent in a release (non-debuggable) host app. */
 internal object UiLog {
@@ -99,11 +101,44 @@ internal data class SafeInsets(val left: Int, val top: Int, val right: Int, val 
     }
 }
 
-/** Runs [block], dropping anything it throws (logged in debug builds): the SDK never throws into the host app. */
+/**
+ * Runs [block], keeping anything it throws inside pintiv: the SDK never throws into the host app. An error there is
+ * pintiv's own: it is reported (unless the app passed `diagnostics = false`) and feedback turns off until the app
+ * restarts (see [dev.pintiv.feedback.core.PintivFailSafe]). The host app's own throwable (from a call into its code,
+ * inside `PintivFailSafe.host`) passes through. [what] names the place, in pintiv's words (never content).
+ */
+@OptIn(PintivDebugApi::class)
 internal inline fun safely(what: String, block: () -> Unit) {
     try {
+        PintivFailSafe.checkFault(what)
         block()
     } catch (t: Throwable) {
-        UiLog.w("$what failed: ${t.javaClass.simpleName}")
+        failed(what, t)
     }
 }
+
+/** [safely] for a call with a result: [fallback] when it fails. */
+@OptIn(PintivDebugApi::class)
+internal inline fun <T> safelyOr(what: String, fallback: T, block: () -> T): T {
+    return try {
+        PintivFailSafe.checkFault(what)
+        block()
+    } catch (t: Throwable) {
+        failed(what, t)
+        fallback
+    }
+}
+
+/** A guarded call failed: the host app's own throwable is rethrown; pintiv's own is handed to the fail-safe. */
+@OptIn(PintivDebugApi::class)
+internal fun failed(what: String, t: Throwable) {
+    if (PintivFailSafe.isHost(t)) throw t
+    UiLog.w("$what failed: ${t.javaClass.simpleName}")
+    PintivFailSafe.caught(FailSafeParts.of(what), t, what)
+}
+
+/** A runnable for pintiv to post (a handler, a view's post, an executor), run inside [safely]. */
+internal fun safeRunnable(what: String, block: () -> Unit): Runnable = Runnable { safely(what) { block() } }
+
+/** A click listener for pintiv's own views, run inside [safely]. */
+internal fun safeClick(what: String, block: (View) -> Unit): View.OnClickListener = View.OnClickListener { v -> safely(what) { block(v) } }
