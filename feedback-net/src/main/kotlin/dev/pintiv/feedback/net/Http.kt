@@ -24,7 +24,61 @@ internal class HttpRequest(
      * with a fixed length, which the stack never replays. For at-most-once requests (Where users may get stuck).
      */
     val noResend: Boolean = false,
+    /** The connect timeout (the read timeout is [timeoutMillis]): the same unless a request needs a longer read. */
+    val connectTimeoutMillis: Int = timeoutMillis,
+    /**
+     * Keep the connection for the next request (the change signal's long poll): a successful answer is read in full and
+     * its stream closed, without `disconnect()`, so the platform pools the connection. False: disconnected after.
+     */
+    val keepAlive: Boolean = false,
+    /** Ends the request from another thread ([CancelHandle.cancel]); null: it can't be cancelled. */
+    val cancel: CancelHandle? = null,
 )
+
+/**
+ * Cancels one request from another thread: the transport attaches its connection, and [cancel] disconnects it (the
+ * blocked read then fails with an [IOException]). A request cancelled before it connects never connects. Never throws.
+ */
+internal class CancelHandle {
+    @Volatile
+    var isCancelled: Boolean = false
+        private set
+
+    private var connection: HttpURLConnection? = null
+    private val lock = Any()
+
+    /** Cancels the request: its connection is disconnected now (when there is one), or never made. */
+    fun cancel() {
+        val c = synchronized(lock) {
+            isCancelled = true
+            connection.also { connection = null }
+        }
+        try {
+            c?.disconnect()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** The transport's: [c] is the request's connection; false when cancelled already (then it's disconnected). */
+    fun attach(c: HttpURLConnection): Boolean {
+        synchronized(lock) {
+            if (!isCancelled) {
+                connection = c
+                return true
+            }
+        }
+        try {
+            c.disconnect()
+        } catch (_: Throwable) {
+        }
+        return false
+    }
+
+    /** The transport's: the request is over, nothing left to disconnect. */
+    fun detach() {
+        synchronized(lock) { connection = null }
+    }
+}
 
 internal class HttpResponse(
     val status: Int,
@@ -56,14 +110,19 @@ internal object UrlConnectionTransport : HttpTransport {
     const val STREAMING_THRESHOLD: Int = 64 * 1024
 
     override fun execute(request: HttpRequest): HttpResponse {
+        val cancel = request.cancel
+        if (cancel?.isCancelled == true) throw IOException("cancelled")
         val connection = URL(request.url).openConnection() as? HttpURLConnection
             ?: throw IOException("not an HTTP URL")
+        // Kept for the next request only after a successful answer read in full.
+        var keep = false
         try {
+            if (cancel != null && !cancel.attach(connection)) throw IOException("cancelled")
             connection.requestMethod = request.method
             connection.useCaches = false
             connection.defaultUseCaches = false
             connection.instanceFollowRedirects = false
-            connection.connectTimeout = request.timeoutMillis
+            connection.connectTimeout = request.connectTimeoutMillis
             connection.readTimeout = request.timeoutMillis
             connection.doInput = true
             for ((name, value) in request.headers) connection.setRequestProperty(name, value)
@@ -99,11 +158,17 @@ internal object UrlConnectionTransport : HttpTransport {
                 // An error answer whose body can't be read still has its status.
                 if (status >= 400) ByteArray(0) else throw e
             }
+            if (cancel?.isCancelled == true) throw IOException("cancelled")
+            keep = request.keepAlive && status in 200..299
             return HttpResponse(status, headers, bytes)
         } finally {
-            try {
-                connection.disconnect()
-            } catch (_: Throwable) {
+            cancel?.detach()
+            // A kept connection's stream was read to its end and closed above: the platform pools it.
+            if (!keep) {
+                try {
+                    connection.disconnect()
+                } catch (_: Throwable) {
+                }
             }
         }
     }

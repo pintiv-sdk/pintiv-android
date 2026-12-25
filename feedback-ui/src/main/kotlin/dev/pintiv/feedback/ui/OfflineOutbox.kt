@@ -316,6 +316,9 @@ internal object OfflineOutbox {
     /** Emits the app's events. */
     var emit: (PintivEvent, PintivEventProperties) -> Unit = { _, _ -> }
 
+    /** Whether the app holds pintiv's own prompts now (`Pintiv.holdsPrompts`; tests replace it). */
+    var isHeld: () -> Boolean = { PromptHold.held }
+
     /** Shows a pill (tests replace it). */
     var showPill: (Pill) -> Unit = { p -> PillPresenter.show(p) }
 
@@ -355,6 +358,9 @@ internal object OfflineOutbox {
             Connectivity.onBackOnline = { flushIfWaiting() }
         }
         flushIfWaiting()
+        // The same moment, once a launch: a kept comment left by an earlier launch that's 24 hours old is deleted (in
+        // the background), even if feedback never opens again.
+        safely("kept draft launch sweep") { dev.pintiv.feedback.net.PintivKeptDraft.launchSweep(FeedbackFlow.scope != null) }
     }
 
     /** The app has been in the foreground [OutboxLaunchGate.IN_FRONT_MILLIS]. */
@@ -510,7 +516,8 @@ internal object OfflineOutbox {
         if (sent > 0) {
             bump()
             val shown = shownOfSent(sent)
-            if (shown > 0 && isAppInFront()) safely("sent pill") { showPill(Pill.Sent(shown)) }
+            // Not while the app holds pintiv's own prompts (`Pintiv.holdsPrompts`): sent all the same, with no pill.
+            if (shown > 0 && isAppInFront() && !isHeld()) safely("sent pill") { showPill(Pill.Sent(shown)) }
         }
         if (flushAgain) {
             flushAgain = false
@@ -575,6 +582,7 @@ internal object OfflineOutbox {
         saves = 0
         started = false
         isAllowed = { true }
+        isHeld = { PromptHold.held }
         folderLooks = 0
         revision = 0
         revisionListeners.clear()

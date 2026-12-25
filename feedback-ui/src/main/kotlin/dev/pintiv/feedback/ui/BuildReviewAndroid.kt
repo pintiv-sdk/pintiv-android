@@ -29,6 +29,7 @@ import dev.pintiv.feedback.PintivEventProperties
 import dev.pintiv.feedback.core.CaptureOptions
 import dev.pintiv.feedback.core.CaptureResult
 import dev.pintiv.feedback.core.PintivCapture
+import dev.pintiv.feedback.core.PintivFailSafe
 import dev.pintiv.feedback.core.ScreenshotHiding
 import dev.pintiv.feedback.core.UnavailableReason
 import dev.pintiv.feedback.net.BuildReviewArea
@@ -39,7 +40,6 @@ import dev.pintiv.feedback.net.BuildReviewTap
 import dev.pintiv.feedback.net.PintivNetwork
 import java.lang.ref.WeakReference
 import java.lang.reflect.Method
-import java.util.WeakHashMap
 
 /**
  * App Review on Android: the [BuildReviewRecorder] wired to the app (its resumed activity, its windows' taps, pintiv's
@@ -115,10 +115,38 @@ internal object BuildReview {
         }
     }
 
+    /** App Review's own cleanup failed in this launch: App Review stays off until the app restarts (feedback stays on). */
+    @Volatile
+    var offForLaunch: Boolean = false
+        private set
+
+    /**
+     * A failure while App Review cleans up its own watches ([what], pintiv's words): contained to App Review. Feedback
+     * stays on (the fail-safe isn't tripped); App Review stays off for the rest of the launch, as its watches may not all
+     * be out; the error is logged in debug builds and reported like the fail-safe's (unless the app turned diagnostics
+     * off). Never throws.
+     */
+    fun cleanupFailed(what: String, error: Throwable) {
+        offForLaunch = true
+        try {
+            UiLog.w("$what failed: ${error.javaClass.simpleName}; App Review is off until the app restarts")
+        } catch (_: Throwable) {
+        }
+        try {
+            PintivNetwork.reportSdkError(FailSafeParts.of(what).wire, error, what)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Tests only: App Review may start again, as in a fresh launch. */
+    fun resetForTests() {
+        offForLaunch = false
+    }
+
     // --- The environment ---
 
     private object AndroidEnv : BuildReviewEnv {
-        override fun allowed(): Boolean = host?.allowed() == true
+        override fun allowed(): Boolean = !offForLaunch && host?.allowed() == true
 
         override fun inForeground(): Boolean {
             val h = host ?: return false
@@ -297,7 +325,7 @@ internal object Fragments {
  */
 internal object TapWatch {
     /** Every window's one watcher (another library may have wrapped it since: it still gets the touches through it). */
-    private val watched = WeakHashMap<Window, WeakReference<Watcher>>()
+    private val watched = WeakWatches<Window, Watcher>()
 
     @Volatile
     private var down = false
@@ -310,7 +338,7 @@ internal object TapWatch {
 
     fun attach(activity: Activity) = safely("tap watch") {
         val window = activity.window ?: return@safely
-        val existing = watched[window]?.get()
+        val existing = watched[window]
         if (existing != null) {
             // Ours is still in the chain (on top, or under a wrapper another library added since): never a second one.
             existing.active = true
@@ -319,21 +347,35 @@ internal object TapWatch {
         val app = window.callback ?: return@safely
         val w = Watcher(app, WeakReference(activity), ViewConfiguration.get(activity).scaledTouchSlop.toFloat())
         window.callback = w.callback
-        watched[window] = WeakReference(w)
+        watched[window] = w
     }
 
-    fun detachAll() = safely("tap watch") {
-        for ((window, ref) in watched.entries.toList()) {
-            val w = ref.get() ?: continue
-            w.active = false
-            // Put the app's callback back when nothing replaced ours since. Else ours stays in the chain, passing
-            // everything through, and stays known here: a later start turns it back on instead of adding another.
-            if (window.callback === w.callback) {
-                window.callback = w.app
-                watched.remove(window)
-            }
+    /**
+     * Takes every watch off (App Review stopped). Windows may come and go meanwhile (an activity destroyed, its window
+     * collected): the walk never throws for that, and never leaves a watch on. A failure here is App Review's own
+     * cleanup's: it is contained to App Review ([BuildReview.cleanupFailed]), and feedback stays on.
+     */
+    fun detachAll() {
+        val failure = try {
+            PintivFailSafe.checkFault("tap watch")
+            watched.detachAll(
+                stop = { w -> w.active = false },
+                // Put the app's callback back when nothing replaced ours since. Else ours stays in the chain, passing
+                // everything through, and stays known here: a later start turns it back on instead of adding another.
+                restore = { window, w ->
+                    if (window.callback === w.callback) {
+                        window.callback = w.app
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+        } catch (t: Throwable) {
+            t
         }
         down = false
+        if (failure != null) BuildReview.cleanupFailed("tap watch detach", failure)
     }
 
     const val SETTLE_AFTER_MOTION_MILLIS: Long = 400

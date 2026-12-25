@@ -288,6 +288,9 @@ internal class PinFiltersSheet(
 
     fun hideKeyboard() = Unit
 
+    /** The room kept under the sheet's content (px): the navigation bar's (debug API and tests). */
+    val bottomRoom: Int get() = sheet.paddingBottom
+
     /** The debug API's names: "All", "Mine", "Version", "AllVersions", "Version:<v>", "Since7", "Since30", "SinceAll", "Status:<id>", "Idea", "Problem", "Reset", "Apply". */
     fun control(name: String): View? = when {
         name == "All" -> scopeAll

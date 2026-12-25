@@ -12,6 +12,8 @@
     <string name="pintiv_action_move_left">Move pin left</string>
     <string name="pintiv_action_move_right">Move pin right</string>
     <string name="pintiv_action_remove_pin">Remove pin</string>
+    <!-- TalkBack: moves the pin to the next element nearest it. -->
+    <string name="pintiv_action_nudge_pin">Move pin</string>
     <string name="pintiv_text_only_excluded">Screenshots are off on this screen, so your feedback is sent as text only.</string>
     <string name="pintiv_text_only_unavailable">A screenshot isn\'t available for this screen, so your feedback is sent as text only.</string>
     <string name="pintiv_text_only_chosen">Your feedback is sent without a screenshot.</string>
@@ -82,10 +84,10 @@
     <string name="pintiv_chooser_link_note">\u24D8 %1$s opens the community feedback board.</string>
     <string name="pintiv_chooser_opens_browser">Opens in your browser</string>
     <!-- "Go to the screen". One string, two lines. -->
-    <string name="pintiv_pick_hint">1. Navigate to the screen you want to give feedback on\n2. Then tap this icon</string>
+    <string name="pintiv_pick_hint">1. Navigate to the screen you want\n2. Then tap this icon to drop feedback</string>
     <string name="pintiv_pick_pin_description">Leave feedback on this screen</string>
     <string name="pintiv_pick_close_description">Close the feedback pin</string>
-    <string name="pintiv_pick_shown_announcement">Feedback pin shown. Navigate to the screen you want to give feedback on, then tap the pin.</string>
+    <string name="pintiv_pick_shown_announcement">Feedback pin shown. Navigate to the screen you want, then tap the pin to drop feedback.</string>
     <!-- The comment sheet's "Remove" under the thumbnail. -->
     <string name="pintiv_remove">Remove</string>
     <string name="pintiv_remove_description">Remove the screenshot and send without it</string>
@@ -99,14 +101,17 @@
     <string name="pintiv_stepper_previous">Previous pin</string>
     <string name="pintiv_stepper_next">Next pin</string>
     <string name="pintiv_author_you">You</string>
-    <string name="pintiv_author_a_tester">A tester</string>
-    <string name="pintiv_author_another_tester">Another tester</string>
+    <string name="pintiv_author_a_tester">App user</string>
+    <string name="pintiv_author_another_tester">Another app user</string>
     <string name="pintiv_author_team">The team</string>
     <string name="pintiv_team_badge">Team</string>
     <string name="pintiv_upvote">Upvote</string>
     <string name="pintiv_upvoted">Upvoted</string>
     <string name="pintiv_upvote_button">%1$d \u00b7 %2$s</string>
     <string name="pintiv_upvote_description">Upvote, %1$d. %2$s</string>
+    <!-- The thread's upvote box as TalkBack reads it: yours not given, then given. -->
+    <string name="pintiv_thread_upvote">Upvote, %1$d</string>
+    <string name="pintiv_thread_upvote_remove">Remove your upvote, %1$d</string>
     <string name="pintiv_replies_one">1 reply</string>
     <string name="pintiv_replies_many">%1$d replies</string>
     <string name="pintiv_add_to_this">Add to this\u2026</string>
@@ -139,7 +144,6 @@
     <string name="pintiv_show_n_pins">Show %1$d pins</string>
     <!-- Drawing tools. -->
     <string name="pintiv_draw_open">Drawing tools</string>
-    <string name="pintiv_draw_close">Close drawing tools. Your drawings stay.</string>
     <string name="pintiv_draw_arrow">Arrow</string>
     <string name="pintiv_draw_box">Box</string>
     <string name="pintiv_draw_pen">Pen</string>
@@ -147,11 +151,27 @@
     <string name="pintiv_draw_hide">Hide</string>
     <string name="pintiv_draw_undo">Undo</string>
     <string name="pintiv_draw_undone">Mark removed</string>
-    <string name="pintiv_draw_next">Next</string>
+    <string name="pintiv_draw_done">Done</string>
+    <string name="pintiv_draw_done_hint">Closes the drawing tools and goes back to your comment. The drawing stays.</string>
+    <!-- The color button: "Color, Red". -->
+    <string name="pintiv_draw_color_button">Color, %1$s</string>
+    <string name="pintiv_draw_color_hint">Shows the colors.</string>
+    <string name="pintiv_draw_color_title">Color</string>
     <string name="pintiv_draw_red">Red</string>
+    <string name="pintiv_draw_orange">Orange</string>
     <string name="pintiv_draw_yellow">Yellow</string>
+    <string name="pintiv_draw_green">Green</string>
     <string name="pintiv_draw_blue">Blue</string>
+    <string name="pintiv_draw_black">Black</string>
     <string name="pintiv_draw_white">White</string>
+    <string name="pintiv_draw_custom">Custom color…</string>
+    <string name="pintiv_draw_custom_hint">Opens the color picker.</string>
+    <!-- The color button's word for a color from the picker: "Color, Custom color". -->
+    <string name="pintiv_draw_custom_name">Custom color</string>
+    <string name="pintiv_draw_picker_shade">Shade</string>
+    <string name="pintiv_draw_picker_hue">Hue</string>
+    <string name="pintiv_draw_picker_cancel">Cancel</string>
+    <string name="pintiv_draw_picker_use">Use color</string>
     <string name="pintiv_draw_canvas">Drawing area. Drag with one finger to draw.</string>
     <!-- Similar feedback. -->
     <string name="pintiv_similar_title">Similar on this screen</string>
@@ -190,7 +210,7 @@
     <string name="pintiv_my_feedback_weeks">%1$d weeks ago</string>
     <string name="pintiv_my_feedback_you">You</string>
     <string name="pintiv_my_feedback_team">The team</string>
-    <string name="pintiv_my_feedback_tester">A tester</string>
+    <string name="pintiv_my_feedback_tester">App user</string>
     <!-- Screenshot feedback prompt. -->
     <string name="pintiv_prompt_title">Something to tell the team?</string>
     <string name="pintiv_prompt_subtitle">Send this screen as feedback.</string>
@@ -200,8 +220,7 @@
     <string name="pintiv_powered_by">Powered by</string>
     <string name="pintiv_powered_by_description">Powered by pintiv. Opens pintiv.com.</string>
     <!-- Drag to scroll in pin mode. -->
-    <string name="pintiv_scroll_hint">1. Scroll or go to the part you want\n2. Then tap this icon</string>
-    <string name="pintiv_action_scroll_first">Scroll the app first</string>
+    <string name="pintiv_scroll_hint">1. Scroll or go to the screen you want\n2. Then tap this icon to drop feedback</string>
     <!-- Edge markers for pins above and below what shows -->
     <string name="pintiv_edge_above">↑ %1$d above</string>
     <string name="pintiv_edge_below">↓ %1$d below</string>
@@ -220,9 +239,18 @@
     <string name="pintiv_sheet_handle">Comment sheet</string>
     <string name="pintiv_action_lower">Lower</string>
     <string name="pintiv_action_expand">Expand</string>
-    <string name="pintiv_discard_title">Discard this feedback?</string>
     <string name="pintiv_discard">Discard</string>
-    <string name="pintiv_keep_editing">Keep editing</string>
+    <!-- Pin mode opened with a comment closed before Send: the card that offers it back. -->
+    <string name="pintiv_draft_offer_title">Continue your comment?</string>
+    <!-- The comment's first line, then the name of the screen it was written on. -->
+    <string name="pintiv_draft_offer_detail">“%1$s” · %2$s</string>
+    <string name="pintiv_draft_offer_detail_no_screen">“%1$s”</string>
+    <string name="pintiv_draft_offer_discard">Discard</string>
+    <string name="pintiv_draft_offer_continue">Continue</string>
+    <!-- Continue on another screen than the comment's: the comment stays kept. -->
+    <string name="pintiv_draft_offer_go_to">Go to %1$s to continue</string>
+    <!-- A dialog or bottom sheet with no name of its own, by the screen under it: "Go to a sheet on Home to continue". -->
+    <string name="pintiv_draft_offer_sheet">a sheet on %1$s</string>
     <!-- The intro tour: the same words as the iOS SDK's. -->
     <string name="pintiv_tour_where_to_find">Spot a problem or have an idea? Tap Send feedback to point it out right on the screen.</string>
     <string name="pintiv_tour_where_to_find_text">Send us feedback anytime: go to %1$s.</string>
@@ -276,33 +304,55 @@
     <string name="pintiv_dock_send_description">Send comment</string>
     <string name="pintiv_dock_sending_description">Sending</string>
     <string name="pintiv_chip_screenshot">Screenshot</string>
-    <string name="pintiv_chip_screenshot_on_description">Screenshot attached. Double-tap to remove it.</string>
-    <string name="pintiv_chip_screenshot_off_description">No screenshot</string>
     <string name="pintiv_chip_updates">Updates</string>
     <string name="pintiv_chip_images">Images</string>
     <string name="pintiv_chip_draw">Draw</string>
-    <string name="pintiv_chip_more">⋯</string>
-    <string name="pintiv_chip_more_description">More: what kind of feedback</string>
+    <!-- The comment sheet: its round buttons, × and Send, as TalkBack reads them, and the grabber. -->
+    <string name="pintiv_dock_on">On</string>
+    <string name="pintiv_dock_off">Off</string>
+    <string name="pintiv_dock_images_state">%1$d of %2$d</string>
+    <string name="pintiv_dock_close">Close the comment</string>
+    <string name="pintiv_dock_send">Send</string>
+    <string name="pintiv_dock_grabber">Close the comment, keep the text</string>
+    <string name="pintiv_dock_grabber_hint">Tap where to pin it again.</string>
+    <!-- After × (or the grabber): pin mode stays on, the comment is kept, and the next tap drops the pin again. -->
+    <string name="pintiv_redrop_pill">Your comment is kept. Tap where to pin it.</string>
+    <!-- The comment sheet swiped down (or Back) with something in it: asks before the comment goes. -->
+    <string name="pintiv_discard_comment_title">Discard your comment?</string>
+    <!-- The comment, quoted in the question (2 lines at most). -->
+    <string name="pintiv_discard_comment_quote">“%1$s”</string>
+    <string name="pintiv_discard_comment_keep">Keep it</string>
+    <string name="pintiv_discard_comment_keep_hint">keep the comment and tap where to pin it</string>
+    <string name="pintiv_discard_comment_discard_hint">remove the pin and the comment</string>
     <string name="pintiv_type_idea_dock">An idea</string>
-    <string name="pintiv_similar_line">Similar: %1$s</string>
-    <string name="pintiv_similar_line_upvote">▲ %1$d</string>
+    <!-- "Sounds like…": the band on top of the comment sheet with the top similar match, and its Upvote. -->
+    <string name="pintiv_similar_dock_prefix">Sounds like</string>
+    <string name="pintiv_similar_dock_description">Sounds like %1$s</string>
+    <string name="pintiv_similar_dock_upvote">▲ %1$d · Upvote</string>
+    <string name="pintiv_similar_dock_upvoted">▲ %1$d · Upvoted</string>
+    <plurals name="pintiv_similar_dock_upvote_description">
+        <item quantity="one">Upvote, %1$d vote. Adds your vote to it instead. Your comment isn’t sent.</item>
+        <item quantity="other">Upvote, %1$d votes. Adds your vote to it instead. Your comment isn’t sent.</item>
+    </plurals>
+    <plurals name="pintiv_similar_dock_upvoted_description">
+        <item quantity="one">Upvoted, %1$d vote</item>
+        <item quantity="other">Upvoted, %1$d votes</item>
+    </plurals>
+    <!-- After the band's Upvote: the comment and its pin go, with Undo for 5 seconds. -->
+    <string name="pintiv_similar_upvoted_instead">Upvoted instead. Your text wasn’t sent.</string>
+    <string name="pintiv_similar_upvoted_instead_undo_description">Undo: take back the upvote and bring your comment back</string>
+    <string name="pintiv_similar_upvoted_instead_undone_spoken">Upvote taken back. Your comment is back in the field.</string>
+    <string name="pintiv_similar_upvote_failed">Couldn’t upvote. Your comment is still here.</string>
     <string name="pintiv_toast_saved_offline">Saved on your device. We\'ll send it when you\'re back online.</string>
     <string name="pintiv_toast_saved_later">Saved. Sends in a little while</string>
     <string name="pintiv_toast_kept">Couldn’t send. It’s kept for the next time you open feedback.</string>
     <string name="pintiv_toast_undone_spoken">Comment back in the field. Nothing was sent.</string>
     <string name="pintiv_your_pin_person">Your comment</string>
     <string name="pintiv_your_pin_initial">Your comment, %1$s</string>
-    <string name="pintiv_chip_images_count">Images %1$d/%2$d</string>
-    <string name="pintiv_chip_images_description">Add images, %1$d of %2$d added</string>
     <string name="pintiv_image_remove_description">Remove image %1$d</string>
-    <string name="pintiv_image_add_description">Add an image</string>
     <string name="pintiv_images_added_spoken">%1$d of %2$d images added</string>
-    <string name="pintiv_chip_updates_off_description">Get updates on this</string>
-    <string name="pintiv_chip_updates_on_description">Updates on. You’ll get an email when the team replies.</string>
     <!-- A person the app identified, whose update emails its identity covers. -->
     <string name="pintiv_chip_updates_app_on">Updates ✓</string>
-    <string name="pintiv_chip_updates_app_on_description">Updates on. Shows where they go.</string>
-    <string name="pintiv_chip_updates_app_off_description">Updates off for this feedback. Turns them back on.</string>
     <string name="pintiv_updates_popover_title">Updates go to %1$s</string>
     <string name="pintiv_updates_popover_detail">From your %1$s account. Tap to turn off.</string>
     <string name="pintiv_updates_popover_detail_no_app">From your account in this app. Tap to turn off.</string>
@@ -314,8 +364,6 @@
     <string name="pintiv_toast_undo_description">Undo: delete the comment you just sent</string>
     <string name="pintiv_toast_dismiss_description">Dismiss</string>
     <string name="pintiv_toast_sent_spoken">Comment sent. Undo is available.</string>
-    <string name="pintiv_done_description">Done commenting</string>
-    <string name="pintiv_comment_again">Tap anywhere to comment again</string>
     <string name="pintiv_shot_confirm_title">Send without the screenshot?</string>
     <string name="pintiv_shot_confirm_body">The team won’t see the screen you’re commenting on, which makes it much harder to fix. To keep something private, hide just that part.</string>
     <string name="pintiv_shot_confirm_remove">Remove anyway</string>
@@ -375,8 +423,16 @@
     <!-- Archive and Delete on your own feedback. -->
     <string name="pintiv_thread_more">More options for your feedback</string>
     <string name="pintiv_reply_more">More options for your reply</string>
+    <string name="pintiv_own_edit">Edit</string>
     <string name="pintiv_own_archive">Archive</string>
     <string name="pintiv_own_delete">Delete</string>
+    <!-- Editing your own comment: the field, its buttons and its lines. -->
+    <string name="pintiv_edit_field_description">Your feedback</string>
+    <string name="pintiv_edit_cancel">Cancel</string>
+    <string name="pintiv_edit_save">Save</string>
+    <string name="pintiv_edit_failed">Couldn’t save. Try again.</string>
+    <string name="pintiv_edit_closed">The team has replied, so this can’t be edited now.</string>
+    <string name="pintiv_reply_change_closed">The team has replied, so this can’t be changed now.</string>
     <string name="pintiv_own_menu">Options</string>
     <string name="pintiv_archived_snackbar">Archived. It’s in My feedback › Archived.</string>
     <string name="pintiv_archived_undo_description">Undo: put your feedback back</string>

@@ -45,6 +45,15 @@ internal enum class FixAskWait {
 
     /** A screen the app excludes from screenshots. */
     EXCLUDED_SCREEN,
+
+    /** The app holds pintiv's own prompts (`Pintiv.holdsPrompts`). */
+    HELD,
+
+    /** An activity of Google Play's billing is on top (its purchase flow): the app's own activity isn't back yet. */
+    FOREIGN_ACTIVITY,
+
+    /** The app shows something over its screen (a dialog, a bottom sheet) or the person is typing (the keyboard up). */
+    APP_UI,
 }
 
 /** What the eligibility rules read, at one moment. */
@@ -59,6 +68,12 @@ internal class FixAskFacts(
     val pinMode: Boolean,
     val pintivUiShowing: Boolean,
     val excludedScreen: Boolean,
+    /** `Pintiv.holdsPrompts`. */
+    val held: Boolean = false,
+    /** The resumed activity is Google Play's billing's, not the app's own. */
+    val foreignActivity: Boolean = false,
+    /** The app shows a dialog or a sheet over its screen, or the keyboard is up. */
+    val appUiOver: Boolean = false,
 )
 
 /** When "Is this fixed for you?" may show. Pure, for the JVM tests. */
@@ -68,6 +83,14 @@ internal object FixAskRules {
 
     /** How often a held ask looks again while something else is in the way (only while one is held, in the foreground). */
     const val RECHECK_MILLIS: Long = 2_000
+
+    /**
+     * Once nothing of the app's holds it any more (its dialog, its keyboard, `holdsPrompts`, another activity), the ask
+     * waits this long and looks again, so it never opens in the gap between two screens. Also how often it looks while
+     * the app's own dialog, keyboard or Google Play's billing is in the way (never while `holdsPrompts` holds it: setting
+     * it back to false starts the look).
+     */
+    const val SETTLE_MILLIS: Long = 1_000
 
     /** The thanks toast's time on screen (the design: gone after 3 seconds). */
     const val THANKS_MILLIS: Long = 3_000
@@ -81,11 +104,26 @@ internal object FixAskRules {
     fun decide(f: FixAskFacts): FixAskWait = when {
         !f.allowed -> FixAskWait.NOT_ALLOWED
         !f.inForeground || !f.hasActivity -> FixAskWait.NO_SCREEN
+        // Before the session's first seconds: a hold is never polled, its release starts the look.
+        f.held -> FixAskWait.HELD
+        f.foreignActivity -> FixAskWait.FOREIGN_ACTIVITY
         sessionWaitMillis(f.sessionStartedAt, f.now, f.minSessionSeconds) > 0 -> FixAskWait.SESSION_TOO_NEW
         f.pinMode -> FixAskWait.PIN_MODE
         f.pintivUiShowing -> FixAskWait.PINTIV_UI
         f.excludedScreen -> FixAskWait.EXCLUDED_SCREEN
+        // After pintiv's own screens: theirs take the focus too, and the reason should say so.
+        f.appUiOver -> FixAskWait.APP_UI
         else -> FixAskWait.NONE
+    }
+
+    /**
+     * Whether a wait is the app's (its hold, its dialog or keyboard, another activity on top, or no screen of its own
+     * while it's in the foreground): once it ends, the ask waits [SETTLE_MILLIS] more before it shows.
+     */
+    fun settlesAfter(wait: FixAskWait, inForeground: Boolean): Boolean = when (wait) {
+        FixAskWait.HELD, FixAskWait.FOREIGN_ACTIVITY, FixAskWait.APP_UI -> true
+        FixAskWait.NO_SCREEN -> inForeground
+        else -> false
     }
 
     /**
@@ -110,7 +148,7 @@ internal object FixAskRules {
     const val MAX_QUOTED: Int = 140
 
     /**
-     * The report line under the comment (VF2-1, word for word): "You sent this Dec 14", then the version and the screen
+     * The report line under the comment (word for word): "You sent this Dec 14", then the version and the screen
      * when there are ones, " · " between ("You sent this Dec 14 · 3.2.1 · Checkout"). [sentOn] is the first part, made
      * from the date (null: no date); null when there's nothing to show.
      */
@@ -140,7 +178,7 @@ internal object FixAskRules {
      */
     fun expired(expiresAtMillis: Long, now: Long): Boolean = now >= expiresAtMillis
 
-    /** The thumbnail's slot, as VF2-1 draws it: 48 × 64 dp. */
+    /** The thumbnail's slot, as the ask's design draws it: 48 × 64 dp. */
     const val SHOT_WIDTH_DP: Int = 48
     const val SHOT_HEIGHT_DP: Int = 64
 
@@ -259,6 +297,15 @@ internal object FixAsks {
         fun pintivUiShowing(): Boolean
         fun excluded(activity: Activity): Boolean
         fun emit(event: PintivEvent, properties: PintivEventProperties)
+
+        /** `Pintiv.holdsPrompts`. */
+        fun held(): Boolean = false
+
+        /** Whether [activity] is Google Play's billing's rather than the app's own. */
+        fun foreign(activity: Activity): Boolean = false
+
+        /** Whether the app shows a dialog or a sheet over [activity], or the keyboard is up. */
+        fun appUiOver(activity: Activity): Boolean = false
     }
 
     @Volatile
@@ -287,6 +334,9 @@ internal object FixAsks {
 
     /** The ask held for this session, until it can show. */
     private var pending: SdkFixAsk? = null
+
+    /** Something of the app's held the ask at the last look: it waits [FixAskRules.SETTLE_MILLIS] more once that ends. */
+    private var settling = false
 
     /** The asks shown (or answered) in this process, by ID and ask number: never shown twice. Bounded. */
     private val handled = LinkedHashSet<String>()
@@ -501,6 +551,7 @@ internal object FixAsks {
 
     private fun dropPending() {
         pending = null
+        settling = false
         scheduler.cancel(recheck)
         releaseReport()
     }
@@ -517,41 +568,92 @@ internal object FixAsks {
         if (delayMillis <= 0) scheduler.post(recheck) else scheduler.postDelayed(recheck, delayMillis)
     }
 
-    private fun facts(h: Host, ask: SdkFixAsk, activity: Activity?): FixAskFacts = FixAskFacts(
+    private fun facts(h: Host, ask: SdkFixAsk, activity: Activity?, test: TestScreen?): FixAskFacts = FixAskFacts(
         allowed = h.allowed(),
         inForeground = h.inForeground(),
-        hasActivity = activity != null,
+        hasActivity = activity != null || test != null,
         sessionStartedAt = sessionStartedAt,
         now = now(),
         minSessionSeconds = ask.minSessionSeconds,
         pinMode = h.pinMode(),
-        pintivUiShowing = h.pintivUiShowing() || dialog != null || carried != null,
-        excludedScreen = activity != null && h.excluded(activity),
+        pintivUiShowing = h.pintivUiShowing() || dialog != null || carried != null || test?.cardOpen == true,
+        excludedScreen = if (test != null) test.excluded else activity != null && h.excluded(activity),
+        held = h.held(),
+        foreignActivity = if (test != null) test.foreign else activity != null && h.foreign(activity),
+        appUiOver = if (test != null) test.appUiOver else activity != null && h.appUiOver(activity),
     )
+
+    /** Tests: a screen in place of the resumed activity (there's none on the plain JVM), and the card opened on it. */
+    internal interface TestScreen {
+        val excluded: Boolean get() = false
+        val foreign: Boolean get() = false
+        val appUiOver: Boolean get() = false
+
+        /** The card opened on it and still open (pintiv's own UI then). */
+        val cardOpen: Boolean get() = false
+
+        /** Opens the card; false when it couldn't (a window already gone). */
+        fun open(s: FixAskCardState): Boolean
+    }
+
+    /** Tests only: null in the app. */
+    internal var testScreen: TestScreen? = null
+
+    /**
+     * `Pintiv.holdsPrompts` changed (main thread). Held: nothing closes (a card open stays open) and nothing is
+     * polled. Let go: a held ask looks again, and shows [FixAskRules.SETTLE_MILLIS] later if nothing else is in the way.
+     */
+    fun holdChanged(held: Boolean) {
+        if (held || pending == null) return
+        settling = true
+        schedule(0)
+    }
 
     /** Shows the held ask now when the rules allow it; else looks again when it may. */
     private fun tryShow() {
         val ask = pending ?: return
         val h = host ?: return
-        val activity = h.resumedActivity()?.takeIf { !it.isFinishing && !it.isDestroyed }
-        val f = facts(h, ask, activity)
-        when (FixAskRules.decide(f)) {
-            FixAskWait.NONE -> show(activity ?: return, ask)
+        val test = testScreen
+        val activity = if (test != null) null else h.resumedActivity()?.takeIf { !it.isFinishing && !it.isDestroyed }
+        val f = facts(h, ask, activity, test)
+        val wait = FixAskRules.decide(f)
+        if (FixAskRules.settlesAfter(wait, f.inForeground)) settling = true
+        when (wait) {
+            FixAskWait.NONE -> if (settling) {
+                // Free now: one more look a second later, so it doesn't open between two screens.
+                settling = false
+                schedule(FixAskRules.SETTLE_MILLIS)
+            } else if (test != null) {
+                show(ask) { s -> presented(test.open(s), s, newlyShown = true) }
+            } else {
+                val a = activity ?: return
+                show(ask) { s -> present(a, s, newlyShown = true) }
+            }
             // The session ends in the background (the ask goes then); the next resumed activity looks again.
             FixAskWait.NO_SCREEN, FixAskWait.NOT_ALLOWED -> Unit
-            FixAskWait.SESSION_TOO_NEW -> schedule(FixAskRules.sessionWaitMillis(f.sessionStartedAt, f.now, f.minSessionSeconds).coerceAtLeast(50))
+            // Never polled: setting `holdsPrompts` back to false starts the look (holdChanged).
+            FixAskWait.HELD -> Unit
+            FixAskWait.APP_UI, FixAskWait.FOREIGN_ACTIVITY -> schedule(FixAskRules.SETTLE_MILLIS)
+            FixAskWait.SESSION_TOO_NEW -> {
+                val left = FixAskRules.sessionWaitMillis(f.sessionStartedAt, f.now, f.minSessionSeconds)
+                // A wait this long settles the screen already (the session's start between two activities).
+                if (left >= FixAskRules.SETTLE_MILLIS) settling = false
+                schedule(left.coerceAtLeast(50))
+            }
             FixAskWait.PIN_MODE, FixAskWait.PINTIV_UI, FixAskWait.EXCLUDED_SCREEN -> schedule(FixAskRules.RECHECK_MILLIS)
         }
     }
 
-    private fun show(activity: Activity, ask: SdkFixAsk) {
-        pending = null
+    private fun show(ask: SdkFixAsk, open: (FixAskCardState) -> Boolean) {
         scheduler.cancel(recheck)
-        remember(key(ask))
         val r = if (reportFor == ask.id) report else null
+        // Only a card on screen uses the ask up: one that couldn't show stays held (not remembered, never reported).
+        if (!open(FixAskCardState(ask, r))) return
+        pending = null
+        settling = false
+        remember(key(ask))
         report = null
         reportFor = null
-        present(activity, FixAskCardState(ask, r), newlyShown = true)
     }
 
     private fun remember(id: String) {
@@ -559,17 +661,25 @@ internal object FixAsks {
         while (handled.size > FixAskRules.MAX_HANDLED) handled.remove(handled.first())
     }
 
-    private fun present(activity: Activity, s: FixAskCardState, newlyShown: Boolean) {
-        val h = host ?: return
-        val d = safelyOr<FixAskDialog?>("fix ask sheet build", null) { FixAskDialog(activity, h.theme, s, appVersion, listener) } ?: return
-        // The activity's window may be gone already (a bad token): no card this time, as before.
+    /** Shows the card; false when it couldn't (nothing then counts or is sent). */
+    private fun present(activity: Activity, s: FixAskCardState, newlyShown: Boolean): Boolean {
+        val h = host ?: return false
+        val d = safelyOr<FixAskDialog?>("fix ask sheet build", null) { FixAskDialog(activity, h.theme, s, appVersion, listener) } ?: return false
+        // The activity's window may be gone already (a bad token): no card this time (a held ask stays held).
         try {
             d.show()
         } catch (t: Throwable) {
             UiLog.d("fix ask: couldn't show (${t.javaClass.simpleName})")
-            return
+            return false
         }
         dialog = d
+        return presented(true, s, newlyShown)
+    }
+
+    /** The card opened ([opened]): it holds [s] now, and a first showing counts. False when it didn't open. */
+    private fun presented(opened: Boolean, s: FixAskCardState, newlyShown: Boolean): Boolean {
+        if (!opened) return false
+        val h = host ?: return false
         state = s
         if (newlyShown) {
             // Only a showing counts on the server (one a day, two per ask at most).
@@ -577,6 +687,7 @@ internal object FixAsks {
             h.emit(PintivEvent.REPORTER_ASK_SHOWN, PintivEventProperties.NONE)
             loadThumbnail(s)
         }
+        return true
     }
 
     /**
@@ -825,6 +936,7 @@ internal object FixAsks {
         lastAsk = null
         staleAsk = null
         fetchedThisSession = false
+        testScreen = null
     }
 
     /** Tests: the held ask's next look, as the main thread's timer would run it. */

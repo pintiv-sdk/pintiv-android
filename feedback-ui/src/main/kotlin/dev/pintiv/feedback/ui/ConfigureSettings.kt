@@ -34,4 +34,15 @@ internal class ConfigureSettings {
 
     /** `configure`'s `usageAnalytics` as in use now (on until a call turns it off). */
     val usageAnalyticsOn: Boolean get() = synchronized(lock) { usageAnalytics }
+
+    companion object {
+        /**
+         * Whether a `configure` that kept the key and host ([switching] false) stops App Review's recording: only when
+         * the caller stopped or started being a tester ([wasTester], null at the first call, then [isTester]), as
+         * `PintivBuild` may change it. Another `PintivBuild` that keeps the kind (a debuggable app, or the staging
+         * host) leaves it running.
+         */
+        fun stopsAppReview(switching: Boolean, wasTester: Boolean?, isTester: Boolean): Boolean =
+            !switching && wasTester != null && wasTester != isTester
+    }
 }

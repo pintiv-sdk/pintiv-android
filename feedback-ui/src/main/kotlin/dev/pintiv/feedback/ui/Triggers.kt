@@ -114,16 +114,19 @@ internal object Triggers {
         return h.allowed() && !h.busy() && !activity.isFinishing && !activity.isDestroyed && !h.excluded(activity)
     }
 
-    /** A system screenshot: the config decides (fetched once if none is in memory), then the banner. */
+    /**
+     * A system screenshot: the config decides (fetched once if none is in memory), then the banner. Never while the app
+     * holds pintiv's own prompts (`Pintiv.holdsPrompts`): it belongs to that moment, so it's dropped, not kept for later.
+     */
     fun onScreenCaptured(activity: Activity) {
         val h = host ?: return
-        if (banner != null || !canTrigger(activity)) return
+        if (banner != null || PromptHold.held || !canTrigger(activity)) return
         // Weakly: the answer may wait for a config fetch while the activity goes.
         val ref = WeakReference(activity)
         h.ensureConfig {
             safely("screenshot prompt") {
                 val a = ref.get() ?: return@safely
-                if (banner == null && canTrigger(a) && FeaturesEnvironment.isOn(Feature.SCREENSHOT_PROMPT)) showBanner(a)
+                if (banner == null && !PromptHold.held && canTrigger(a) && FeaturesEnvironment.isOn(Feature.SCREENSHOT_PROMPT)) showBanner(a)
             }
         }
     }
@@ -423,6 +426,11 @@ internal object Triggers {
 
     /** The config or pintiv's settings changed: listening follows. */
     fun refreshShake() {
+        // A wrapper's development build owns the shake (WrapperShake): no listener, whatever the project says.
+        if (WrapperShake.ownedByHost) {
+            stopShake()
+            return
+        }
         val activity = shakeActivity?.get()
         val h = host
         // With a config in memory, its level decides (and is remembered for the next launch). Without one yet, listen
@@ -469,11 +477,9 @@ internal object Triggers {
                 val a = ref.get() ?: return@safely
                 if (!FeaturesEnvironment.isOn(Feature.SHAKE)) return@safely refreshShake()
                 if (!canTrigger(a)) return@safely
+                // `shakeOpened` is counted where this open ends ([ShakeOpenCount]), however long its own wait for the
+                // config takes, and only when it opened feedback.
                 h.open()
-                // Counted only when feedback actually opened (open() can do nothing: off, no activity, waiting).
-                // Shake is on, so a config is in memory, and ensureConfig asked for it again: open() goes at once.
-        val wait = 300L
-                main.postDelayed({ safely("shake opened") { if (h.busy()) h.emit(PintivEvent.SHAKE_OPENED) } }, wait)
             }
         }
     }
@@ -491,6 +497,21 @@ internal object Triggers {
         shakeOffRemembered = null
         shakeMemoryLoading = false
         loadShakeMemory()
+    }
+}
+
+/**
+ * `shakeOpened`, counted where a shake's open ends: once, when that open opened feedback (the overlay, the chooser or
+ * "Go to the screen"). An open that did nothing (pintiv off, no screen, feedback already open, another open still
+ * waiting for its config) isn't counted, whatever opens later. Pure, for the JVM tests. Main thread.
+ */
+internal object ShakeOpenCount {
+    /** Runs [open]; for a [shake] whose open took feedback from closed ([busy] false) to open, calls [count] once. */
+    inline fun open(shake: Boolean, busy: () -> Boolean, open: () -> Unit, count: () -> Unit) {
+        if (!shake) return open()
+        val before = busy()
+        open()
+        if (!before && busy()) count()
     }
 }
 

@@ -23,10 +23,14 @@ public object PintivNetwork {
     /** The config requests' bounds, across every core: a project or host switch never resets them. */
     private val configBounds = ConfigBounds()
 
-    private val core: NetCore? get() = holder.core
+    /** The core in use (internal: the device tests read the build its requests carry). */
+    internal val core: NetCore? get() = holder.core
 
     @Volatile
     private var appContext: Context? = null
+
+    /** The app's context once [configure] ran: where the kept draft's folder is ([PintivKeptDraft]). */
+    internal val draftContext: Context? get() = appContext
 
     /** The base URL a debug build asked for (as given), or null. */
     @Volatile
@@ -44,11 +48,15 @@ public object PintivNetwork {
     /**
      * Stores the project key and the API host. Calling it again with another key or host starts over: no draft, no
      * config, and the session and installation ID of that host (each host keeps its own, so they never mix).
+     *
+     * [testing]: `Pintiv.configure`'s `PintivBuild.TESTING`, a testing build on any host (`X-Pintiv-Build: internal`
+     * unless the app is debuggable). Another value with the same key and host keeps everything and applies to every
+     * request from then on.
      */
     @JvmStatic
     @JvmOverloads
     @Synchronized
-    public fun configure(context: Context, projectKey: String, host: NetHost = NetHost.PRODUCTION) {
+    public fun configure(context: Context, projectKey: String, host: NetHost = NetHost.PRODUCTION, testing: Boolean = false) {
         try {
             val app = context.applicationContext ?: context
             appContext = app
@@ -65,6 +73,7 @@ public object PintivNetwork {
                     // The old one's saved reports stop sending after the one on its way.
                     outboxInstance?.cancelFlush()
                 },
+                testing = testing,
             )
             // Whether reset() has anything to forget is read later, on a thread already running then (the tour's read of
             // the same file just after launch, the first config fetch, the outbox's first look: [loadResetFlag]): never
@@ -139,7 +148,8 @@ public object PintivNetwork {
             store = KeystoreStore(app, slot),
             device = deviceInfo(app),
             appId = appId(app),
-            // Debug when the app is debuggable (a debug base URL included), internal on staging, else store.
+            // Debug when the app is debuggable (a debug base URL included), internal on staging, else store; the holder
+            // sets it again for configure's testing flag before any request.
             build = SdkBuild.of(NetLog.debuggable, base),
             configBounds = configBounds,
             // The timeout on the main thread's timer: it only takes a lock and posts the waiters.
@@ -154,8 +164,25 @@ public object PintivNetwork {
             it.draftListener = DraftListener { d -> draftListener?.onDraftChanged(d) }
             // Where users may get stuck: the newest `stuckSignals` (and excluded screens) kept for the next launches.
             it.configFetched = { c ->
-                stuckFlags(app).save(StuckSignalsSender.scopeId(it.scope), c.stuckSignals, StuckSignalRules.utcDay(System.currentTimeMillis()), c.excludedScreenIds)
+                val scopeId = StuckSignalsSender.scopeId(it.scope)
+                stuckFlags(app).save(scopeId, c.stuckSignals, StuckSignalRules.utcDay(System.currentTimeMillis()), c.excludedScreenIds)
+                // The Branding, for the next launch's button before any config (and in memory at once).
+                brandingKeeper.fetched(scopeId, c)
             }
+            // The change signal: one watcher per core (the core retires it with itself). It starts nothing until a
+            // config allowing it is in memory and the app is in the foreground.
+            val watcher = ConfigChangesWatcher(
+                core = it,
+                lane = ConfigChangesExecutor,
+                clock = SystemClockSource,
+                // The cancel disconnects a socket: never on the main thread, and never queued behind the executor's
+                // config fetches and uploads (the request must stop at once in the background): a short-lived thread
+                // of its own, one per cancel (a background, a reset, a retire).
+                cancelRunner = CancelThreads::run,
+            )
+            it.changesWatcher = watcher
+            it.configOutcome = { o -> watcher.onConfigOutcome(o) }
+            watcher.setForeground(inForeground)
             it.configListener = { c ->
                 c?.callbackScheme?.let { scheme -> warmRedirect(scheme) }
                 configListener?.invoke(c)
@@ -312,8 +339,9 @@ public object PintivNetwork {
     }
 
     /**
-     * The app came back to the foreground: a config in memory a minute old or more is asked for again in the
-     * background, within the bounds. Nothing without one (or before [configure]).
+     * The app came back to the foreground: the config in memory is asked for again in the background, whatever its
+     * age, within the bounds (none within 5 seconds of the last, 60 an hour). Nothing without one (or before
+     * [configure]).
      */
     @JvmStatic
     public fun refreshConfigOnForeground() {
@@ -321,6 +349,101 @@ public object PintivNetwork {
             core?.refreshConfigOnForeground()
         } catch (t: Throwable) {
             NetLog.d("config refresh failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Asks the API for the config now, in the background, within the bounds (none within 5 seconds of the last, 60 an
+     * hour), with or without a config in memory: the floating button's launch moment. Joins a request already running.
+     * The answer reaches [setConfigListener]'s listener. Nothing before [configure]. Any thread; cheap; never throws.
+     */
+    @JvmStatic
+    public fun refreshConfigNow() {
+        try {
+            core?.requestConfig(null, joinRunning = true)
+        } catch (t: Throwable) {
+            NetLog.d("config refresh failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /** Whether the app is in the foreground, as the feedback UI last said ([setInForeground]). */
+    @Volatile
+    private var inForeground = false
+
+    /**
+     * The app came to the foreground (true; also once at startup when it's in the foreground already) or went to the
+     * background (false). The change signal waits only in the foreground, and only once a config allowing it is in
+     * memory; the background cancels its request at once. Main thread; cheap: no I/O. Not in the foreground until told.
+     */
+    @JvmStatic
+    public fun setInForeground(foreground: Boolean) {
+        try {
+            inForeground = foreground
+            core?.changesWatcher?.setForeground(foreground)
+        } catch (t: Throwable) {
+            NetLog.d("foreground change failed: ${t.javaClass.simpleName}")
+        }
+    }
+
+    /** True while the change signal's request is held (waiting for a config change). */
+    @JvmStatic
+    public val isWaitingForConfigChange: Boolean
+        get() = try {
+            core?.changesWatcher?.isWaiting ?: false
+        } catch (_: Throwable) {
+            false
+        }
+
+    // --- Kept Branding ---
+
+    /**
+     * The Branding the last config came with, kept for the next launch: [theme] as [BrandingThemeValue.parse] gives it,
+     * and each accent `#RRGGBB` or null (pintiv's blue).
+     */
+    @PintivInternalApi
+    public class KeptBranding(public val theme: String, public val accentColor: String?, public val accentColorDark: String?)
+
+    private val brandingKeeper = KeptBrandingKeeper(
+        store = { appContext?.let { keptBrandingStore(it) } },
+        worker = NetExecutor,
+        main = AndroidMainThread,
+    )
+
+    @Volatile
+    private var brandingStore: KeptBrandingStore? = null
+
+    private fun keptBrandingStore(app: Context): KeptBrandingStore = brandingStore ?: synchronized(this) {
+        brandingStore ?: KeptBrandingStore.of(app).also { brandingStore = it }
+    }
+
+    /**
+     * The kept Branding for the project and server in use, from memory: null until [loadKeptBranding] read it (or a
+     * config came), when what is kept is another project's or server's, and before [configure].
+     */
+    @JvmStatic
+    public val keptBranding: KeptBranding?
+        get() = try {
+            core?.let { brandingKeeper.current(StuckSignalsSender.scopeId(it.scope)) }
+        } catch (_: Throwable) {
+            null
+        }
+
+    /**
+     * Reads the kept Branding (the SDK's preferences) on a background thread, keeps it in memory ([keptBranding]), and
+     * calls [callback] on the main thread with it for the project and server in use, or null (nothing kept, another
+     * project's, or before [configure]: then nothing is read). Never throws.
+     */
+    @JvmStatic
+    public fun loadKeptBranding(callback: (KeptBranding?) -> Unit) {
+        try {
+            val c = core
+            if (c == null || appContext == null) {
+                AndroidMainThread.post(guarded(Runnable { callback(null) }))
+                return
+            }
+            brandingKeeper.load(StuckSignalsSender.scopeId(c.scope), callback)
+        } catch (t: Throwable) {
+            NetLog.d("kept branding failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -418,7 +541,8 @@ public object PintivNetwork {
 
     /**
      * Adds ([on]) or removes the caller's [key] reaction (`PUT`/`DELETE /v1/sdk/feedback/{id}/reactions/{reaction}`).
-     * [ReactionKey.THUMBS_UP] is the upvote. [callback] gets all five reactions and the upvotes now.
+     * [ReactionKey.THUMBS_UP] is 👍, an ordinary reaction ([setUpvote] alone upvotes). [callback] gets all five reactions
+     * and the upvotes now.
      */
     @JvmStatic
     public fun setReaction(id: String, key: ReactionKey, on: Boolean, callback: PintivCallback<ReactionState>) {
@@ -427,8 +551,8 @@ public object PintivNetwork {
     }
 
     /**
-     * Adds ([on]) or removes the caller's reaction, any one [emoji], on the feedback [id] ([replyId] null; 👍 is the
-     * upvote) or on one of its replies (`PUT`/`DELETE .../reactions/{emoji}`). [from]: where it was picked, for the
+     * Adds ([on]) or removes the caller's reaction, any one [emoji], on the feedback [id] ([replyId] null; 👍 too, an
+     * ordinary reaction: [setUpvote] alone upvotes) or on one of its replies (`PUT`/`DELETE .../reactions/{emoji}`). [from]: where it was picked, for the
      * server's counts. [callback] gets the message's reactions now (`emojiReactions`; on the feedback, its upvotes too).
      */
     @JvmStatic
@@ -520,6 +644,16 @@ public object PintivNetwork {
         c.deleteFeedback(id, callback)
     }
 
+    /**
+     * Edits the caller's own comment on feedback [id] (`PATCH /v1/sdk/feedback/{id}` with `{text}`), one attempt. Once
+     * the team has replied or set a status, it fails with the error code `edit_closed`.
+     */
+    @JvmStatic
+    public fun editFeedback(id: String, text: String, callback: PintivCallback<FeedbackEdited>) {
+        val c = core ?: return failNotConfigured(callback)
+        c.editFeedback(id, text, callback)
+    }
+
     /** Deletes the caller's own reply [replyId] on feedback [id] (`DELETE /v1/sdk/feedback/{id}/replies/{replyId}`). */
     @JvmStatic
     public fun deleteReply(id: String, replyId: String, callback: PintivCallback<Unit>) {
@@ -570,6 +704,12 @@ public object PintivNetwork {
     @JvmStatic
     public fun setType(type: FeedbackType?): PintivDraft? = core?.updateDraft { it.type = type }
 
+    /**
+     * Deprecated: the server accepts the draft's contact email and ignores it (it isn't stored, and the team never sees
+     * it); this version still sends it, until the next release. To let the team reply, give an identity token with an
+     * `email` claim (`identify`), or use pintiv's sign-in for updates.
+     */
+    @Deprecated("The server ignores a contact email. Use an identity token with an email claim, or sign-in for updates.")
     @JvmStatic
     public fun setContactEmail(email: String?): PintivDraft? = core?.updateDraft { it.contactEmail = email?.trim()?.takeIf { e -> e.isNotEmpty() } }
 
@@ -719,7 +859,13 @@ public object PintivNetwork {
 
     @JvmStatic
     public fun identify(token: String?) {
+        val before = core?.identityToken()
         core?.identify(token) ?: NetLog.d("identify ignored: call Pintiv.configure first")
+        // Someone else, or nobody any more: the comment kept on the device for the person before is never offered on.
+        try {
+            PintivKeptDraft.identityChanged(before, core?.identityToken())
+        } catch (_: Throwable) {
+        }
     }
 
     @JvmStatic
@@ -736,6 +882,11 @@ public object PintivNetwork {
     public fun reset() {
         // Inside [resetIfNeeded]: clean is recorded once the reset's file, Keystore and outbox work has finished.
         val done = pendingResetDone.get()?.also { pendingResetDone.remove() } ?: {}
+        // The kept Branding goes too (memory at once, the file on the executor).
+        try {
+            if (appContext != null) brandingKeeper.reset()
+        } catch (_: Throwable) {
+        }
         core?.reset(done) ?: done()
     }
 
@@ -846,6 +997,12 @@ public object PintivNetwork {
      */
     @JvmStatic
     public fun resetIfNeeded(full: Runnable) {
+        // The kept Branding goes with every reset, even one with nothing else to forget (memory at once, the file on
+        // the executor), as the docs say.
+        try {
+            if (appContext != null) brandingKeeper.reset()
+        } catch (_: Throwable) {
+        }
         try {
             resetState.reset { done ->
                 pendingResetDone.set(done)

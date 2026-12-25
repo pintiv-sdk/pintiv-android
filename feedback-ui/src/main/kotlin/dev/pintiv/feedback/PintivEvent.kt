@@ -60,8 +60,17 @@ public enum class PintivEvent(
     /** "Try again" was tapped after a failed send. */
     TRY_AGAIN_TAPPED("tryAgainTapped"),
 
-    /** Feedback opened with a kept draft, restored. */
+    /**
+     * A comment closed before Send came back: "Continue your comment?"'s Continue (or, with no pin mode, the draft
+     * opened back in the comment field).
+     */
     DRAFT_RESTORED("draftRestored"),
+
+    /** Pin mode opened with a comment closed before Send: "Continue your comment?" showed. */
+    DRAFT_OFFERED("draftOffered"),
+
+    /** "Continue your comment?"'s Discard: the comment closed before Send was deleted. */
+    DRAFT_DISCARDED("draftDiscarded"),
 
     /** The sign-in sheet for updates was shown. */
     SIGN_IN_SHOWN("signInShown"),
@@ -102,10 +111,10 @@ public enum class PintivEvent(
     /** ‹ or › stepped to another pin. */
     PINS_STEPPED("pinsStepped"),
 
-    /** A pin was upvoted. */
+    /** A pin was upvoted, from its thread's upvote box (never from 👍, an ordinary reaction). Property: `from`, `box`. */
     PIN_UPVOTED("pinUpvoted"),
 
-    /** A pin's upvote was taken back. */
+    /** A pin's upvote was taken back, from its thread's upvote box. Property: `from`, `box`. */
     PIN_UNUPVOTED("pinUnupvoted"),
 
     /** A reply was sent in a pin's thread (the server accepted it). */
@@ -120,6 +129,9 @@ public enum class PintivEvent(
      */
     PINS_FILTERS_APPLIED("pinsFiltersApplied"),
 
+    /** The filters sheet opened from pin mode's filter button (top right). No properties. */
+    PINS_FILTERS_OPENED("pinsFiltersOpened"),
+
     /** The pintiv pin ("Go to the screen") was dragged to a side (property: `side`, `left` or `right`). */
     LAUNCHER_MOVED("launcherMoved"),
 
@@ -132,16 +144,16 @@ public enum class PintivEvent(
     /** The pin was moved while the sheet was lowered (once per lowering). */
     PIN_MOVED_BEFORE_SEND("pinMovedBeforeSend"),
 
-    /** The strip's × asked "Discard this feedback?" (something was typed). */
+    /** No longer sent: × no longer asks "Discard this feedback?" (it keeps the comment). Kept so older code compiles. */
     FEEDBACK_DISCARD_ASKED("feedbackDiscardAsked"),
 
-    /** "Discard" was chosen: the feedback was dropped. */
+    /** No longer sent, with [FEEDBACK_DISCARD_ASKED]. */
     FEEDBACK_DISCARDED("feedbackDiscarded"),
 
-    /** The drawing tools opened (the pencil). */
+    /** The drawing tools opened (the comment field's Draw). */
     TOOLBOX_OPENED("toolboxOpened"),
 
-    /** The drawing tools folded back (×); the drawings stay. */
+    /** The drawing tools closed (Done, or back); the drawings stay. */
     TOOLBOX_CLOSED("toolboxClosed"),
 
     /** A mark was finished with a drawing tool (property: `tool`: arrow, box, pen, highlight or hide). */
@@ -153,7 +165,7 @@ public enum class PintivEvent(
     /** Similar feedback showed under the comment (property: `count`). */
     SIMILAR_SHOWN("similarShown"),
 
-    /** A similar item was upvoted instead of sending a new one. */
+    /** A similar item was upvoted instead of sending a new one (the server took the upvote). */
     SIMILAR_UPVOTED("similarUpvoted"),
 
     /** My feedback opened. */
@@ -177,8 +189,12 @@ public enum class PintivEvent(
     /** "Powered by pintiv" was tapped (pintiv.com opened). */
     POWERED_BY_TAPPED("poweredByTapped"),
 
-    /** In pin mode, a drag handed the screen back to the app to scroll (drag to scroll). */
-    PIN_MODE_LEFT_TO_SCROLL("pinModeLeftToScroll"),
+    /**
+     * In pin mode, the person scrolled the app under it (a drag, or TalkBack's scroll), pin mode staying on. Once per
+     * scroll, when it has settled. Property: `axis`, the way it mostly went: `x` (across) or `y` (up and down). Never
+     * pintiv's own scrolls (the stepper, the edge markers).
+     */
+    PIN_MODE_SCROLLED("pinModeScrolled"),
 
     /**
      * The intro tour: a tip showed. Property: `tip`, which one (`where_to_find`, `where_to_find_text`,
@@ -255,8 +271,8 @@ public enum class PintivEvent(
 
     /**
      * A reaction was added, once the server took it. Properties: `emoji`, the fixed key of the five older reactions
-     * (`thumbs_up`, `eyes`, `heart`, `tada`, `joy`) or any other emoji itself (🔥, as iOS sends it; 👍 on the feedback is the
-     * upvote, reported as [PIN_UPVOTED]); `target`, what was reacted to (`feedback`, `reply` or `team_reply`); and
+     * (`thumbs_up`, `eyes`, `heart`, `tada`, `joy`) or any other emoji itself (🔥, as iOS sends it; 👍 on the feedback too,
+     * an ordinary reaction, never [PIN_UPVOTED]); `target`, what was reacted to (`feedback`, `reply` or `team_reply`); and
      * `from`, where it was picked (`chip`, `picker`, `frequent`, `search` or `long_press`).
      */
     REACTION_ADDED("reactionAdded"),
@@ -287,6 +303,9 @@ public enum class PintivEvent(
 
     /** The person deleted their own feedback, or one of their own replies, once the server took it. */
     COMMENT_DELETED("commentDeleted"),
+
+    /** The person edited their own feedback's comment, once the server took it. Never the text. */
+    COMMENT_EDITED("commentEdited"),
 
     /**
      * App Review (tester builds only): a screen's masked image was saved for this build. Never the image, its text or
@@ -346,6 +365,48 @@ public enum class PintivEvent(
 
     /** Update emails turned on or off for the feedback being written. Properties: `on`, `via`. Never the email or a name. */
     UPDATES_TOGGLED("updatesToggled"),
+
+    /**
+     * The comment's pin was dropped again after the comment sheet was closed with its × or its grabber, the comment
+     * kept; sent instead of a second [PIN_PLACED]. Property: `via`, `close_button` (×) or
+     * `swipe_down` (the grabber, dragged down or tapped). Never the text.
+     */
+    PIN_REDROPPED("pinRedropped"),
+
+    /**
+     * The comment sheet was closed with its × or its grabber, counted at the tap. Property: `via` (`close_button` or
+     * `swipe_down`). pintiv's usage counts also get whether the comment stays as a draft and whether pin mode stays on;
+     * the app's listeners don't. Never the text.
+     */
+    COMMENT_SHEET_CLOSED("commentSheetClosed"),
+
+    /**
+     * The comment sheet was swiped down (or Back was pressed) with something in the comment: "Discard your comment?"
+     * asks before it goes. Never the text.
+     */
+    DISCARD_PROMPT_SHOWN("discardPromptShown"),
+
+    /**
+     * "Discard your comment?" was answered: Keep it (the pin lifts and the comment waits for the next tap) or Discard
+     * (the pin and the comment go). pintiv's usage counts also get the answer, `keep` or `discard`; the app's listeners
+     * don't. Never the text.
+     */
+    DISCARD_PROMPT_ANSWERED("discardPromptAnswered"),
+
+    /**
+     * The pin was moved before sending, with the comment open: dragged to another spot (once per drag that moved it),
+     * or one step of TalkBack's "Move pin". No properties; never the text or where.
+     */
+    PIN_NUDGED("pinNudged"),
+
+    /**
+     * "Sounds like…": the similar band's Upvote took the comment's place (the upvote was added; the comment and its pin
+     * went, with Undo). No properties; never the text or the item.
+     */
+    UPVOTED_INSTEAD("upvotedInstead"),
+
+    /** Undo after [UPVOTED_INSTEAD]: the upvote was taken back and the comment came back. No properties. */
+    UPVOTED_INSTEAD_UNDONE("upvotedInsteadUndone"),
 }
 
 /**
@@ -409,7 +470,8 @@ public class PintivEventProperties internal constructor(
      */
     public val emoji: String? = null,
     /**
-     * `threadOpened`: where it opened from (`pin_mode`). `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
+     * `threadOpened`: where it opened from (`pin_mode`). `pinUpvoted`, `pinUnupvoted`: `box` (the thread's upvote
+     * box). `feedbackArchived`: `menu`. `feedbackRestored`: `toast` or
      * `my_feedback`. `reactionAdded`, `reactionRemoved`: where the reaction was picked (`chip`, `picker`, `frequent`,
      * `search` or `long_press`).
      */
@@ -428,7 +490,18 @@ public class PintivEventProperties internal constructor(
     public val answer: String? = null,
     /** `updatesToggled`: whether update emails are now on for the feedback being written. */
     public val on: Boolean? = null,
+    /** `pinModeScrolled`: the way the scroll mostly went, `x` (across) or `y` (up and down). */
+    public val axis: String? = null,
 ) {
+    /**
+     * Properties for pintiv's own usage counts only, never shown to the app's listeners (as on iOS): `commentSheetClosed`'s
+     * `kept` and `pinModeOn`, and `discardPromptAnswered`'s `answer`. Set once by the SDK before the event is sent; not part of equality. Synthetic accessors:
+     * Java code can't call them either.
+     */
+    @get:JvmSynthetic
+    @set:JvmSynthetic
+    internal var usageOnly: Map<String, Any?> = emptyMap()
+
     /**
      * `pinsFiltersApplied`: the filters that differ from their defaults, by name, in this order: `show` (Mine),
      * `appVersion`, `when`, `status`, `type`. Never a version, a status or text. At most five, one per row; kept as given, as the iOS SDK keeps it
@@ -443,20 +516,22 @@ public class PintivEventProperties internal constructor(
             other.screenshot == screenshot && other.imagesCount == imagesCount && other.drew == drew &&
             other.updates == updates && other.source == source && other.via == via && other.placementNamed == placementNamed &&
             other.emoji == emoji && other.from == from && other.filters == filters && other.target == target &&
-            other.sample == sample && other.size == size && other.answer == answer && other.on == on
+            other.sample == sample && other.size == size && other.answer == answer && other.on == on &&
+            other.axis == axis
 
     override fun hashCode(): Int = ((((((((count ?: -1) * 31 + (scope?.hashCode() ?: 0)) * 31 + (sent ?: -1)) * 31 +
         (tool?.hashCode() ?: 0)) * 31 + (entry?.hashCode() ?: 0)) * 31 + (haptics?.hashCode() ?: 0)) * 31 + (side?.hashCode() ?: 0)) * 31 +
         (tip?.hashCode() ?: 0)) * 31 + (waitSeconds?.hashCode() ?: 0) * 17 + (reason?.hashCode() ?: 0) +
         31 * java.util.Objects.hash(charsBucket, screenshot, imagesCount, drew, updates, source, via) +
         (placementNamed?.hashCode() ?: 0) * 13 + java.util.Objects.hash(emoji, from) * 7 +
-        java.util.Objects.hash(filters, target, sample, size) * 11 + (answer?.hashCode() ?: 0) * 5 + (on?.hashCode() ?: 0) * 3
+        java.util.Objects.hash(filters, target, sample, size) * 11 + (answer?.hashCode() ?: 0) * 5 + (on?.hashCode() ?: 0) * 3 +
+        (axis?.hashCode() ?: 0) * 19
 
     override fun toString(): String =
         "PintivEventProperties(count=$count, scope=$scope, sent=$sent, tool=$tool, entry=$entry, haptics=$haptics, side=$side, tip=$tip, " +
             "waitSeconds=$waitSeconds, reason=$reason, charsBucket=$charsBucket, screenshot=$screenshot, imagesCount=$imagesCount, " +
             "drew=$drew, updates=$updates, source=$source, via=$via, placementNamed=$placementNamed, emoji=$emoji, from=$from, " +
-            "filters=$filters, target=$target, sample=$sample, size=$size, answer=$answer, on=$on)"
+            "filters=$filters, target=$target, sample=$sample, size=$size, answer=$answer, on=$on, axis=$axis)"
 
     public companion object {
         /** No properties. */

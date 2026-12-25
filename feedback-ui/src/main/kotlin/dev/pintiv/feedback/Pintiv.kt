@@ -80,6 +80,10 @@ public object Pintiv {
     @Volatile
     private var apiHost: PintivApiHost = PintivApiHost.PRODUCTION
 
+    /** `configure`'s `build`: null before the first call. */
+    @Volatile
+    private var build: PintivBuild? = null
+
     /** `configure`'s `usageAnalytics`. */
     @Volatile
     private var usageAnalytics: Boolean = true
@@ -110,6 +114,11 @@ public object Pintiv {
      * button hides until the app restarts, instead of the app crashing. See "When pintiv itself hits an error" in the
      * install guide.
      *
+     * [build] is [PintivBuild.AUTOMATIC] unless given: pass [PintivBuild.TESTING] in the builds you give testers on the
+     * production host (a Play testing track), never in the build everyone installs (see the README's "Testing builds on
+     * production"). Like [apiHost], each call says it: a call that leaves it out is [PintivBuild.AUTOMATIC]. Another
+     * value with the same key and host keeps the open flow, the draft and the session, and applies from that call on.
+     *
      * An option left out (null) keeps what an earlier `configure` set: a second call without `usageAnalytics`,
      * `haptics` or `diagnostics` never undoes an opt-out. From Java, the overloads without them do the same.
      */
@@ -117,6 +126,26 @@ public object Pintiv {
     @JvmSynthetic
     @JvmName("configureWithOptions")
     public fun configure(
+        context: Context,
+        projectKey: String,
+        apiHost: PintivApiHost = PintivApiHost.PRODUCTION,
+        haptics: Boolean? = null,
+        usageAnalytics: Boolean? = null,
+        diagnostics: Boolean? = null,
+        build: PintivBuild = PintivBuild.AUTOMATIC,
+    ) {
+        configureNow(context, projectKey, apiHost, haptics, usageAnalytics, diagnostics, build)
+    }
+
+    /**
+     * Binary compatibility only: 0.5.0's Kotlin `configure(…)` with options (before `build`). An app built against 0.5.0
+     * still links (this and its `configureWithOptions$default`), with [PintivBuild.AUTOMATIC]. Not callable from source.
+     */
+    @JvmStatic
+    @JvmSynthetic
+    @JvmName("configureWithOptions")
+    @Deprecated("Binary compatibility with 0.5.0 only.", level = DeprecationLevel.HIDDEN)
+    public fun configure050(
         context: Context,
         projectKey: String,
         apiHost: PintivApiHost = PintivApiHost.PRODUCTION,
@@ -134,6 +163,7 @@ public object Pintiv {
         haptics: Boolean?,
         usageAnalytics: Boolean?,
         diagnostics: Boolean? = null,
+        build: PintivBuild = PintivBuild.AUTOMATIC,
     ) {
         // First, so an error inside configure itself already follows the app's choice. Left out: an earlier choice stays.
         // Guarded too: a call that can't link (a pintiv-net of another version) stays inside pintiv.
@@ -156,6 +186,7 @@ public object Pintiv {
             dev.pintiv.feedback.ui.BuildReview.appContext = app ?: context.applicationContext ?: context
             // One lock for the whole read-compare-write: two calls at once agree on whether the project changed, and the
             // key stored here is the network's, in the same order.
+            var testerChanged = false
             settings.apply(projectKey, apiHost, haptics, usageAnalytics) { applied ->
                 Haptics.enabled = applied.haptics
                 this.usageAnalytics = applied.usageAnalytics
@@ -164,11 +195,19 @@ public object Pintiv {
                 dev.pintiv.feedback.ui.StuckSignals.host = stuckHost
                 // Another key or host: nothing is counted until the old one's flows are gone (below, on the main thread).
                 this.apiHost = apiHost
+                // Another PintivBuild: every request from here on carries it (the key, host and session stay).
+                val wasTester = if (this.build != null) PintivNetwork.isTester() else null
+                this.build = build
                 if (applied.switching) UsageAnalytics.switchStarted()
                 this.projectKey = projectKey
-                // Stores the key and host only: the network starts at the first open().
-                PintivNetwork.configure(app ?: context, projectKey, apiHost.netHost)
+                // Stores the key, host and build only: the network starts at the first open().
+                PintivNetwork.configure(app ?: context, projectKey, apiHost.netHost, build.testing)
+                testerChanged = dev.pintiv.feedback.ui.ConfigureSettings.stopsAppReview(applied.switching, wasTester, PintivNetwork.isTester())
             }
+            // The same project and server, and a build that stops or starts being a tester's: App Review's recording (if
+            // any) was decided for the old one, so it stops; the next config (asked again) decides. Nothing else keeps
+            // the build. (Another key or server stops it below anyway.)
+            if (testerChanged) onMain { dev.pintiv.feedback.ui.BuildReview.stop() }
             // Drafts are kept under the key and the server the network uses: another of either drops them. Read on the
             // main thread when it runs, so the last change wins whichever threads configure() was called from.
             onMain {
@@ -191,6 +230,7 @@ public object Pintiv {
                         dev.pintiv.feedback.ui.Tour.onScopeChanged()
                         // The old project's Branding never colors the new one's UI.
                         dev.pintiv.feedback.ui.BrandingEnvironment.clear()
+                        dev.pintiv.feedback.ui.LiveConfig.clear()
                         // Where users may get stuck: the counts were the old one's (dropped; the next look decides). Not at
                         // the launch's first configure: the counts kept from earlier launches are this project's (the
                         // look keeps only the current project's and API's days).
@@ -228,6 +268,9 @@ public object Pintiv {
                 // A late configure(): the app's session started before the callbacks; it counts from here.
                 onMain { dev.pintiv.feedback.ui.FixAsks.sessionStartedIfUnknown() }
             }
+            // The change signal waits only in the foreground: a configure() made while an activity is already started
+            // or resumed (tracked just above) says so now; later the activities' starts, resumes and stops do.
+            onMain { syncChangeSignal() }
             // The saved reports' wait starts here too (a timer only): configure() may come after the app's first activity
             // started (a late configure, from any context), and that start was before the callbacks. An activity's start,
             // when it comes, starts it again; with no activity in the foreground when it ends, nothing is looked at.
@@ -299,6 +342,26 @@ public object Pintiv {
         configureNow(context, projectKey, apiHost, haptics, usageAnalytics)
     }
 
+    /** [configure] with [apiHost] and [build], and the options as an earlier call set them (on by default). */
+    @JvmStatic
+    public fun configure(context: Context, projectKey: String, apiHost: PintivApiHost, build: PintivBuild) {
+        configureNow(context, projectKey, apiHost, null, null, null, build)
+    }
+
+    /** [configure] with every option and [build] given (`diagnostics` false: no error reports). */
+    @JvmStatic
+    public fun configure(
+        context: Context,
+        projectKey: String,
+        apiHost: PintivApiHost,
+        haptics: Boolean,
+        usageAnalytics: Boolean,
+        diagnostics: Boolean,
+        build: PintivBuild,
+    ) {
+        configureNow(context, projectKey, apiHost, haptics, usageAnalytics, diagnostics, build)
+    }
+
     /** [configure] with every option given (`diagnostics` false: no error reports). */
     @JvmStatic
     public fun configure(
@@ -314,7 +377,7 @@ public object Pintiv {
 
     /**
      * For pintiv's own wrapper SDKs (Kotlin Multiplatform, and the others as they come), never for apps: names the SDK
-     * wrapping this one, so every request's `User-Agent` names it first (`pintiv-kmp/0.1.0 pintiv-android/0.5.0`) and
+     * wrapping this one, so every request's `User-Agent` names it first (`pintiv-kmp/0.1.0 pintiv-android/0.6.0`) and
      * the config, events and stuck-signal requests send its platform and version (the API's "Wrappers"), as the iOS SDK's
      * `identifyWrapper` does. [platform] is the spec's key (`react_native`, `flutter`, `capacitor` or `kmp`) and
      * [version] the wrapper's (a version the API's events route takes: `0.1.0`, `1.2.0-beta.1`, at most 32 characters);
@@ -334,6 +397,40 @@ public object Pintiv {
             dev.pintiv.feedback.net.PintivWrapper.current = wrapper
             true
         }
+    }
+
+    /**
+     * For pintiv's own wrapper SDKs (React Native), never for apps: the wrapper's development build
+     * owns the shake gesture (React Native's dev menu), so pintiv's shake to report stays off while [owns] is true, and
+     * the tour's tips don't mention it. Safe from any thread (applied on the main thread); never throws.
+     */
+    @JvmStatic
+    @PintivWrapperApi
+    public fun setWrapperOwnsShake(owns: Boolean) {
+        try {
+            onMain {
+                safely("wrapper shake") {
+                    dev.pintiv.feedback.ui.WrapperShake.ownedByHost = owns
+                    dev.pintiv.feedback.ui.Triggers.refreshShake()
+                }
+            }
+        } catch (_: Throwable) {
+            // Dropped.
+        }
+    }
+
+    /**
+     * For pintiv's own wrapper SDKs (React Native), never for apps: a pin's anchor for a view with no
+     * resource ID. [provider] names it (React Native's `testID`, else its `nativeID`) or returns null. It's called on
+     * the main thread while a pin drops, once per view without a resource name, so it must only read the view's tags;
+     * a name that reads as content isn't used. Under a provider, an identified view at or above the scroll view a pin
+     * is in isn't its target (the row's path inside the scroll view is), as the iOS SDK does. Null removes it.
+     */
+    @JvmStatic
+    @PintivWrapperApi
+    @OptIn(dev.pintiv.feedback.core.PintivCaptureInternalApi::class)
+    public fun setAnchorIdentifierProvider(provider: ((View) -> String?)?) {
+        dev.pintiv.feedback.core.WrapperAnchors.identifier = provider
     }
 
     /** Whether [configure] has been called. */
@@ -356,11 +453,50 @@ public object Pintiv {
             safely("set enabled") { enabledChanged(value, changed) }
         }
 
+    /**
+     * While true, pintiv shows nothing on its own: no "Is this fixed for you?", no tip pointing at the app's feedback
+     * button, no screenshot feedback prompt, no "saved feedback sent" pill. What the person opens still opens, the
+     * floating button stays, sending and usage counts go on, and nothing is deleted; a card already open stays open.
+     * Set it back to false and a held "Is this fixed for you?" shows a second later, if nothing else is in the way.
+     * False by default, and never kept: each launch starts at false. Set it around a screen that shouldn't be
+     * interrupted (a purchase, onboarding); pintiv already waits by itself while the app shows a dialog or a bottom
+     * sheet, or the keyboard is up.
+     */
+    @JvmStatic
+    public var holdsPrompts: Boolean
+        get() = dev.pintiv.feedback.ui.PromptHold.held
+        set(value) {
+            safely("set holds prompts") {
+                dev.pintiv.feedback.ui.PromptHold.set(value, onMain = { r -> onMain { r.run() } }) { newest -> holdChanged(newest) }
+            }
+        }
+
+    /** `holdsPrompts` set (main thread, the newest value): let go, the held ask and the tip look again. Holding closes nothing. */
+    private fun holdChanged(held: Boolean) {
+        safely("fix ask hold") { dev.pintiv.feedback.ui.FixAsks.holdChanged(held) }
+        if (!held) safely("tour hold") { dev.pintiv.feedback.ui.Tour.evaluate() }
+    }
+
+    /**
+     * Whether pintiv's change signal may wait now, told to the network (memory only, cheap; main thread): configured,
+     * enabled (`isEnabled` false stops it: nothing is sent), not shut down by the fail-safe, and the app in the
+     * foreground (an activity started, or one resumed that a late configure() saw). The network waits only with a
+     * config allowing it in memory.
+     */
+    internal fun changeSignalAllowed(): Boolean =
+        isConfigured && isEnabled && !PintivFailSafe.isTripped && (foreground.isInForeground || resumed?.get() != null)
+
+    private fun syncChangeSignal() {
+        PintivNetwork.setInForeground(changeSignalAllowed())
+    }
+
     private fun enabledChanged(value: Boolean, changed: Boolean) {
             // Off: the usage events waiting are dropped, and none are queued until it's on again.
             UsageAnalytics.settingsChanged(usageAnalytics, value)
             refreshFloatingButton()
             onMain {
+                // Off: the change signal's request is cancelled and nothing more is asked; on again, it may wait.
+                syncChangeSignal()
                 dev.pintiv.feedback.ui.Triggers.refreshShake()
                 // Off: Where users may get stuck stops and drops its unsent counts (on again: from the next look).
                 safely("stuck signals") { dev.pintiv.feedback.ui.StuckSignals.settingsChanged() }
@@ -514,7 +650,7 @@ public object Pintiv {
                 hasConfig = PintivNetwork.config != null,
                 fetch = { done -> PintivNetwork.refreshConfigFor(placement, screen) { done() } },
                 fresh = if (asksFresh) freshConfig(joinRunning = true, placement, screen) else null,
-                proceed = { safely("open") { openNow(entry, fromRef?.get()?.let { screenRect(it) } ?: bounds, source, placement) } },
+                proceed = { safely("open") { openCountingShake(entry, fromRef?.get()?.let { screenRect(it) } ?: bounds, source, placement) } },
                 scope = { PintivNetwork.activeScope },
             )
             if (!started) UiLog.d("open ignored: waiting for the config")
@@ -586,7 +722,7 @@ public object Pintiv {
     private class TourLiveEnvironment(private val app: Context) : dev.pintiv.feedback.ui.TourEnvironment {
         override fun allowed(): Boolean = isEnabled && isConfigured && !PintivNetwork.isRemotelyDisabled && !PintivFailSafe.isTripped
 
-        override fun pintivUiShowing(): Boolean = FeedbackFlow.isOpen || FeedbackFlow.exiting > 0 || EntryFlow.isBusy ||
+        override fun pintivUiShowing(): Boolean = FeedbackFlow.isOpen || EntryFlow.isBusy ||
             dev.pintiv.feedback.ui.Triggers.isBannerShowing || configWaits.isWaiting || dev.pintiv.feedback.ui.FixAsks.isShowing
 
         override fun currentScope(): String? = PintivNetwork.activeScope ?: draftScope(projectKey.orEmpty(), null)
@@ -594,21 +730,12 @@ public object Pintiv {
         override fun readConfig(): dev.pintiv.feedback.ui.TourConfigReading =
             dev.pintiv.feedback.ui.TourOverrides.readConfig?.invoke() ?: dev.pintiv.feedback.ui.TourOverrides.networkReading()
 
-        override fun keyboardShowing(): Boolean = try {
-            val decor = resumed?.get()?.window?.peekDecorView()
-            if (decor == null) {
-                false
-            } else if (android.os.Build.VERSION.SDK_INT >= 30) {
-                decor.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) == true
-            } else {
-                // Before API 30: the window's visible part is a good deal shorter than the window.
-                val visible = Rect()
-                decor.getWindowVisibleDisplayFrame(visible)
-                decor.height > 0 && decor.rootView.height - visible.bottom > decor.rootView.height * 0.15f
-            }
-        } catch (_: Throwable) {
-            false
-        }
+        override fun keyboardShowing(): Boolean = dev.pintiv.feedback.ui.PromptHold.keyboardShowing(resumed?.get())
+
+        override fun promptsHeld(): Boolean = dev.pintiv.feedback.ui.PromptHold.held
+
+        // Only while no pintiv UI shows (checked first): pintiv's own dialogs take the focus too.
+        override fun appUiOver(): Boolean = resumed?.get()?.let { !it.hasWindowFocus() } == true
 
         override fun canFetchConfig(): Boolean = android.os.Build.FINGERPRINT != "robolectric"
 
@@ -636,6 +763,20 @@ public object Pintiv {
         }
     } catch (_: Throwable) {
         null
+    }
+
+    /**
+     * [openNow], once the config question is settled. A shake's open is counted here (`shakeOpened`), once, when it
+     * opened feedback: the overlay, the chooser or "Go to the screen" (each is open when [openNow] returns). Main thread.
+     */
+    private fun openCountingShake(entry: OpenEntry, from: Rect?, source: ButtonSource?, placement: String?) {
+        dev.pintiv.feedback.ui.ShakeOpenCount.open(
+            shake = source == ButtonSource.SHAKE,
+            // Not "Is this fixed for you?" (the shake's busy check has it): openNow opens nothing while it shows.
+            busy = { FeedbackFlow.isOpen || EntryFlow.isBusy },
+            open = { openNow(entry, from, source, placement) },
+            count = { flowHost.emit(PintivEvent.SHAKE_OPENED) },
+        )
     }
 
     /** Opens feedback over the resumed activity, once the config question is settled. Main thread. */
@@ -705,11 +846,14 @@ public object Pintiv {
         // too; a second trigger in the same open only asks for one more flush after the running one).
         outboxGate.onFeedbackOpened()
         val screen = screens.current(activity, activity.javaClass.simpleName)
+        // A dialog or bottom sheet on show is a screen of its own for pins (its name, else its content's key).
+        val pins = dev.pintiv.feedback.ui.SheetScreens.of(activity, screen, screens)
         FloatingButton.detach()
         // Every way into feedback mode (the screenshot feedback prompt and the waiting pin too): a where-to-find tip
         // goes.
         dev.pintiv.feedback.ui.Tour.feedbackWillOpen()
-        FeedbackFlow.open(activity, OpenRules.isExcluded(screen, allExcluded()), screen, entry, from, spread)
+        val excluded = OpenRules.isExcluded(screen, allExcluded()) || OpenRules.isExcluded(pins.key, allExcluded())
+        FeedbackFlow.open(activity, excluded, pins.key, entry, from, spread, sharedScreen = pins.sharedKey, reviewScreen = screen)
     }
 
     /**
@@ -719,10 +863,26 @@ public object Pintiv {
      */
     @JvmStatic
     public fun setScreen(name: String?): Unit = safely("set screen") {
-        screens.set(name, resumed?.get())
+        val activity = resumed?.get()
+        val turn = screens.set(name, activity)
         refreshFloatingButton()
         // Where users may get stuck sees the move (nothing while it doesn't count).
         onMain { dev.pintiv.feedback.ui.StuckSignals.screenNamed() }
+        // A dialog or bottom sheet on show takes the name too (its pins are kept under it). Posted: a dialog shown just
+        // before (a DialogFragment's onStart) is laid out by then, as its first layout runs before posted work.
+        if (turn >= 0 && name != null) {
+            val ref = activity?.let { WeakReference(it) }
+            try {
+                main.post {
+                    safely("name sheet") {
+                        // The activity resumed when it was given, else the one resumed now (named from onStart).
+                        val a = ref?.get() ?: resumed?.get() ?: return@safely
+                        dev.pintiv.feedback.core.SheetWindows.top(a)?.let { screens.nameSheet(turn, name, it) }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     /**
@@ -858,6 +1018,7 @@ public object Pintiv {
                 configWaits.drop()
                 EntryFlow.endAll()
                 dev.pintiv.feedback.ui.BrandingEnvironment.clear()
+                dev.pintiv.feedback.ui.LiveConfig.clear()
                 dev.pintiv.feedback.ui.Triggers.reset()
                 FeedbackFlow.onReset(ticket)
                 // Offline: a flush under way stops after the report on its way (the saved reports stay, and send later).
@@ -968,7 +1129,7 @@ public object Pintiv {
 
         override fun appExcludedScreens(): Set<String> = excluded
 
-        override fun isFeedbackBusy(): Boolean = FeedbackFlow.isOpen || FeedbackFlow.exiting > 0 || EntryFlow.isBusy ||
+        override fun isFeedbackBusy(): Boolean = FeedbackFlow.isOpen || EntryFlow.isBusy ||
             dev.pintiv.feedback.ui.Triggers.isBannerShowing || configWaits.isWaiting
 
         override fun isAppInFront(): Boolean = foreground.isInForeground
@@ -980,7 +1141,7 @@ public object Pintiv {
         // Never after pintiv's own error (feedback is off until the app restarts).
         override fun allowed(): Boolean = isEnabled && isConfigured && !PintivFailSafe.isTripped
 
-        override fun pintivUiShowing(): Boolean = FeedbackFlow.isOpen || FeedbackFlow.exiting > 0 || EntryFlow.isBusy ||
+        override fun pintivUiShowing(): Boolean = FeedbackFlow.isOpen || EntryFlow.isBusy ||
             dev.pintiv.feedback.ui.Triggers.isBannerShowing || configWaits.isWaiting ||
             dev.pintiv.feedback.ui.Tour.showingTip != null || dev.pintiv.feedback.ui.FixAsks.isShowing
 
@@ -1009,13 +1170,19 @@ public object Pintiv {
         override fun pinMode(): Boolean = FeedbackFlow.isOpen || EntryFlow.isPickActive
 
         // Any other pintiv screen: the chooser, My feedback, a tip, the screenshot feedback prompt, an open on its way.
-        override fun pintivUiShowing(): Boolean = FeedbackFlow.exiting > 0 || EntryFlow.isBusy ||
+        override fun pintivUiShowing(): Boolean = EntryFlow.isBusy ||
             dev.pintiv.feedback.ui.Triggers.isBannerShowing || configWaits.isWaiting ||
             dev.pintiv.feedback.ui.Tour.showingTip != null || dev.pintiv.feedback.ui.PickScreenPin.isShowing
 
         override fun excluded(activity: Activity): Boolean = currentScreenExcluded(activity)
 
         override fun emit(event: PintivEvent, properties: PintivEventProperties) = flowHost.emit(event, properties)
+
+        override fun held(): Boolean = dev.pintiv.feedback.ui.PromptHold.held
+
+        override fun foreign(activity: Activity): Boolean = dev.pintiv.feedback.ui.PromptHold.isForeign(activity)
+
+        override fun appUiOver(activity: Activity): Boolean = dev.pintiv.feedback.ui.PromptHold.appCovers(activity)
     }
 
     private val triggersHost = object : dev.pintiv.feedback.ui.Triggers.Host {
@@ -1097,6 +1264,8 @@ public object Pintiv {
         UiFailSafe.step { dev.pintiv.feedback.ui.Tour.onActivityPaused(false) }
         UiFailSafe.step { dev.pintiv.feedback.ui.PillPresenter.dismiss() }
         UiFailSafe.step { FloatingButton.detach() }
+        // The change signal stops (the gates keep it stopped until the app restarts).
+        UiFailSafe.step { PintivNetwork.setInForeground(false) }
         // "Is this fixed for you?": the card and its thanks close, and the held ask goes (its saved answers stay).
         UiFailSafe.step { dev.pintiv.feedback.ui.FixAsks.closeForFailSafe() }
         // Where users may get stuck: counting stops and pintiv's window callbacks come off (the counts kept stay).
@@ -1111,6 +1280,8 @@ public object Pintiv {
     private fun configArrived(config: dev.pintiv.feedback.net.SdkConfig?) {
         refreshFloatingButton()
         onMain {
+            // A change made in the dashboard: what shows of pintiv's takes it now (the floating button above).
+            safely("live config") { dev.pintiv.feedback.ui.LiveConfig.fetched(config, PintivNetwork.activeScope) }
             dev.pintiv.feedback.ui.Triggers.refreshShake()
             // App Review: a config saying `reviewBuild.capture` starts it (only after an open in this launch).
             dev.pintiv.feedback.ui.BuildReview.refresh(askedToOpen)
@@ -1191,13 +1362,15 @@ public object Pintiv {
     }
 
     /**
-     * An activity started. The first after the app was in the background brings it back to the foreground: a config a
-     * minute old or more is asked for again then, in the background, within the requests' bounds; nothing before
-     * feedback was first asked to open in this process, and nothing without a config.
+     * An activity started. The first after the app was in the background brings it back to the foreground: the config
+     * is asked for again then, whatever its age, in the background, within the requests' bounds, when feedback was
+     * asked to open in this process or the app shows the floating button (nothing without a config), and the change
+     * signal may wait again.
      */
     private fun onStarted(id: Int) {
         val returned = foreground.onStarted(id)
-        if (returned && askedToOpen && isConfigured && isEnabled) PintivNetwork.refreshConfigOnForeground()
+        if (returned) syncChangeSignal()
+        if (returned && (askedToOpen || isFloatingButtonEnabled) && isConfigured && isEnabled) PintivNetwork.refreshConfigOnForeground()
         // Offline: saved reports send once the app has been in the foreground a few seconds (never at its launch).
         if (returned && isConfigured) outboxGate.onForeground()
         if (returned) safely("stuck signals") { dev.pintiv.feedback.ui.StuckSignals.appForegrounded() }
@@ -1210,11 +1383,15 @@ public object Pintiv {
         foreground.onStopped(id, changingConfigurations)
         // The app went to the background: the usage events waiting are sent now (on the SDK's executor).
         if (wasInForeground && !foreground.isInForeground && !changingConfigurations) {
+            // The change signal's request is cancelled: nothing is asked in the background.
+            syncChangeSignal()
             UsageAnalytics.appBackgrounded()
             // Offline: no look at the saved reports until the app is back in the foreground.
             outboxGate.onBackground()
             // The app left: a comment held behind the Sent toast uploads now.
             FeedbackFlow.releaseHeldNow()
+            // A comment being written stays open, and is kept on the device in case the app is ended meanwhile.
+            safely("draft checkpoint") { FeedbackFlow.appLeft() }
             // Where users may get stuck: the session's gap starts, and the counts are written.
             safely("stuck signals") { dev.pintiv.feedback.ui.StuckSignals.appBackgrounded() }
             // "Is this fixed for you?": the session ends; an ask still held is dropped (the config offers it again).
@@ -1227,6 +1404,8 @@ public object Pintiv {
             safely("lifecycle") {
                 resumed = WeakReference(activity)
                 screens.onResumed(activity)
+                // A late configure() saw no start: the first resume tells the change signal the app is in front.
+                syncChangeSignal()
                 FeedbackFlow.onActivityResumed(activity)
                 EntryFlow.onActivityResumed(activity)
                 dev.pintiv.feedback.ui.Triggers.onActivityResumed(activity)

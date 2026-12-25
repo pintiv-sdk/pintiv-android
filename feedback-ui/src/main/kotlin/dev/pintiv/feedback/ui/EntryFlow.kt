@@ -290,7 +290,6 @@ internal object EntryFlow {
     private fun startPick(entry: OpenEntry = OpenEntry.OPEN, flyFrom: android.graphics.RectF? = null, fadeWithoutFrom: Boolean = false) {
         val h = host ?: return
         if (!pick.open()) return
-        scrollHint = false
         pickEntry = entry
         // The hint shows whenever the state opens (it hides after the first send).
         h.emit(PintivEvent.PICK_SCREEN_SHOWN, openProperties(entry))
@@ -301,36 +300,6 @@ internal object EntryFlow {
             else -> PickScreenPin.Arrival.Fade
         }
         attachPin(h.resumedActivity(), announce = true, arrival = arrival)
-    }
-
-    /** The pin's hint says to scroll first: "Go to the screen" opened by a drag in pin mode (drag to scroll). */
-    private var scrollHint = false
-
-    /** Drag to scroll: the pin flies from where the finger lifted when pin mode's overlay is gone. */
-    private var pendingArrival: PickScreenPin.Arrival? = null
-
-    /**
-     * Drag to scroll: pin mode handed the screen back. "Go to the screen" opens (if it isn't
-     * already) with the scroll hint, and its pin comes back once pin mode's overlay is gone, flying from [liftedAt]
-     * (screen pixels; it fades in without one). Returns false when it can't (pintiv off).
-     */
-    fun leaveToScroll(liftedAt: android.graphics.PointF? = null): Boolean {
-        val h = host ?: return false
-        if (!h.allowed()) return false
-        if (pick.open()) pickEntry = OpenEntry.POINT_OUT
-        // The hint shows, saying to scroll first, whether "Go to the screen" was already open or not.
-        scrollHint = true
-        pick.showHintAgain()
-        PickScreenPin.detach()
-        captureFromPin = true
-        val r = 12f
-        pendingArrival = if (liftedAt != null) {
-            PickScreenPin.Arrival.Fly(android.graphics.RectF(liftedAt.x - r, liftedAt.y - r, liftedAt.x + r, liftedAt.y + r), silentLanding = true)
-        } else {
-            PickScreenPin.Arrival.Fade
-        }
-        h.onStateChanged()
-        return true
     }
 
     /**
@@ -345,7 +314,7 @@ internal object EntryFlow {
         val ctx = activity
         // The tour's after-send tip, once, after the first send: in the hint's place (after that, no hint, as
         // approved).
-        val afterSendTip = justSent && !scrollHint && Tour.shouldShow(TourTip.AFTER_SEND)
+        val afterSendTip = justSent && Tour.shouldShow(TourTip.AFTER_SEND)
         justSent = false
         PickScreenPin.show(
             activity, BrandingEnvironment.apply(h.theme, ChooserPalette.isNight(activity)), ChooserPalette.of(h.theme, ChooserPalette.isNight(activity)),
@@ -357,7 +326,6 @@ internal object EntryFlow {
             onClose = { endPick() },
             onMoved = { side -> h.emit(PintivEvent.LAUNCHER_MOVED, dev.pintiv.feedback.PintivEventProperties(side = side.wire)) },
             arrival = arrival,
-            scrollHint = scrollHint,
         )
         if (announce && PickScreenPin.isShowing) PickScreenPin.announce(ctx.getString(R.string.pintiv_pick_shown_announcement))
         if (afterSendTip && PickScreenPin.tourTip != null) {
@@ -386,27 +354,20 @@ internal object EntryFlow {
     fun onFeedbackSent() {
         if (!captureFromPin) return
         justSent = true
-        // After a send the scroll hint is over too (as iOS clears leftToScroll): the pin shows the after-send tip, or
-        // no hint.
-        scrollHint = false
         pick.onSent()
         PickScreenPin.setHintVisible(pick.hintVisible)
     }
 
     /** Feedback mode closed (send, cancel or the no-jump exit): the person is back on the live app with the pin. */
     fun onFlowClosed() {
-        // Taken now, whatever happens next: a stale flight never carries over to a later close.
-        val arrival = pendingArrival ?: PickScreenPin.Arrival.None
-        pendingArrival = null
         if (!captureFromPin) return
         captureFromPin = false
         if (!pick.isOpen) return
-        main.post { safely("pick pin back") { attachPin(host?.resumedActivity(), arrival = arrival) } }
+        main.post { safely("pick pin back") { attachPin(host?.resumedActivity()) } }
     }
 
     /** The × (or a reset, pintiv turned off or reconfigured): the state ends, with the count sent while it was open. */
     private fun endPick() {
-        pendingArrival = null
         justSent = false
         val sent = pick.close() ?: return
         captureFromPin = false
@@ -458,6 +419,12 @@ internal object EntryFlow {
     fun refresh() {
         val h = host ?: return
         if (isBusy && !h.allowed()) endAll()
+        // A new config while the pin shows: its color (the newest Branding's accent for the mode, as the floating
+        // button takes) restyles it at once, its mark and ring by the pin visibility rule.
+        PickScreenPin.activity?.let { activity ->
+            val b = BrandingEnvironment.latest()
+            PickScreenPin.restyle(b.accent(b.night(BrandingEnvironment.systemNight(activity))) ?: h.theme.primary)
+        }
     }
 
     private fun closeChooser() {

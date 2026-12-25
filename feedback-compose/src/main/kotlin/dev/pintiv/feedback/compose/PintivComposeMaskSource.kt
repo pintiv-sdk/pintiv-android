@@ -4,12 +4,14 @@ package dev.pintiv.feedback.compose
 
 import android.view.View
 import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import dev.pintiv.feedback.core.PintivCaptureInternalApi
 import dev.pintiv.feedback.core.PintivHidingMaskSource
+import dev.pintiv.feedback.core.PintivKeyedMaskSink
 import dev.pintiv.feedback.core.PintivViewMaskSource
 import dev.pintiv.feedback.core.ScreenshotHiding
 import dev.pintiv.feedback.core.isPasswordOrOneTimeCodeAutofillHints
@@ -48,8 +50,17 @@ public class PintivComposeMaskSource : PintivHidingMaskSource {
                     config.getOrNull(PintivMaskKey) == true || isSensitiveContentType(contentType)
             }
             if (private) {
+                // Composed but not placed (a lazy list's prefetched or parked item): not drawn, and its bounds are
+                // made up (the list's top). Not a mask, and not something a later walk would find in the same place.
+                if (!isPlaced(node)) continue
                 val b = node.boundsInWindow
-                if (b.width > 0f && b.height > 0f) sink.add(b.left, b.top, b.right, b.bottom)
+                if (b.width > 0f && b.height > 0f) {
+                    if (sink is PintivKeyedMaskSink) {
+                        sink.add(node.id.toLong(), b.left, b.top, b.right, b.bottom)
+                    } else {
+                        sink.add(b.left, b.top, b.right, b.bottom)
+                    }
+                }
                 continue
             }
             node.children.forEach { stack.addLast(it) }
@@ -59,6 +70,38 @@ public class PintivComposeMaskSource : PintivHidingMaskSource {
 
     internal companion object {
         const val MAX_NODES = 20_000
+
+        /** At most this many layout levels are read above a node; deeper than that counts as placed (masked). */
+        private const val MAX_DEPTH = 1_000
+
+        /**
+         * Whether [node] is drawn: its layout node and every one above it placed in the last layout. A node that can't
+         * be read counts as placed, so it stays masked.
+         */
+        fun isPlaced(node: SemanticsNode): Boolean = isPlaced(
+            try {
+                node.layoutInfo
+            } catch (_: Throwable) {
+                null
+            },
+        )
+
+        /** [isPlaced] from a node's layout: false when it, or a layout above it, isn't placed; true when unreadable. */
+        fun isPlaced(layout: LayoutInfo?): Boolean = try {
+            var info: LayoutInfo? = layout
+            var depth = 0
+            var placed = true
+            while (info != null && depth++ < MAX_DEPTH) {
+                if (!info.isPlaced) {
+                    placed = false
+                    break
+                }
+                info = info.parentInfo
+            }
+            placed
+        } catch (_: Throwable) {
+            true
+        }
 
         /**
          * The content types (for autofill) that make a field sensitive: passwords, one-time codes, and a payment card's

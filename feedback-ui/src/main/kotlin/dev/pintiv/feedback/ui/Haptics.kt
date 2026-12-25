@@ -29,7 +29,7 @@ internal object Haptics {
         PIN_DROPPED, DRAG_STARTED, SNAPPED, LANDED, SPREAD_SETTLED, STEPPED, SENT, FAILED,
 
         // Choosing a drawing tool, undo, upvoting a similar item, and drag to scroll's switch.
-        TOOL_CHOSEN, UNDONE, SIMILAR_UPVOTED, LEFT_TO_SCROLL,
+        TOOL_CHOSEN, UNDONE, SIMILAR_UPVOTED,
     }
 
     /** Each moment's constant, with its fallback below API 30. Pure. */
@@ -40,7 +40,7 @@ internal object Haptics {
         Moment.LANDED, Moment.SPREAD_SETTLED, Moment.STEPPED -> HapticFeedbackConstants.CLOCK_TICK
         Moment.SENT -> if (sdk >= 30) CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
         Moment.FAILED -> if (sdk >= 30) REJECT else HapticFeedbackConstants.LONG_PRESS
-        Moment.TOOL_CHOSEN, Moment.LEFT_TO_SCROLL -> HapticFeedbackConstants.CLOCK_TICK
+        Moment.TOOL_CHOSEN -> HapticFeedbackConstants.CLOCK_TICK
         Moment.UNDONE -> HapticFeedbackConstants.VIRTUAL_KEY
         Moment.SIMILAR_UPVOTED -> HapticFeedbackConstants.CONTEXT_CLICK
     }
@@ -79,7 +79,6 @@ internal object Haptics {
     fun similarUpvoted(v: View?) = fire(v, Moment.SIMILAR_UPVOTED)
 
     /** Pin mode hands the screen back to scroll (drag to scroll). */
-    fun leftToScroll(v: View?) = fire(v, Moment.LEFT_TO_SCROLL)
 
     /** Performs [m] on [target] (a view), unless the app turned haptics off. Never throws. */
     fun fire(target: Any?, m: Moment) {

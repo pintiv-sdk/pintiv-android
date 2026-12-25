@@ -1,4 +1,4 @@
-@file:OptIn(PintivDebugApi::class, PintivCaptureInternalApi::class)
+@file:OptIn(PintivDebugApi::class, PintivCaptureInternalApi::class, PintivWrapperApi::class)
 
 package dev.pintiv.feedback.core
 
@@ -11,14 +11,17 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
+import android.os.Debug
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.TextureView
+import android.view.View
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -95,7 +98,10 @@ public object PintivCapture {
         @Volatile
         var bitmap: Bitmap? = null
 
-        /** Masks in window pixels, collected before and after the copy. */
+        /** What the walk before the copy found. */
+        var firstWalk: List<WalkMask> = emptyList()
+
+        /** Masks in window pixels: both walks', merged after the copy. */
         val masks = ArrayList<PxRect>()
 
         @Volatile
@@ -141,6 +147,13 @@ public object PintivCapture {
     ) {
         private val startNs = SystemClock.elapsedRealtimeNanos()
         private var mainNs = 0L
+        private var mainCpuNs = 0L
+
+        /** Which try this is: the walks and the copy are taken again when the masks moved. */
+        private var attempt = 0
+
+        /** Walk A of this try, per window root: what [begin]'s walk B must find again. */
+        private var walksBefore: Map<android.view.View, List<WalkMask>> = emptyMap()
         private val done = AtomicBoolean(false)
         private val pending = AtomicInteger(0)
         private var shots: List<Shot> = emptyList()
@@ -159,21 +172,123 @@ public object PintivCapture {
 
         private inline fun <T> onMain(block: () -> T): T {
             val t0 = SystemClock.elapsedRealtimeNanos()
+            val c0 = Debug.threadCpuTimeNanos()
             try {
                 return block()
             } finally {
                 mainNs += SystemClock.elapsedRealtimeNanos() - t0
+                val c1 = Debug.threadCpuTimeNanos()
+                mainCpuNs = if (c0 < 0 || c1 < 0 || mainCpuNs < 0) -1 else mainCpuNs + (c1 - c0)
             }
         }
 
+        /** The content hook's answers for this capture ([PintivContentHook]), or null when no view was asked. */
+        private var content: ContentAnswers? = null
+
         fun start() {
             try {
-                onMain { begin() }
+                // One limit for the whole capture, every try, every frame it waits for and every wait for the
+                // content hook's answers included.
+                worker().postDelayed(timeout, options.timeoutMillis.coerceAtLeast(1))
+                onMain { askThenWalk() }
             } catch (_: OutOfMemoryError) {
                 fail(UnavailableReason.ERROR)
             } catch (t: Throwable) {
                 failed("capture start", t)
             }
+        }
+
+        /** The registered views on screen in the activity's windows; none when a window is secure (no capture then). */
+        private fun viewsToAsk(): List<View> {
+            val windows = WindowFinder.find(activity).windows
+            if (windows.isEmpty() || windows.any { it.isSecure }) return emptyList()
+            return PintivContentHook.registeredViews(windows.map { it.root })
+        }
+
+        /**
+         * Main thread (inside [onMain]): each try's start. Views a wrapper SDK answers for (a Capacitor web view) are
+         * asked first, and walk A waits for their answers (at most PintivContentHook.TIMEOUT_MILLIS) with the main
+         * thread free. Every try asks again, so no mask comes from an answer older than the hook's age rule; a missing
+         * or stale answer covers the view whole.
+         */
+        private fun askThenWalk() {
+            val asked = viewsToAsk()
+            if (asked.isEmpty()) {
+                content = null
+                walkBeforeBegin()
+                return
+            }
+            asking = true
+            try {
+                PintivContentHook.ask(asked, PintivContentReason.SCREENSHOT) { answers -> onAnswers(answers) }
+            } finally {
+                asking = false
+            }
+        }
+
+        /**
+         * True while [askThenWalk] is inside the ask: answers that come back at once (on the main thread, in the ask) are
+         * already on the main thread's books ([onMain] around [askThenWalk]); later ones are counted here.
+         */
+        private var asking = false
+
+        /** Main thread: a try's answers; then its walk A. */
+        private fun onAnswers(answers: ContentAnswers) {
+            try {
+                if (done.get()) return
+                content = answers
+                PintivContentHook.remember(answers)
+                if (asking) walkBeforeBegin() else onMain { walkBeforeBegin() }
+            } catch (_: OutOfMemoryError) {
+                fail(UnavailableReason.ERROR)
+            } catch (t: Throwable) {
+                // As start's own: reported, and the fail-safe turns feedback off.
+                failed("capture content", t)
+            }
+        }
+
+        /**
+         * Main thread: walk A, the first of each try's three. Each window's masks now, then [begin] (walk B and the copy)
+         * [STILL_FRAMES] frames later. A copy can hold a frame older than the walks around it (the copy lagged a fling
+         * by about a frame on the emulator), so a try is only trusted when the masks didn't move at all from A to C.
+         */
+        private fun walkBeforeBegin() {
+            // The same content answers as walks B and C, so a screen that holds still matches its own walks.
+            val collector = MaskCollector(sources, options.hiding, content)
+            val walks = HashMap<android.view.View, List<WalkMask>>()
+            for (w in WindowFinder.find(activity).windows.take(MAX_WINDOWS + 1)) {
+                walks[w.root] = (collector.collect(w.root) ?: return fail(UnavailableReason.MASKING_FAILED)).walk
+            }
+            walksBefore = walks
+            afterFrames(STILL_FRAMES, 0L, "capture walk") { begin() }
+        }
+
+        /** Main thread: runs [block] (on the main thread's books) [frames] frames from now, after [delayMs]. */
+        private fun afterFrames(frames: Int, delayMs: Long, site: String, block: () -> Unit) {
+            val callback = object : Choreographer.FrameCallback {
+                var left = frames
+
+                override fun doFrame(frameTimeNanos: Long) {
+                    try {
+                        if (done.get()) return
+                        if (--left > 0) {
+                            Choreographer.getInstance().postFrameCallback(this)
+                            return
+                        }
+                        onMain { block() }
+                    } catch (_: OutOfMemoryError) {
+                        fail(UnavailableReason.ERROR)
+                    } catch (t: Throwable) {
+                        failed(site, t)
+                    }
+                }
+            }
+            Choreographer.getInstance().postFrameCallbackDelayed(callback, delayMs)
+        }
+
+        /** Main thread: the screen moved during this try: another, later, or no screenshot when none are left. */
+        private fun moved() {
+            if (attempt + 1 < MAX_ATTEMPTS) retry() else fail(UnavailableReason.MASKING_FAILED)
         }
 
         private fun begin() {
@@ -204,13 +319,16 @@ public object PintivCapture {
                 Shot(w, method)
             }
 
-            val collector = MaskCollector(sources, options.hiding)
+            val collector = MaskCollector(sources, options.hiding, content)
             val loc = IntArray(2)
             var surfaceCount = 0
             var textureFrames = 0
             for (s in shots) {
                 val scan = collector.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
-                s.masks.addAll(scan.masks)
+                // Walk B: as walk A found it, or the screen is moving.
+                val before = walksBefore[s.window.root]
+                if (before == null || !MaskGeometry.sameWalks(before, scan.walk)) return moved()
+                s.firstWalk = scan.walk
                 // At most one TextureView frame per capture (a main-thread readback on the view-draw path).
                 if (textureFrames < MAX_TEXTURE_FRAMES && scan.textureViews.isNotEmpty()) {
                     s.textureViews = scan.textureViews.take(MAX_TEXTURE_FRAMES - textureFrames)
@@ -229,7 +347,7 @@ public object PintivCapture {
                 }
             }
 
-            worker().postDelayed(timeout, options.timeoutMillis.coerceAtLeast(1))
+            walksBefore = emptyMap()
 
             val asyncCopies = shots.count { it.method != WindowMethod.VIEW_DRAW } + surfaceCount
             pending.set(asyncCopies + 1) // +1 until every copy has been started
@@ -433,17 +551,22 @@ public object PintivCapture {
                         if (shots.any { it.window.isSecure || !it.window.root.isAttachedToWindow }) {
                             return@onMain fail(UnavailableReason.SECURE_WINDOW.takeIf { shots.any { s -> s.window.isSecure } } ?: UnavailableReason.COPY_FAILED)
                         }
-                        val collector = MaskCollector(sources, options.hiding)
-                        for (s in shots) {
-                            val again = collector.collect(s.window.root) ?: return@onMain fail(UnavailableReason.MASKING_FAILED)
-                            // The copy may hold any frame between the two walks: each mask spans both positions, and
-                            // a different set of masks fails closed.
-                            val merged = MaskGeometry.mergeWalks(s.masks, again.masks)
-                                ?: return@onMain fail(UnavailableReason.MASKING_FAILED)
-                            s.masks.clear()
-                            s.masks.addAll(merged)
+                        val first = content
+                        val asked = first?.views().orEmpty()
+                        if (first == null || asked.isEmpty()) return@onMain walkC(null, emptySet())
+                        // The page's answer may be older than the copy: ask again, and trust the try only when the
+                        // page's masks are where they were (a page that scrolled or animated since moved them).
+                        asking = true
+                        val askedAt = SystemClock.uptimeMillis()
+                        try {
+                            PintivContentHook.ask(asked, PintivContentReason.SCREENSHOT) { second ->
+                                // Debug builds only: the second ask's round trip (a number, never the answer).
+                                PintivLog.d("content: asked again after the copy, answered in ${SystemClock.uptimeMillis() - askedAt} ms")
+                                onSecondAnswers(first, second)
+                            }
+                        } finally {
+                            asking = false
                         }
-                        worker().post { compose() }
                     }
                 } catch (_: OutOfMemoryError) {
                     fail(UnavailableReason.ERROR)
@@ -451,6 +574,69 @@ public object PintivCapture {
                     failed("capture masks", t)
                 }
             }
+        }
+
+        /**
+         * Main thread: the page's answers after the copy. A view whose masks aren't where the try's first answer had
+         * them (or that has no usable answer now, when it had one) moved during the copy: another try; after the last
+         * one, the copy is used with those views covered whole.
+         */
+        private fun onSecondAnswers(first: ContentAnswers, second: ContentAnswers) {
+            try {
+                if (done.get()) return
+                val moved = first.views().filter { v -> !ContentAnswerCheck.sameMasks(first.usable(v), second.usable(v)) }
+                if (moved.isNotEmpty() && attempt + 1 < MAX_ATTEMPTS) {
+                    PintivLog.d("content: the page moved during the copy; capturing again")
+                    if (asking) retry() else onMain { retry() }
+                    return
+                }
+                if (moved.isNotEmpty()) PintivLog.d("content: the page kept moving; its views covered whole")
+                if (asking) walkC(first, moved.toSet()) else onMain { walkC(first, moved.toSet()) }
+            } catch (_: OutOfMemoryError) {
+                fail(UnavailableReason.ERROR)
+            } catch (t: Throwable) {
+                failed("capture masks", t)
+            }
+        }
+
+        /**
+         * Main thread: walk C, with this try's [answers] (the same as walks A and B, so a screen that held still matches
+         * them), then the paint. The views in [coverWhole] (their page kept moving) are painted covered whole.
+         */
+        private fun walkC(answers: ContentAnswers?, coverWhole: Set<View>) {
+            val collector = MaskCollector(sources, options.hiding, answers)
+            val painter = if (answers != null && coverWhole.isNotEmpty()) {
+                MaskCollector(sources, options.hiding, answers.withoutAnswers(coverWhole))
+            } else {
+                null
+            }
+            for (s in shots) {
+                val again = collector.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
+                // Walk C: the masks must be where walks A and B found them. If anything moved, the copy may hold any
+                // frame of that motion, older ones included: another try, or no screenshot.
+                if (!MaskGeometry.sameWalks(s.firstWalk, again.walk)) return moved()
+                val paint = if (painter == null) again else painter.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
+                s.firstWalk = emptyList()
+                s.masks.clear()
+                s.masks.addAll(paint.masks)
+            }
+            worker().post { compose() }
+        }
+
+        /**
+         * Main thread, with no copy in flight: drops this try's copies and starts again (walks A, B and C, and the copy),
+         * later each time ([RETRY_DELAYS_MS]) so a fling has time to stop. Within the same time limit
+         * ([CaptureOptions.timeoutMillis]).
+         */
+        private fun retry() {
+            attempt++
+            val old = shots
+            shots = emptyList()
+            old.forEach { release(it) }
+            walksBefore = emptyMap()
+            PintivLog.d("masks moved during the capture; capturing again (try ${attempt + 1} of $MAX_ATTEMPTS)")
+            val delay = RETRY_DELAYS_MS.getOrElse(attempt - 1) { RETRY_DELAYS_MS.last() }
+            afterFrames(1, delay, "capture retry") { askThenWalk() }
         }
 
         /** Worker thread: composite back to front, painting each window's masks before the next window. */
@@ -521,6 +707,7 @@ public object PintivCapture {
                     mainThreadMillis = mainNs / 1e6,
                     totalMillis = (SystemClock.elapsedRealtimeNanos() - startNs) / 1e6,
                     peakBitmapBytes = peakBitmapBytes,
+                    mainThreadCpuMillis = if (mainCpuNs < 0) -1.0 else mainCpuNs / 1e6,
                 )
                 succeed(CaptureResult.Success(jpeg, outW, outH, stats))
             } catch (_: OutOfMemoryError) {
@@ -639,6 +826,18 @@ public object PintivCapture {
             }
         }
     }
+
+    /** At most this many tries per capture while the masks move (a list still scrolling); then no screenshot. */
+    private const val MAX_ATTEMPTS = 5
+
+    /** How long each new try waits: 50 ms, then 100, 300 and 600 ms (about 1.1 s in all, within the 3 s limit). */
+    private val RETRY_DELAYS_MS = longArrayOf(50L, 100L, 300L, 600L)
+
+    /**
+     * Frames between walk A and walk B: the copy may show a frame this much older than walk B and still match (the
+     * emulator's copy lagged a fling by about one).
+     */
+    private const val STILL_FRAMES = 2
 
     /** At most this many SurfaceViews are copied per capture; any more stay black. */
     private const val MAX_SURFACES = 8

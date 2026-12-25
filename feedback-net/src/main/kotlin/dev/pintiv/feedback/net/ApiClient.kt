@@ -33,20 +33,34 @@ internal class Credentials(
 @OptIn(PintivInternalApi::class)
 internal class ApiClient(
     private val baseUrl: String,
-    private val build: SdkBuild = SdkBuild.STORE,
+    build: SdkBuild = SdkBuild.STORE,
     /** The wrapper this app runs under, read for each request (it may be set after the client is made). */
     private val wrapper: () -> PintivWrapper? = { PintivWrapper.current },
 ) {
+    /**
+     * What kind of build is calling (`X-Pintiv-Build`), read for each request: `configure` again with another
+     * `PintivBuild` changes it from then on, with the same key and server.
+     */
+    @Volatile
+    var build: SdkBuild = build
 
     /**
      * `GET /v1/sdk/config`, with the install status headers the spec defines for the native SDKs (`getSdkConfig`'s
      * `X-Pintiv-Platform`, `X-Pintiv-Sdk-Version` and `X-Pintiv-App-Id`), on this request only. [appId] is the host app's
      * application ID, left out when it doesn't fit the spec's format. Nothing about the device or the user.
      */
-    fun config(c: Credentials, appId: String? = null, hints: ConfigHints? = null, app: AppBuild? = null): HttpRequest {
+    fun config(
+        c: Credentials,
+        appId: String? = null,
+        hints: ConfigHints? = null,
+        app: AppBuild? = null,
+        ifNoneMatch: String? = null,
+    ): HttpRequest {
         val headers = common(c).toMutableMap()
         headers["Accept"] = JSON
         installHeaders(headers)
+        // The ETag the config in use came with: the API answers 304 (no body) when nothing changed.
+        validETag(ifNoneMatch)?.let { headers["If-None-Match"] = it }
         validAppId(appId)?.let { headers[HEADER_APP_ID] = it }
         // App Review: the build's version and number, so the server can answer whether this tester build saves its
         // screens (`reviewBuild.capture`). Both or neither (each must fit the spec's format).
@@ -66,6 +80,25 @@ internal class ApiClient(
         }
         // Dropped after ConfigBounds.TIMEOUT_MILLIS (NetCore's timer); the socket's own timeouts free its thread.
         return HttpRequest("GET", "$baseUrl/v1/sdk/config", headers, timeoutMillis = ConfigBounds.TIMEOUT_MILLIS.toInt())
+    }
+
+    /**
+     * `GET /v1/sdk/config/changes?since=<configVersion>`: the change signal's long poll, with the config request's
+     * project key and install ID (and the headers every request carries), never the identity token or the session. Read for up to
+     * [CONFIG_CHANGES_TIMEOUT_MILLIS] (the server holds it about 25 seconds); its connection is kept for the next one
+     * ([HttpRequest.keepAlive]), and [cancel] ends it from another thread (the app going to the background).
+     */
+    fun configChanges(c: Credentials, since: String, cancel: CancelHandle?): HttpRequest {
+        val headers = common(c).toMutableMap()
+        headers["Accept"] = JSON
+        return HttpRequest(
+            "GET", "$baseUrl/v1/sdk/config/changes?since=${URLEncoder.encode(since, "UTF-8")}", headers,
+            maxResponseBytes = 4 * 1024,
+            timeoutMillis = CONFIG_CHANGES_TIMEOUT_MILLIS,
+            connectTimeoutMillis = UrlConnectionTransport.TIMEOUT_MILLIS,
+            keepAlive = true,
+            cancel = cancel,
+        )
     }
 
     /**
@@ -311,6 +344,18 @@ internal class ApiClient(
         return HttpRequest("DELETE", "$baseUrl/v1/sdk/feedback/${id.lowercase(java.util.Locale.ROOT)}", sdkHeaders(c))
     }
 
+    /**
+     * `PATCH /v1/sdk/feedback/{id}` with `{"text": ...}`: the caller's own comment, edited (the web SDK's `editFeedback`).
+     * The text is checked by the caller with [PinsParser.isValidComment]; never logged.
+     */
+    fun editFeedback(c: Credentials, id: String, text: String): HttpRequest {
+        require(PinsParser.isUuid(id)) { "not a feedback ID" }
+        return HttpRequest(
+            "PATCH", "$baseUrl/v1/sdk/feedback/${id.lowercase(java.util.Locale.ROOT)}", sdkHeaders(c),
+            JSONObject().put("text", text).toString().toByteArray(Charsets.UTF_8), "application/json; charset=utf-8",
+        )
+    }
+
     /** `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the caller's own reply (the web SDK's `deleteReply`). */
     fun deleteReply(c: Credentials, id: String, replyId: String): HttpRequest {
         require(PinsParser.isUuid(replyId)) { "not a reply ID" }
@@ -401,7 +446,7 @@ internal class ApiClient(
         "X-Install-Id" to c.installId,
         // On every request (the server reads it as the platform and version when the config's own headers are
         // missing). This replaces the platform's default User-Agent, which names the device. Under a wrapper it names
-        // the wrapper first (`pintiv-kmp/0.1.0 pintiv-android/0.5.0`).
+        // the wrapper first (`pintiv-kmp/0.1.0 pintiv-android/0.6.0`).
         "User-Agent" to userAgent(wrapper()),
         // What kind of build is calling (debug, internal or store): the server's tester check, on every request.
         HEADER_BUILD to build.wireName,
@@ -409,6 +454,9 @@ internal class ApiClient(
 
     companion object {
         const val JSON: String = "application/json"
+
+        /** The change signal's read timeout: the server answers within about 25 seconds. */
+        const val CONFIG_CHANGES_TIMEOUT_MILLIS: Int = 60_000
 
         /** Where users may get stuck's request bound (connect and read, each). */
         const val STUCK_TIMEOUT_MILLIS: Int = 10_000
@@ -420,7 +468,7 @@ internal class ApiClient(
          * The SDK's version, sent as `meta.sdkVersion`, in the User-Agent and as the config's `X-Pintiv-Sdk-Version`.
          * Matches `pintiv.version` in gradle.properties: the version every module is published at.
          */
-        const val SDK_VERSION: String = "0.5.0"
+        const val SDK_VERSION: String = "0.6.0"
 
         /** This SDK, as `meta.platform` and the config's `X-Pintiv-Platform` name it. */
         const val PLATFORM: String = "android"
@@ -693,7 +741,37 @@ internal class ApiClient(
                 sandboxSamples = o.opt("sandboxSamples") == true,
                 // "Is this fixed for you?": tolerant on its own (absent or not valid is no ask, never a failed config).
                 fixAsk = FixAskParser.fromConfig(o),
+                // The change signal: each tolerant on its own (absent or not valid: no version, no waiting).
+                configVersion = (o.opt("configVersion") as? String)?.takeIf { CONFIG_VERSION.matches(it) },
+                configChangesEnabled = (o.opt("configChanges") as? JSONObject)?.opt("enabled") == true,
             )
+        } catch (_: Throwable) {
+            null
+        }
+
+        /** The config version's shape (`SdkConfig.configVersion`): ASCII digits only. */
+        val CONFIG_VERSION: Regex = Regex("^[0-9]{1,18}\\.[0-9]{1,18}$")
+
+        /** The longest config `ETag` kept and sent back. */
+        const val MAX_ETAG_LENGTH: Int = 256
+
+        /**
+         * A config answer's `ETag` worth sending back as `If-None-Match`: non-empty printable ASCII (space included), at
+         * most [MAX_ETAG_LENGTH] characters; null for anything else.
+         */
+        fun validETag(value: String?): String? {
+            if (value == null || value.isEmpty() || value.length > MAX_ETAG_LENGTH) return null
+            return value.takeIf { v -> v.all { it.code in 0x20..0x7E } }
+        }
+
+        /**
+         * Reads `SdkConfigChanges`: `enabled` and `changed`, both JSON booleans; null when the body is anything else.
+         */
+        fun parseConfigChanges(body: ByteArray): ConfigChangesAnswer? = try {
+            val o = JSONObject(String(body, Charsets.UTF_8))
+            val enabled = o.opt("enabled")
+            val changed = o.opt("changed")
+            if (enabled is Boolean && changed is Boolean) ConfigChangesAnswer(enabled, changed) else null
         } catch (_: Throwable) {
             null
         }

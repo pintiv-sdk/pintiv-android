@@ -175,6 +175,12 @@ public interface AnchorLookup {
 
     /** The scroll container [container] now (its visible frame and offset), or null when it isn't on screen. */
     public fun container(container: String): ContainerLocation?
+
+    /**
+     * [container] for a pin on [target]: by default [container]. A lookup may refuse a container that holds no element
+     * like the target (the content hook's: none of its anchors has the target's stem, so it is another list).
+     */
+    public fun container(container: String, target: String): ContainerLocation? = container(container)
 }
 
 /** A target's state now. */
@@ -216,8 +222,10 @@ public object AnchorPlacement {
     public fun place(x: Double, y: Double, anchor: PinAnchor?, lookup: AnchorLookup?): PinPlacement {
         val raw = PinPlacement.OnScreen(x.coerceIn(0.0, 1.0), y.coerceIn(0.0, 1.0), 4)
         if (anchor == null || lookup == null) return raw
-        // 1 and 2: the target, on screen at its frame plus the offset, or off screen as an edge marker.
-        when (val t = safeFind(lookup, anchor.target)) {
+        // 1 and 2: the target, on screen at its frame plus the offset, or off screen as an edge marker. A pin in a scroll
+        // view's gap (its target is its own container) skips them: it goes by the scroll offset (3).
+        val gap = anchor.scroll?.container == anchor.target
+        when (val t = if (gap) TargetLocation.Missing else safeFind(lookup, anchor.target)) {
             is TargetLocation.Found -> {
                 val px = t.left + (t.right - t.left) * anchor.offsetX.coerceIn(0.0, 1.0)
                 val py = t.top + (t.bottom - t.top) * anchor.offsetY.coerceIn(0.0, 1.0)
@@ -240,7 +248,7 @@ public object AnchorPlacement {
         val s = anchor.scroll
         if (s != null) {
             val c = try {
-                lookup.container(s.container)
+                lookup.container(s.container, anchor.target)
             } catch (_: Throwable) {
                 null
             }

@@ -54,9 +54,37 @@ internal class ScreenshotView(
     }
 
     private var bitmap: Bitmap? = session.bitmap
-    private val imageW: Int = bitmap?.width ?: 1
-    private val imageH: Int = bitmap?.height ?: 1
-    private val pins: PinState? = session.pins
+    private var imageW: Int = bitmap?.width ?: 1
+    private var imageH: Int = bitmap?.height ?: 1
+    private var pins: PinState? = session.pins
+
+    /**
+     * The app scrolls under pin mode now: the frozen screenshot gives way to the live app, only the tint drawn over it
+     * (this window is see-through), until the screen is frozen again ([setFrame]).
+     */
+    var isLive: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            setBackgroundColor(if (value) Color.TRANSPARENT else Color.BLACK)
+            invalidate()
+        }
+
+    /**
+     * The screen frozen again after a scroll: [bmp] (the new masked capture) and [state] (its pin state, no pin) take
+     * the place of the old ones, at the base zoom.
+     */
+    fun setFrame(bmp: Bitmap, state: PinState?) {
+        bitmap = bmp
+        imageW = bmp.width.coerceAtLeast(1)
+        imageH = bmp.height.coerceAtLeast(1)
+        pins = state
+        base = null
+        transform = null
+        isLive = false
+        computeBase()
+        invalidate()
+    }
 
     private var base: Transform? = null
     private var transform: Transform? = null
@@ -75,6 +103,9 @@ internal class ScreenshotView(
     private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     /** The tint (or the app's dark dim) over the screenshot: display only. */
     private var dimColor = look.overlay(Stage.PLACING)
+
+    /** The tint drawn over the screenshot now (for the status bar's icons over it). */
+    val tint: Int get() = dimColor
     private val magnifier = Magnifier(context, theme.primary)
     val pin = PinDrawing(context, theme.primary)
     private var pinScale = 1f
@@ -103,7 +134,7 @@ internal class ScreenshotView(
         override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (handedBack) return false
+            if (handedBack || touchesBlocked?.invoke() == true) return false
             if (draggingPin || panning || scaling || downOnPin || longPressed) return false
             // Pins on: a tap with a thread open only closes it (PinsLayer decides).
             if (intercepts(e.x, e.y)) return true
@@ -124,6 +155,8 @@ internal class ScreenshotView(
     private val longPress = Runnable {
         safely("long press") {
             if (!downOnPin || draggingPin || scaling) return@safely
+            // Holding the pin while a comment is written lifts it to drag: it isn't removed.
+            if (holdKeepsPin?.invoke() == true) return@safely
             downOnPin = false
             longPressed = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -200,6 +233,7 @@ internal class ScreenshotView(
         removeCallbacks(longPress)
         shiftAnimator?.cancel()
         pinAnimator?.cancel()
+        dropDownEvent()
         bitmap = null
         invalidate()
     }
@@ -243,7 +277,7 @@ internal class ScreenshotView(
     private fun drawContent(canvas: Canvas) {
         val bmp = bitmap
         val t = transform
-        if (bmp != null && !bmp.isRecycled && t != null) {
+        if (bmp != null && !bmp.isRecycled && t != null && !isLive) {
             matrix.setScale(t.scale, t.scale)
             matrix.postTranslate(t.tx, t.ty + shift)
             canvas.drawBitmap(bmp, matrix, bitmapPaint)
@@ -261,9 +295,10 @@ internal class ScreenshotView(
             canvas.restore()
         }
         val tip = pinTip()
+        if (tip != null && !isLive) underPin?.invoke(canvas, tip.first, tip.second, draggingPin)
         if (tip != null) pin.draw(canvas, tip.first, tip.second, pinScale, pinAlpha)
-        // The magnifier while the pin is dragged.
-        if (draggingPin && tip != null && bmp != null && !bmp.isRecycled && t != null) {
+        // The magnifier while the pin is dragged (not when the drag lifts the pin instead).
+        if (draggingPin && liftsPin?.invoke() != true && !isLive && tip != null && bmp != null && !bmp.isRecycled && t != null) {
             val (cx, cy) = MagnifierGeometry.center(resources.displayMetrics.density, tip.first, tip.second, width.toFloat(), height.toFloat(), safe.top.toFloat())
             magnifier.draw(canvas, cx, cy, tip.first, tip.second) { c ->
                 c.drawBitmap(bmp, matrix, bitmapPaint)
@@ -276,6 +311,24 @@ internal class ScreenshotView(
     /** Whether the magnifier shows now (debug API and tests): while the pin is dragged. */
     val isMagnifierShowing: Boolean get() = draggingPin && magnifier.lastCenter != null
 
+    /** Whether a finger drags the pin now. */
+    val isDraggingPin: Boolean get() = draggingPin
+
+    /** Drawn under the pin (its tip in view pixels, whether it's dragged): the outline of what it points at. */
+    var underPin: ((Canvas, Float, Float, Boolean) -> Unit)? = null
+
+    /** True: a drag of the pin lifts it (no magnifier). */
+    var liftsPin: (() -> Boolean)? = null
+
+    /** True: holding the pin doesn't remove it. */
+    var holdKeepsPin: (() -> Boolean)? = null
+
+    /** True: the pin can't move (a send is under way). */
+    var pinLocked: (() -> Boolean)? = null
+
+    /** TalkBack's "Move pin" on the screenshot: true when the pin moved. Null: no such action. */
+    var movePin: (() -> Boolean)? = null
+
     /** Where the magnifier was last drawn on screen while it shows ([x, y], pixels), else null (debug API). */
     fun magnifierCenterOnScreen(): IntArray? {
         if (!draggingPin) return null
@@ -286,11 +339,22 @@ internal class ScreenshotView(
     }
 
     /**
-     * Drag to scroll: asked once per gesture when one finger drags past the touch slop, off the pin
-     * and not zoomed in; true when it took the gesture (pin mode handed the screen back), and the rest is ignored.
+     * A drag scrolls the app: asked once per gesture when one finger drags past the touch slop, off the pin and not
+     * zoomed in, with the gesture's first touch and this move; true when the app took the gesture, and every later
+     * touch of it goes to [scrollForward] (no pin drops).
      */
-    var dragToScroll: ((android.graphics.PointF?) -> Boolean)? = null
+    var scrollDrag: ((MotionEvent, MotionEvent) -> Boolean)? = null
+    var scrollForward: ((MotionEvent) -> Unit)? = null
+
+    /** TalkBack's scroll actions: pintiv scrolls the app a page ([forward]: further down); true when it did. */
+    var accessibilityScroll: ((Boolean) -> Boolean)? = null
     private var handedBack = false
+
+    /** The gesture's first touch, kept until it ends, for the app to see the whole drag. */
+    private var downEvent: MotionEvent? = null
+
+    /** While the app scrolls (or the screen freezes again), a touch can't drop a pin. */
+    var touchesBlocked: (() -> Boolean)? = null
 
     /**
      * Writes where ([nx], [ny]) (0 to 1 of the screenshot) is now, in view pixels, into [out] (x, y): no allocation, for
@@ -383,8 +447,11 @@ internal class ScreenshotView(
     // ---- Pin ----
 
     private fun placePin(p: ImagePoint, viaAccessibility: Boolean) {
+        // The screen is live or freezing again: a pin waits for the new screenshot (it pins what shows then).
+        if (touchesBlocked?.invoke() == true) return
         val ps = pins ?: return
         val isNew = !ps.hasPin
+        if (!isNew && pinLocked?.invoke() == true) return
         ps.place(p)
         animatePinDrop()
         listener.onPinChanged(isNew, viaAccessibility)
@@ -420,6 +487,17 @@ internal class ScreenshotView(
     }
 
     fun removePinByAccessibility() = removePin(viaAccessibility = true)
+
+    /** Moves the pin to ([nx], [ny]), 0 to 1 across and down the screenshot (TalkBack's "Move pin"). */
+    fun movePinTo(nx: Double, ny: Double): Boolean {
+        val ps = pins ?: return false
+        if (!ps.hasPin || !nx.isFinite() || !ny.isFinite() || pinLocked?.invoke() == true) return false
+        ps.place(ImagePoint((nx * imageW).toFloat(), (ny * imageH).toFloat()))
+        listener.onPinChanged(isNew = false, viaAccessibility = true)
+        recomputeShift(animate = true)
+        invalidate()
+        return true
+    }
 
     private fun animatePinDrop() {
         pinAnimator?.cancel()
@@ -470,12 +548,19 @@ internal class ScreenshotView(
 
     private fun handleTouch(e: MotionEvent) {
         if (handedBack && e.actionMasked != MotionEvent.ACTION_DOWN) {
-            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) listener.onFingerUp()
+            scrollForward?.invoke(e)
+            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                handedBack = false
+                listener.onFingerUp()
+                dropDownEvent()
+            }
             return
         }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 handedBack = false
+                dropDownEvent()
+                downEvent = MotionEvent.obtain(e)
                 listener.onFingerDown()
                 downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                 draggingPin = false
@@ -484,7 +569,7 @@ internal class ScreenshotView(
                 val tip = pinTip()
                 val t = transform
                 longPressed = false
-                downOnPin = tip != null && t != null &&
+                downOnPin = tip != null && t != null && pinLocked?.invoke() != true &&
                     OverlayGeometry.hitsPin(e.x, e.y, tip.first, tip.second, pin.width, pin.height, minTouch)
                 removeCallbacks(longPress)
                 if (downOnPin) postDelayed(longPress, longPressTimeout)
@@ -508,7 +593,8 @@ internal class ScreenshotView(
                 val t = transform ?: return
                 if (moved) removeCallbacks(longPress)
                 val zoomed = base?.let { t.scale > it.scale * 1.001f } == true
-                if (moved && !downOnPin && !panning && !zoomed && dragToScroll?.invoke(android.graphics.PointF(e.rawX, e.rawY)) == true) {
+                val first = downEvent
+                if (moved && !downOnPin && !panning && !zoomed && first != null && scrollDrag?.invoke(first, e) == true) {
                     handedBack = true
                     return
                 }
@@ -546,8 +632,14 @@ internal class ScreenshotView(
                 downOnPin = false
                 if (e.actionMasked == MotionEvent.ACTION_UP && e.pointerCount <= 1) scaling = false
                 if (e.actionMasked == MotionEvent.ACTION_CANCEL) scaling = false
+                dropDownEvent()
             }
         }
+    }
+
+    private fun dropDownEvent() {
+        downEvent?.recycle()
+        downEvent = null
     }
 
     // ---- Accessibility ----
@@ -570,22 +662,23 @@ internal class ScreenshotView(
                     context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_place_pin),
                 ),
             )
-            // Drag to scroll for TalkBack: "Scroll the app first" does the same switch as a drag.
-            if (dragToScroll != null && pins?.hasPin != true) {
-                info.addAction(
-                    AccessibilityNodeInfo.AccessibilityAction(
-                        dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first,
-                        context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_scroll_first),
-                    ),
-                )
+            if (movePin != null && pins?.hasPin == true) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(dev.pintiv.feedback.ui.R.id.pintiv_action_nudge_pin, context.getString(dev.pintiv.feedback.ui.R.string.pintiv_action_nudge_pin)))
+            }
+            // TalkBack scrolls the app under pin mode with its own scroll gestures, as a drag does.
+            if (accessibilityScroll != null && pins?.hasPin != true) {
+                info.isScrollable = true
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
             }
         }
     }
 
     override fun performAccessibilityAction(action: Int, arguments: Bundle?): Boolean = safelyOr("pin accessibility action", false) {
-        if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_scroll_first) {
-            return@safelyOr dragToScroll?.invoke(null) == true
+        if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+            return@safelyOr accessibilityScroll?.invoke(action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) == true
         }
+        if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_nudge_pin) return@safelyOr movePin?.invoke() == true
         if (action == dev.pintiv.feedback.ui.R.id.pintiv_action_place_pin) {
             if (intercepts(width / 2f, height / 2f)) return@safelyOr true
             placePinAtCenter()
@@ -643,7 +736,8 @@ internal class ScreenBorder(context: Context, color: Int) {
 }
 
 /**
- * The magnifier: a circle [MagnifierGeometry.DIAMETER_DP] across with a thin pintiv-blue ring and a soft shadow,
+ * The magnifier: a circle [MagnifierGeometry.DIAMETER_DP] across with a thin pintiv-blue (or pin color) ring, a 1 dp
+ * line in its edge color inside it, and a soft shadow,
  * showing what [content] draws at [MagnifierGeometry.ZOOM]×, with the point (tipX, tipY) at its center.
  */
 internal class Magnifier(context: Context, color: Int) {
@@ -653,6 +747,15 @@ internal class Magnifier(context: Context, color: Int) {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
         this.color = color
+    }
+    /**
+     * The pin visibility rule's line inside the ring, in the pin color's edge color (white, or dark ink on a light pin
+     * color): the color and its opposite side by side, so the ring shows over any screen.
+     */
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+        this.color = BrandColors.pinEdge(color)
     }
     // The soft shadow: translucent rings just outside the circle, 3 dp down (shadow layers on shapes need API 28's
     // renderer; these draw the same on every version).
@@ -680,6 +783,7 @@ internal class Magnifier(context: Context, color: Int) {
         content(canvas)
         canvas.restore()
         canvas.drawCircle(cx, cy, radius - ring.strokeWidth / 2f, ring)
+        canvas.drawCircle(cx, cy, radius - ring.strokeWidth - edge.strokeWidth / 2f, edge)
     }
 
     private companion object {

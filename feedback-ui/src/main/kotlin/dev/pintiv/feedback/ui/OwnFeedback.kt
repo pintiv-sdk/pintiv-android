@@ -14,12 +14,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
-// Archive and Delete on your own feedback: the rules first (unit-tested),
+// Edit, Archive and Delete on your own feedback: the rules first (unit-tested),
 // then the ⋮ menu and the delete dialog. Main thread; every tap is guarded.
 
 /** What the ⋮ menu offers, and the rules around it. Pure. */
 internal object OwnActions {
-    enum class Item { ARCHIVE, DELETE }
+    enum class Item { EDIT, ARCHIVE, DELETE }
 
     /** Archive's `from`, and Restore's. */
     const val FROM_MENU: String = "menu"
@@ -32,14 +32,48 @@ internal object OwnActions {
     fun snackbarMillis(accessibilityOn: Boolean): Long = if (accessibilityOn) DockRules.HOLD_ACCESSIBLE_MILLIS else SNACKBAR_MILLIS
 
     /**
-     * The ⋮ menu's items: on your own feedback, Archive then Delete; on your own reply, Delete only (no Edit on phones);
-     * on anyone else's, no menu at all.
+     * The ⋮ menu's items: on your own feedback, Edit (while [editable]), Archive (while the project's My feedback is on,
+     * [archive]: its Archived list is the only way back) and Delete; on your own reply, Delete only; on anyone else's,
+     * no menu at all.
      */
-    fun items(mine: Boolean, reply: Boolean): List<Item> = when {
+    fun items(mine: Boolean, reply: Boolean, editable: Boolean = false, archive: Boolean = true): List<Item> = when {
         !mine -> emptyList()
         reply -> listOf(Item.DELETE)
-        else -> listOf(Item.ARCHIVE, Item.DELETE)
+        else -> listOfNotNull(Item.EDIT.takeIf { editable }, Item.ARCHIVE.takeIf { archive }, Item.DELETE)
     }
+
+    /**
+     * Whether your comment can still be edited: the server's `editable` when it says; else (an older server) while the
+     * team hasn't replied and no status is set. A refused edit (`409 edit_closed`) closes it either way.
+     */
+    fun editable(server: Boolean?, statusId: String?, replyAuthors: List<ThreadAuthor>): Boolean =
+        server ?: (statusId == null && replyAuthors.none { it == ThreadAuthor.TEAM })
+
+    /**
+     * Whether Archive is offered: only while the project's My feedback is on for this person, as the chooser reads it
+     * (its Archived list is the only way to bring archived feedback back after Undo's few seconds).
+     */
+    fun archiveAllowed(features: FeaturesSetup): Boolean = features.isOn(Feature.MY_FEEDBACK)
+
+    /** The longest comment the edit route takes, in Unicode code points. */
+    const val MAX_COMMENT_CODE_POINTS: Int = 5000
+
+    /** Whether an edited comment (trimmed) can be saved: not empty, at most 5,000 code points. */
+    /**
+     * What of [source] fits when it goes into the editor's text, [kept] being the text around where it goes, so the
+     * whole stays at [max] code points (as the web's editor cuts it): null when all of it fits, else its start that
+     * fits (never half of a surrogate pair).
+     */
+    fun fitted(kept: CharSequence, source: CharSequence, max: Int = MAX_COMMENT_CODE_POINTS): CharSequence? {
+        val room = max - Character.codePointCount(kept, 0, kept.length)
+        val incoming = Character.codePointCount(source, 0, source.length)
+        if (incoming <= room) return null
+        if (room <= 0) return ""
+        return source.subSequence(0, Character.offsetByCodePoints(source, 0, room))
+    }
+
+    fun editSendable(text: String): Boolean =
+        text.isNotBlank() && text.codePointCount(0, text.length) <= MAX_COMMENT_CODE_POINTS
 
     /**
      * "Kept here {days} days": the plan's period, read off an archived item (`listUntil` − `archivedAt`, to the nearest
@@ -64,6 +98,35 @@ internal object OwnActions {
     fun replyDeletable(authors: List<ThreadAuthor>, index: Int): Boolean =
         authors.getOrNull(index) == ThreadAuthor.YOU && authors.drop(index + 1).none { it == ThreadAuthor.TEAM }
 
+    /**
+     * [replyDeletable] for [replies], with the server's word on each of your replies when it gives one (it also counts
+     * a status the team set after the reply): its ⋮ shows only while nothing from the team follows it.
+     */
+    fun repliesDeletable(replies: List<PinReply>): List<Boolean> {
+        val authors = replies.map { it.author }
+        return replies.mapIndexed { i, r -> replyDeletable(authors, i) && r.editable != false }
+    }
+
+    /** The line under the comment's editor after a refused Save: the team has replied since, or "Couldn't save". */
+    fun editFailureLine(failure: PinsFailure): Int =
+        if (failure == PinsFailure.EDIT_CLOSED) R.string.pintiv_edit_closed else R.string.pintiv_edit_failed
+
+    /** The line under your reply after a refused delete: the team has replied since, or "Couldn't delete". */
+    fun replyDeleteFailureLine(failure: PinsFailure): Int =
+        if (failure == PinsFailure.EDIT_CLOSED) R.string.pintiv_reply_change_closed else R.string.pintiv_delete_failed
+
+    /** Whether a refused delete of your reply takes its ⋮ away: the team has replied since, or it's gone. */
+    fun replyDeleteClosed(failure: PinsFailure): Boolean = failure == PinsFailure.EDIT_CLOSED || failure == PinsFailure.NOT_FOUND
+
+    /** A pin's preview of an edited comment: its first 140 code points, as the server's pins send it. */
+    fun preview(comment: String): String {
+        val t = comment.trim()
+        if (t.codePointCount(0, t.length) <= PREVIEW_CODE_POINTS) return t
+        return t.substring(0, t.offsetByCodePoints(0, PREVIEW_CODE_POINTS))
+    }
+
+    private const val PREVIEW_CODE_POINTS: Int = 140
+
     /** [pins] with [pin] back in it (Undo), in number order; unchanged when it's there already. */
     fun withPin(pins: List<PinItem>, pin: PinItem): List<PinItem> =
         if (pins.any { it.id == pin.id }) pins else (pins + pin).sortedBy { it.number }
@@ -77,14 +140,87 @@ internal object OwnActions {
     private const val DAY_MILLIS: Long = 24L * 60 * 60 * 1000
 }
 
+/**
+ * Editing your own comment, apart from its views (unit-tested): reading ([State.IDLE]), editing, or saving. Save
+ * sends the trimmed text unless it's empty, too long or unchanged; a refusal keeps the text with its line, and the
+ * team's reply since (`409 edit_closed`) closes Edit for good. Main thread.
+ */
+internal class CommentEdit {
+    enum class State { IDLE, EDITING, SAVING }
+
+    /** What Save does with the text. */
+    enum class Step { NOTHING, UNCHANGED, SEND }
+
+    var state: State = State.IDLE
+        private set
+
+    /** The server refused an edit because the team has replied since: Edit doesn't come back. */
+    var closed: Boolean = false
+        private set
+
+    /** The line under the field (a string resource), or null. */
+    var line: Int? = null
+        private set
+
+    /** Edit: the editor opens (false when it can't: already open, or closed for good). */
+    fun start(): Boolean {
+        if (state != State.IDLE || closed) return false
+        state = State.EDITING
+        line = null
+        return true
+    }
+
+    /** Cancel or Back while editing (not while saving): back to reading. */
+    fun cancel(): Boolean {
+        if (state != State.EDITING) return false
+        state = State.IDLE
+        line = null
+        return true
+    }
+
+    /** Whether Save can be tapped with [text] in the field. */
+    fun canSave(text: String): Boolean = state == State.EDITING && !closed && OwnActions.editSendable(text.trim())
+
+    /**
+     * Save with [text] in the field and [current] the comment shown: [Step.SEND] (now saving), [Step.UNCHANGED] (the
+     * same text: back to reading, nothing sent) or [Step.NOTHING].
+     */
+    fun save(text: String, current: String): Step {
+        if (!canSave(text)) return Step.NOTHING
+        if (text.trim() == current) {
+            state = State.IDLE
+            line = null
+            return Step.UNCHANGED
+        }
+        state = State.SAVING
+        line = null
+        return Step.SEND
+    }
+
+    /** The server took it: back to reading. */
+    fun saved() {
+        if (state == State.IDLE) return
+        state = State.IDLE
+        line = null
+    }
+
+    /** The server refused it: still editing (the text stays), with the line; [PinsFailure.EDIT_CLOSED] closes Edit. */
+    fun refused(failure: PinsFailure) {
+        if (state == State.IDLE) return
+        state = State.EDITING
+        if (failure == PinsFailure.EDIT_CLOSED) closed = true
+        line = OwnActions.editFailureLine(failure)
+    }
+}
+
 /** The red of Delete (Material 3's error): the design's #B3261E on a light sheet, #F2B8B5 on a dark one. */
 internal fun deleteRed(surface: Int): Int = deleteRedFor(dark = Color.luminance(surface) < 0.5f)
 
 internal fun deleteRedFor(dark: Boolean): Int = if (dark) 0xFFF2B8B5.toInt() else 0xFFB3261E.toInt()
 
 /**
- * The ⋮ menu: a Material menu card under the ⋮, with Archive (archive icon) then Delete (red, trash), or Delete
- * alone on a reply. A tap outside, or back, closes it. Added over the whole overlay (it takes the taps around it).
+ * The ⋮ menu: a Material menu card under the ⋮, with Edit (pencil), Archive (archive icon) and Delete (red, trash), as
+ * the feedback allows, or Delete alone on a reply. A tap outside, or back, closes it. Added over the whole overlay (it takes the taps around it).
  */
 @SuppressLint("ViewConstructor")
 internal class OwnMenuView(
@@ -123,12 +259,23 @@ internal class OwnMenuView(
                 setOnClickListener { safely("thread own menu item") { onPick(item) } }
             }
             row.addView(ImageView(context).apply {
-                setImageDrawable(IconDrawable(context, if (item == OwnActions.Item.DELETE) Icon.TRASH else Icon.ARCHIVE, if (item == OwnActions.Item.DELETE) 14f else 18f, color))
+                val icon = when (item) {
+                    OwnActions.Item.EDIT -> Icon.EDIT
+                    OwnActions.Item.ARCHIVE -> Icon.ARCHIVE
+                    OwnActions.Item.DELETE -> Icon.TRASH
+                }
+                setImageDrawable(IconDrawable(context, icon, if (item == OwnActions.Item.DELETE) 14f else 18f, color))
                 scaleType = ImageView.ScaleType.CENTER
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(12) })
             row.addView(TextView(context).apply {
-                setText(if (item == OwnActions.Item.DELETE) R.string.pintiv_own_delete else R.string.pintiv_own_archive)
+                setText(
+                    when (item) {
+                        OwnActions.Item.EDIT -> R.string.pintiv_own_edit
+                        OwnActions.Item.ARCHIVE -> R.string.pintiv_own_archive
+                        OwnActions.Item.DELETE -> R.string.pintiv_own_delete
+                    },
+                )
                 style(Type.BODY_LARGE, color)
             })
             rows[item] = row

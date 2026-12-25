@@ -116,6 +116,7 @@ internal object PickScreenPin {
             PickPinSpots.load(activity.applicationContext) { safely("pick pin") { if (attached == null) recheck() } }
             return
         }
+        liveColor = null
         try {
             attach(activity, decor, theme, palette, hintVisible, onTap, onClose, onMoved, arrival, scrollHint, afterSendTip, onTourTipDone)
         } catch (t: Throwable) {
@@ -123,6 +124,21 @@ internal object PickScreenPin {
             detach()
         }
     }
+
+    /**
+     * Restyles the pin in [color] (and its edge color) when it changed: a config that arrives while it shows. Main
+     * thread; never throws.
+     */
+    fun restyle(color: Int) {
+        if (attached != null) liveColor = color
+        safely("pick pin restyle") { (attached?.pin as? FloatingButton.ButtonView)?.restyle(color, animated = true) }
+    }
+
+    /**
+     * The pin's color from a config that came while it showed: the pin put back after a move (or a flight) keeps it,
+     * never the color of the show's theme. A new show starts from its own theme.
+     */
+    private var liveColor: Int? = null
 
     fun detach() {
         lastArgs = null
@@ -289,7 +305,7 @@ internal object PickScreenPin {
             contentDescription = ctx.getString(R.string.pintiv_pick_close_description)
             setOnClickListener { safely("pick pin close") { onClose() } }
         }
-        val pin = FloatingButton.ButtonView(ctx, theme.primary, theme.onPrimary, R.string.pintiv_pick_pin_description)
+        val pin = FloatingButton.ButtonView(ctx, liveColor ?: theme.primary, R.string.pintiv_pick_pin_description)
         pin.setOnClickListener { safely("pick pin") { if (attached?.flight == null) onTap() } }
         // TalkBack: move it to either side, as a drag would.
         pin.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -351,6 +367,14 @@ internal object PickScreenPin {
             val fm = paint.getFontMetricsInt(null)
             setLineSpacing((lineHeightPx - fm).coerceAtLeast(0f), 1f)
             maxWidth = layout.hintMaxWidth(ctx.resources.displayMetrics.widthPixels)
+            // Neither line wraps: on a narrow window the text steps down (to 13 sp at the least) until its widest line
+            // fits; only past that, or at the largest font sizes, does a step wrap (and hang, below).
+            val widest = (text?.toString() ?: "").split('\n').maxOfOrNull { paint.measureText(it) } ?: 0f
+            val fitted = PickPinLayout.fittedTextSp(widest, (maxWidth - ctx.dp(32)).toFloat())
+            if (fitted < PickPinLayout.HINT_TEXT_SP) {
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, fitted)
+                setLineSpacing((lineHeightPx * fitted / PickPinLayout.HINT_TEXT_SP - paint.getFontMetricsInt(null)).coerceAtLeast(0f), 1f)
+            }
             // Numbered steps hang: a step that wraps (larger text) lines up after its "1. ".
             text = HintSteps.hanging(text, paint)
             textDirection = View.TEXT_DIRECTION_LOCALE
@@ -452,7 +476,7 @@ internal object PickScreenPin {
         val target = layout.pinRectOnWindow(decor.width, decor.height)
         val origin = IntArray(2).also { decor.getLocationOnScreen(it) }
         val start = android.graphics.RectF(from.left - origin[0], from.top - origin[1], from.right - origin[0], from.bottom - origin[1])
-        val flyer = FloatingButton.ButtonView(ctx, theme.primary, theme.onPrimary, R.string.pintiv_pick_pin_description).apply {
+        val flyer = FloatingButton.ButtonView(ctx, liveColor ?: theme.primary, R.string.pintiv_pick_pin_description).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             isClickable = false
         }
@@ -875,6 +899,19 @@ internal class PickPinLayout(
         /** The bigger hint: 17 sp on 24 sp lines (was 14 on 20). */
         const val HINT_TEXT_SP: Float = 17f
         const val HINT_LINE_SP: Float = 24f
+
+        /** The smallest the hint's text steps down to so that neither line wraps. */
+        const val HINT_MIN_TEXT_SP: Float = 13f
+
+        /**
+         * The hint's text size: [HINT_TEXT_SP], or smaller (down to [HINT_MIN_TEXT_SP]) so that its widest line, [widestPx]
+         * wide at [HINT_TEXT_SP], fits in [roomPx] (the bubble's width less its padding).
+         */
+        fun fittedTextSp(widestPx: Float, roomPx: Float): Float {
+            if (widestPx <= 0f || roomPx <= 0f || widestPx <= roomPx) return HINT_TEXT_SP
+            // A hair under the exact ratio, so rounding never tips the line over.
+            return (HINT_TEXT_SP * roomPx / widestPx * 0.98f).coerceIn(HINT_MIN_TEXT_SP, HINT_TEXT_SP)
+        }
 
         /** The × beside the pin: 32 dp across, 10 dp from the pin, in a 48 dp touch target. */
         const val CLOSE_DP: Int = 32

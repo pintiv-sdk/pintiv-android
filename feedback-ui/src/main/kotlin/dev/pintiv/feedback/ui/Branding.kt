@@ -120,8 +120,57 @@ internal object BrandColors {
         return (maxOf(x, y) + 0.05) / (minOf(x, y) + 0.05)
     }
 
+    /**
+     * The dark ink that replaces white on a light pin (pintiv's navy, the pins' shadow color): see [pinEdge].
+     */
+    const val INK: Int = 0xFF040838.toInt()
+
+    /**
+     * The pin visibility rule (WCAG 2.2, 1.4.11 non-text contrast): true when [fill] has under 3:1 contrast with white
+     * (WCAG relative luminance, compared unrounded; exactly 3:1 is enough), so white drawn on a pin in it would vanish
+     * on a white screen. Alpha is ignored.
+     */
+    fun needsDarkEdge(fill: Int): Boolean = contrast(WHITE, fill or (0xFF shl 24)) < 3.0
+
+    /**
+     * The edge color of a pin, or any pin-colored mark over the app's screen, in [fill]: [INK] when [needsDarkEdge],
+     * else white. Everything otherwise drawn in white on the mark takes it: its border or ring, the hole in the dropped
+     * pin, and the text and icons on it. The pin's color and its edge are then always opposites, so one of them stands
+     * out on any screen. The soft shadow under a pin is unchanged.
+     */
+    fun pinEdge(fill: Int): Int = if (needsDarkEdge(fill)) INK else WHITE
+
     /** Text and icons on [accent]: white or near-black, whichever has more contrast (white on a tie). */
     fun onAccent(accent: Int): Int = if (contrast(WHITE, accent) >= contrast(NEAR_BLACK, accent)) WHITE else NEAR_BLACK
+
+    /**
+     * Text and icons that must read on [fill] at 4.5:1 (a count, a small chevron): white when it does, else the
+     * near-black when it does, else black (on any fill one of white and black reaches 4.5:1).
+     */
+    fun inkOn(fill: Int): Int {
+        val f = fill or (0xFF shl 24)
+        return when {
+            contrast(WHITE, f) >= 4.5 -> WHITE
+            contrast(NEAR_BLACK, f) >= 4.5 -> NEAR_BLACK
+            else -> BLACK
+        }
+    }
+
+    /** The width of [fillEdge]'s line, in dp. */
+    const val FILL_EDGE_DP: Float = 1.5f
+
+    /**
+     * The edge of a button filled with [fill] over [behind] (the card or the field it sits on): null when the fill has
+     * 3:1 contrast with it (the button's shape shows); else a [FILL_EDGE_DP] line in [INK] on a light [behind] (a white
+     * or very light accent on the white card), or white on a dark one (a very dark accent on the dark card). The pins'
+     * visibility rule, for buttons. Alpha is ignored.
+     */
+    fun fillEdge(fill: Int, behind: Int): Int? {
+        val f = fill or (0xFF shl 24)
+        val b = behind or (0xFF shl 24)
+        if (contrast(f, b) >= 3.0) return null
+        return if (luminance(b) < 0.18) WHITE else INK
+    }
 
     /** [a] moved toward [b] by [t] (0: [a], 1: [b]), per sRGB channel; opaque. */
     fun mix(a: Int, b: Int, t: Float): Int {
@@ -330,11 +379,32 @@ internal object BrandingEnvironment {
 
     /**
      * The Branding of the newest config (or the debug override), for what shows outside an open (the floating button,
-     * the screenshot feedback prompt). Reads memory only; never throws.
+     * the screenshot feedback prompt); before this launch's first config, the one kept from the last (once read, off
+     * the main thread). Reads memory only; never throws.
      */
     fun latest(): Branding = try {
-        override?.invoke() ?: Branding.of(PintivNetwork.config)
+        override?.invoke() ?: PintivNetwork.config?.let { Branding.of(it) } ?: PintivNetwork.keptBranding?.let { k ->
+            Branding.of(k.theme, k.accentColor, k.accentColorDark)
+        } ?: Branding.NONE
     } catch (_: Throwable) {
         Branding.NONE
     }
+}
+
+/**
+ * A numbered pin's colors over the app's screen, by the pin visibility rule ([BrandColors.pinEdge]) for a pin in [fill].
+ * Pure.
+ */
+internal class PinMarkerLook(fill: Int) {
+    /** Whether [fill] is light (under 3:1 with white): what's white on the pin becomes dark ink. */
+    val dark: Boolean = BrandColors.needsDarkEdge(fill)
+
+    /** The ring and the number on a filled pin (the open one, yours, a cluster, an edge marker): white or the ink. */
+    val edge: Int = if (dark) BrandColors.INK else BrandColors.WHITE
+
+    /**
+     * The fill of a pin drawn white with a ring in [fill] (the others' pins, not open): the rule turned around, the ink
+     * on a light [fill], so its ring and its number (then [fill] itself) stand out on it.
+     */
+    val plainFill: Int = edge
 }

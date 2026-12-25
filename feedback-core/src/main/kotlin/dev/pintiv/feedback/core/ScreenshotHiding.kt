@@ -16,6 +16,10 @@ import android.view.View
  * - [NONE]: password and one-time-code fields only ([SensitiveFields.isAlwaysCovered]; in Compose, through
  *   [PintivHidingMaskSource]), which every level covers; nothing else. No level bypasses `FLAG_SECURE`: capture is
  *   still skipped there.
+ *
+ * A view a wrapper SDK answers for ([PintivContentHook]: a Capacitor app's web view) follows the hook's levels, as the
+ * iOS SDK's does: its `SECURE` masks (passwords, one-time codes, fields it can't tell apart) at every level, [NONE]
+ * included, and, without a usable answer, the whole view at every level (its secure fields can't be found then).
  */
 @PintivCaptureInternalApi
 public enum class ScreenshotHiding(
@@ -46,6 +50,18 @@ public interface PintivHidingMaskSource : PintivViewMaskSource {
      * false when the masks couldn't be read: the whole view is masked then, at every level.
      */
     public fun collect(view: View, sink: PintivViewMaskSource.MaskSink, hiding: ScreenshotHiding): Boolean
+}
+
+/**
+ * A mask sink that also takes what each mask covers, for pintiv's own sources. The capture walks a window twice (before
+ * and after its copy) and matches the two walks' masks by [key], so a list that moved a few pixels between them still
+ * matches. The plain [add] gives no key: such masks are matched in order. Pintiv passes this sink to its sources; apps
+ * don't implement it.
+ */
+@PintivCaptureInternalApi
+public interface PintivKeyedMaskSink : PintivViewMaskSource.MaskSink {
+    /** One mask, in window pixels, of the content [key] names (stable for that content, such as a Compose node's id). */
+    public fun add(key: Long, left: Float, top: Float, right: Float, bottom: Float)
 }
 
 /**

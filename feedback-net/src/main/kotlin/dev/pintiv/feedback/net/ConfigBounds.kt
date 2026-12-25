@@ -2,7 +2,7 @@ package dev.pintiv.feedback.net
 
 /**
  * The bounds on `GET /v1/sdk/config` requests, as the web SDK's and iOS's: none within [MIN_GAP_MILLIS] of the
- * last (or the config's `cacheSeconds`, when that's shorter), and at most [MAX_PER_HOUR] in any hour (half the API's
+ * last (whatever the config's `cacheSeconds`), and at most [MAX_PER_HOUR] in any hour (half the API's
  * per-install limit, 120 an hour). With no config in use yet, a request is always allowed (the first open waits for
  * it); it still counts. Kept by `PintivNetwork` across project and host switches, so a switch never resets them.
  *
@@ -18,15 +18,15 @@ internal class ConfigBounds {
     private var skipGap = false
 
     /**
-     * Whether a request may go out at [now], with [config] in use (null: none yet). Drops the times older than an
-     * hour first, and any from the future (a clock that went back can't block requests for an hour).
+     * Whether a request may go out at [now], with [config] in use (null: none yet). [skipGapNow]: this request may
+     * go out within the minimum gap (the change signal said the config changed), still within the hourly cap. Drops the
+     * times older than an hour first, and any from the future (a clock that went back can't block requests for an hour).
      */
-    fun mayStart(now: Long, config: SdkConfig?): Boolean = synchronized(lock) {
+    fun mayStart(now: Long, config: SdkConfig?, skipGapNow: Boolean = false): Boolean = synchronized(lock) {
         trim(now)
         if (config == null) return true
-        val gap = minOf(MIN_GAP_MILLIS, config.cacheSeconds.coerceAtLeast(0) * 1000L)
         val last = times.lastOrNull()
-        if (last != null && now - last < gap && !skipGap) return false
+        if (last != null && now - last < MIN_GAP_MILLIS && !skipGap && !skipGapNow) return false
         times.size < MAX_PER_HOUR
     }
 
@@ -59,7 +59,7 @@ internal class ConfigBounds {
     }
 
     companion object {
-        /** No request within this long of the last (or `cacheSeconds`, when shorter). */
+        /** No request within this long of the last, whatever the config's `cacheSeconds`. */
         const val MIN_GAP_MILLIS: Long = 5_000
 
         /** At most this many requests in any hour. */

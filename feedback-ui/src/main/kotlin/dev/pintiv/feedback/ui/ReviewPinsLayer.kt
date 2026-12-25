@@ -47,7 +47,11 @@ internal class ReviewPinsLayer(
     private var ask: ReviewAskCard? = null
 
     /** `buildReviewAskShown` went out for this pin mode's tip (it counts when the tip first shows, not when it's made). */
-    private var askCounted = false
+    /** The ask was counted (a rebuilt overlay's layer carries it over, so it's counted once a pin mode). */
+    var askCounted = false
+
+    /** A review pin's thread is open: a fresh config waits for it to close. */
+    val isBusy: Boolean get() = thread != null
     private var active = true
     private var visible = true
 
@@ -72,6 +76,13 @@ internal class ReviewPinsLayer(
         if (!active) return
         showAskIfNeeded()
         val screen = setup.screenKey ?: return
+        // A rebuild for a fresh config: the old layer's team pins, at once in the new colors (no fetch).
+        adopted?.let { carried ->
+            adopted = null
+            loaded = true
+            showPins(carried)
+            return
+        }
         try {
             setup.client.pins(screen) { answer -> safely("review pins answer") { if (active) onPins(answer) } }
         } catch (t: Throwable) {
@@ -79,9 +90,24 @@ internal class ReviewPinsLayer(
         }
     }
 
+    /** The old layer's team pins, carried over by a rebuilt overlay (a fresh config). */
+    private var adopted: List<ReviewPin>? = null
+
+    /** Whether the team pins came: an answer showed them. */
+    private var loaded = false
+
+    /** A rebuilt overlay takes the old layer's team pins (when it had them), before [start] runs (it's posted). */
+    fun adopt(old: ReviewPinsLayer) {
+        if (!old.loaded || !old.active) return
+        adopted = old.pins
+    }
+
     private fun onPins(answer: PinsAnswer<List<ReviewPin>>) {
         when (answer) {
-            is PinsAnswer.Ok -> showPins(answer.value)
+            is PinsAnswer.Ok -> {
+                loaded = true
+                showPins(answer.value)
+            }
             // Nothing is shown about it: pin mode goes on without them.
             is PinsAnswer.Failed -> UiLog.d("review pins: ${answer.failure}")
         }

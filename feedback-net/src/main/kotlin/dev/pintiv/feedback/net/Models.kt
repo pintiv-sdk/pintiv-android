@@ -219,6 +219,16 @@ public class SdkConfig internal constructor(
      * is (absent, or not valid).
      */
     public val fixAsk: SdkFixAsk? = null,
+    /**
+     * `configVersion`: the app's config version (`"<digits>.<digits>"`), moved by every save that changes this config.
+     * Opaque: compared for equality only, and sent as `since` to the change signal. Null when absent or not valid.
+     */
+    public val configVersion: String? = null,
+    /**
+     * `configChanges.enabled`: whether the SDK may wait on the change signal (`GET /v1/sdk/config/changes`). True only
+     * when `configChanges` is an object whose `enabled` is JSON `true`; false when absent (an older server).
+     */
+    public val configChangesEnabled: Boolean = false,
 )
 
 /** The API's `BrandingTheme` values (`GET /v1/sdk/config`'s `branding.theme`). */

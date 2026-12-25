@@ -133,6 +133,12 @@ internal class Session(activity: Activity) {
 
     /** The flow ends with an upvote instead of a send ("Upvoted. Thanks!"). */
     var upvotedInstead: Boolean = false
+
+    /** "Sounds like…"'s Upvote instead, and the comment it holds for Undo; made at the first Upvote. */
+    var upvoteInstead: UpvoteInstead? = null
+
+    /** Another person was identified (or nobody any more) while this flow was open: its comment is never kept. */
+    var personChanged: Boolean = false
     /** How feedback was opened: `open`, `point_out`, `pin_here` or `placement`. */
     var entry: OpenEntry = OpenEntry.OPEN
 
@@ -154,7 +160,7 @@ internal class Session(activity: Activity) {
     /** Whether the comment was empty at its last change (the screen's taps move the pin while it is). */
     var commentWasBlank: Boolean = true
 
-    /** The drawing tools were opened from the dock's Draw chip (with a pin down); Next goes back to the dock. */
+    /** The drawing tools were opened from the comment field's Draw (with a pin down); Done goes back to the field. */
     var drawingFromDock: Boolean = false
 
     /** The person removed the screenshot (`commentSent`'s `screenshot`: removed, not none). */
@@ -162,6 +168,21 @@ internal class Session(activity: Activity) {
 
     /** Hides the Sent toast when its time is up. */
     var toastHide: Runnable? = null
+
+    /**
+     * The comment sheet was closed with × or its grabber: the pin lifted and waits to drop again,
+     * with the draft kept; how, for `pinRedropped`. Null otherwise (cleared when pin mode moves on from placing).
+     */
+    var redrop: RedropVia? = null
+
+    /**
+     * "Discard your comment?" asks now: the comment sheet was swiped down (or Back) with something in the comment. The
+     * sheet and the keyboard are down, the pin stays where it was, and nothing else responds until it's answered.
+     */
+    var discardPrompt: Boolean = false
+
+    /** The next show is a fresh config's rebuild with the keyboard down: the comment field doesn't take focus. */
+    var rebuildKeepsKeyboardDown: Boolean = false
 
     /** The comment sheet is lowered to a bar so the pin can move. */
     var lowered: Boolean = false
@@ -174,6 +195,12 @@ internal class Session(activity: Activity) {
      * the layout the frozen screenshot shows. Dropped with the session.
      */
     var anchors: dev.pintiv.feedback.core.AnchorSnapshot? = null
+
+    /** On a dialog or bottom sheet with no name of its own: the screen's key under it (see `FeedbackFlow.open`). */
+    var sharedScreen: String? = null
+
+    /** Which frozen screen pin mode shows: 0 when it opened, one more each time it froze again after a scroll. */
+    var frame: Int = 0
 
     /** pinHere's spread has run (it runs once, when the frozen screen first shows). */
     var spreadDone: Boolean = false

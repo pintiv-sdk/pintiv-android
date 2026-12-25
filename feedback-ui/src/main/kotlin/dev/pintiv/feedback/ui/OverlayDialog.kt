@@ -23,6 +23,9 @@ internal class OverlayDialog(
 ) : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
     private val hostAppearance = HostBars.read(activity)
 
+    /** The app hid its status bar itself: the overlay's window asks for it hidden too, before it first shows. */
+    private val hostHidesBar = HostBars.statusBarHidden(activity)
+
     init {
         setCancelable(false) // back is handled in onBackPressed: it cancels the flow, with its event
         setCanceledOnTouchOutside(false)
@@ -38,7 +41,7 @@ internal class OverlayDialog(
 
     private fun configureWindow() {
         val w = window ?: return
-        OverlayWindow.configure(w, hostAppearance)
+        OverlayWindow.configure(w, hostAppearance, hostHidesBar)
     }
 
     @Deprecated("Dialog back handling")
@@ -50,6 +53,27 @@ internal class OverlayDialog(
 
 /** The host's status and navigation bar icon colors, copied to the overlay so the icons don't change. */
 internal object HostBars {
+    /**
+     * Whether the app hid its status bar itself (a full-screen player, a game): on API 30+ as its window's insets say,
+     * below that by its full-screen flags. False when it can't be read.
+     */
+    @Suppress("DEPRECATION")
+    fun statusBarHidden(activity: Activity): Boolean = try {
+        val w = activity.window
+        if (Build.VERSION.SDK_INT >= 30) {
+            w?.peekDecorView()?.rootWindowInsets?.isVisible(android.view.WindowInsets.Type.statusBars()) == false
+        } else {
+            w != null && hiddenByFlags(w.attributes?.flags ?: 0, w.peekDecorView()?.systemUiVisibility ?: 0)
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Below API 30: the window's FLAG_FULLSCREEN or the decor's SYSTEM_UI_FLAG_FULLSCREEN hides the status bar. */
+    @Suppress("DEPRECATION")
+    fun hiddenByFlags(windowFlags: Int, systemUiVisibility: Int): Boolean =
+        (windowFlags and WindowManager.LayoutParams.FLAG_FULLSCREEN) != 0 || (systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN) != 0
+
     @Suppress("DEPRECATION")
     fun read(activity: Activity): Int = try {
         val w = activity.window
@@ -78,7 +102,7 @@ internal object HostBars {
 /** The overlay windows' setup (feedback mode's and the chooser's): full screen, under the bars, excluded from capture. */
 internal object OverlayWindow {
     @Suppress("DEPRECATION")
-    fun configure(w: android.view.Window, hostAppearance: Int) {
+    fun configure(w: android.view.Window, hostAppearance: Int, hostHidesStatusBar: Boolean = false) {
         try {
             w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -111,6 +135,18 @@ internal object OverlayWindow {
                     View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             }
             HostBars.apply(w, hostAppearance)
+            // The app's own hidden status bar stays hidden from the first frame (never shown, then hidden again).
+            if (hostHidesStatusBar) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    w.insetsController?.let { c ->
+                        c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        c.hide(android.view.WindowInsets.Type.statusBars())
+                    }
+                } else {
+                    w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                    decor.systemUiVisibility = decor.systemUiVisibility or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                }
+            }
         } catch (t: Throwable) {
             UiLog.w("overlay window setup failed: ${t.javaClass.simpleName}")
         }

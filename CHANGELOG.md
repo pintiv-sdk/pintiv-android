@@ -3,6 +3,227 @@
 All notable changes to the pintiv Android SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.6.0] - 2026-12-25
+
+Added:
+
+- Nudge the pin: while the comment is written, the dropped pin can be held and dragged; the keyboard and the text
+  stay, a dashed outline follows the element under the pin, and letting go keeps the new spot. TalkBack's "Move pin"
+  steps it through the nearest elements. New event: `pinNudged`.
+- Continue your comment: × (or Back once the sheet is down, another screen coming to the front, the activity finishing) keeps an unsent
+  comment for 24 hours, and a comment open when the app goes to the background is written to the device, so it
+  survives the app being ended (`no_backup/pintiv/draft`: app-private, never backed up, the masked screenshot only
+  with the person's hidden areas painted in, written and read off the main thread, read only once pin mode opens).
+  The next time pin mode opens, "Continue your comment?" offers it back (Continue, or "Go to <screen> to continue"
+  on another screen) or Discards it. A project or host switch, `reset()` or identifying someone else drops it; it
+  is offered only to the person who wrote it. × no longer asks "Discard this feedback?" (`feedbackDiscardAsked` and
+  `feedbackDiscarded` are no longer sent). New events: `draftOffered`, `draftDiscarded` (`draftRestored` now also
+  means Continue).
+- "Sounds like…": similar feedback is asked for from 3 words (was 12 characters), still after a pause, and shows in
+  a band on top of the comment sheet: "Sounds like", the item's first line, "▲ n · Upvote". Upvote now adds the
+  vote instead of sending the comment ("Upvoted instead. Your text wasn't sent.", with Undo for 5 seconds; the
+  item's pin shows a halo meanwhile); Undo takes the upvote back and brings the comment back. New events:
+  `upvotedInstead`, `upvotedInsteadUndone`.
+- `Pintiv.holdsPrompts` (true or false, false by default, never kept between launches): while it's true, pintiv
+  shows nothing on its own ("Is this fixed for you?", the tip pointing at the app's feedback button, the screenshot
+  feedback prompt, the "saved feedback sent" pill). What the person opens still opens, the floating button stays,
+  sending and usage counts go on, and nothing is deleted. Set back to false, a held "Is this fixed for you?" shows a
+  second later. A card already open stays open when a hold starts.
+- `PintivBuild` in `Pintiv.configure(…, build = PintivBuild.TESTING)`: marks a testing build (an internal, closed
+  or open testing track, which Google Play doesn't tell the app) on every server, production included, so its
+  feedback shows as Play testing and the SDK treats it as a tester build. `PintivBuild.AUTOMATIC` (the default) keeps
+  0.5.0's behavior; a debuggable app still reports `debug`. Apps built against 0.5.0 keep linking.
+- For pintiv's own cross-platform packages (React Native, Flutter, Capacitor, Kotlin Multiplatform), never for apps
+  (`@PintivWrapperApi`, not public API): `setWrapperOwnsShake` (the wrapper's development build owns the shake),
+  `setAnchorIdentifierProvider` (a pin's anchor from a view's wrapper ID, such as React Native's `testID`), and the
+  content hook (`PintivContentHook`, `PintivContentProvider` and its answer types), through which a wrapper's view
+  answers for its own masks and pin anchors.
+
+Changed:
+
+- A dialog or bottom sheet in its own window (a `Dialog`, `BottomSheetDialog`, `DialogFragment`, Compose `Dialog` or
+  `ModalBottomSheet`, React Native `Modal`) is a screen of its own in pin mode: it shows only its own pins, never the
+  screen's under it or another sheet's, and its "above" and "below" markers and "n of N" count only those. Pins on it
+  are anchored to its own views (they were anchored to the screen under it). Without a name its key is the screen's
+  name and `/Dialog<…>` with the first identifier in its content (a resource ID, a test tag, a `testID`), the same on
+  every launch and build; `setScreen` while it's on show names it (and, as before, the screen). Feedback left on a
+  sheet (and Similar feedback there) goes under the sheet's key. Pins kept under the screen's name before show on such
+  a sheet only where their view is found on it by its identifier, and not on the screen under it as well. "Continue your comment?" and "Is this fixed for you?" name such a sheet
+  "a sheet on <screen>" ("Go to a sheet on Home to continue").
+- An opened pin's thread is complete and steady from its first frame: its age and its reactions show at once (from
+  the pins list), and a comment longer than the list's preview shows its whole words and an ellipsis until the full
+  text takes its place, line for line. The add-reaction button keeps its room, so the text never re-wraps when
+  reactions come in; a thread's image fades in its fixed-size slot.
+- The upvote box reads in every state, theme and accent (its chevron and count at 4.5:1 or better): upvoted on a dark
+  card, white on the accent (the accent darkened only as far as white needs).
+- Your own thread shows "Y" in its header and beside "You", as your pins do, and so does a pin you just sent.
+- A button filled with the accent (Edit's Save, Reply's and the comment sheet's Send) gets a 1.5 dp edge when the accent
+  barely shows on the card behind it: dark ink on a white or very light accent, white on a very dark one in dark mode.
+- The thread card's shadow follows its rounded corners on every side.
+- "Is this fixed for you?" waits, with no code, while the app shows one of its dialogs or bottom sheets (Views, Compose
+  or React Native) or the keyboard is up, and while Google Play's billing activity is on top. Once nothing holds it, it
+  waits one more second, so it doesn't open between two screens. An ask that never showed isn't reported as shown and
+  comes back in a later session; one that couldn't open (its window gone) stays held instead of being used up. The
+  tour's tip waits for the app's dialogs and sheets too.
+- Pin mode has no Done bar after a send: × top left leaves pin mode, and a tap anywhere comments again.
+- While a comment is written, other people's pins stay in sight on the frozen screen (they take no taps then; the
+  stepper waits). Your own pins show "Y" instead of pintiv's mark.
+- The comment sheet swiped down (or Back) with text typed, an image or a drawing asks "Discard your comment?" first,
+  quoting the comment: the sheet and the keyboard go down and the pin stays until it's answered. Keep it lifts the pin
+  with the comment kept ("Your comment is kept. Tap where to pin it."); Discard drops the pin and the comment, and pin
+  mode is as it opens. With nothing in it, there's no question. The sheet's × still keeps the comment without asking.
+  New events `discardPromptShown` and `discardPromptAnswered` (its answer, `keep` or `discard`, in pintiv's usage counts
+  only); `commentSheetClosed`'s `via` is `swipe_down` for Back too, counted once the question is answered.
+- × and the filter button stay live in pin mode, also while a comment is written: Filters opens over the waiting pin,
+  and the pin, its sheet and its text are there again when it closes (Apply shows the other pins again). Opened while
+  typing, the keyboard goes down, Filters takes its whole height and the keyboard comes back when it closes. Back
+  closes Filters first. × while the pin waits to drop again never asks: the comment is kept for "Continue your
+  comment?".
+- The pins' filters: both types picked is the same as none, as on the web (no badge, no `type` in
+  `pinsFiltersApplied`); an app version the web wouldn't take (over 64 characters, or with a comma) is never a filter.
+  Opening the filters sends `pinsFiltersOpened`.
+- The thread's title is always "Feedback", with the status beside it, whatever the feedback's type.
+- The add-reaction button is the outlined smiley in a small gray pill (never a colored emoji). On a comment or reply
+  with no reactions it sits at the right of the text's first line; once there are some, it follows the chips under
+  the text, which line up with the text's left edge.
+- `pinUpvoted` and `pinUnupvoted` say where the upvote came from: `from` `box`, the thread's upvote box.
+- The "Go to the screen" hint reads "1. Navigate to the screen you want / 2. Then tap this icon to drop feedback",
+  and the scroll hint "1. Scroll or go to the screen you want / 2. Then tap this icon to drop feedback".
+- Against a server that sends no name for a pin, the fallback author names read "App user" and "Another app user"
+  (were "A tester" and "Another tester").
+- The drawing tools open from the comment field's Draw; pin mode no longer has its own pencil. The bar shows the color
+  button first (where × was), then arrow, box, pen, highlight, hide and undo, with Done beside it. Done (or Back)
+  closes the tools and goes back to the comment with the keyboard; the drawing stays.
+- The color button shows the color in use and opens a color menu: red, orange, yellow, green, blue, black, white, and
+  "Custom color…", which opens pintiv's own color picker. The last color stays picked while the app runs (never saved
+  to disk). The color button is off with Hide, which is always black. Marks are drawn in their real color on the
+  phone; the server still keeps only red, yellow, blue and white, so each mark goes as the nearest of those.
+- Your own feedback's ⋮ menu starts with Edit while the team hasn't replied or set a status: your text becomes the
+  field, the cursor at its end and the keyboard up, with Cancel and Save. If the team acted meanwhile, Save keeps the
+  text and says "The team has replied, so this can't be edited now." Saving sends `commentEdited` (no properties,
+  never the text).
+- Archive shows in the ⋮ menu only when the project's My feedback is on (with it off, nothing could be restored).
+- Deleting your reply after the team has acted says "The team has replied, so this can't be changed now." under it,
+  and that reply's ⋮ goes; the ⋮ also goes once the server says the reply can no longer be changed.
+- In pin mode, a drag scrolls the app under it, pin mode staying on, instead of leaving pin mode for "Go to the
+  screen". Whatever scrolls under the finger scrolls as it would without pintiv: lists, pages, horizontal carousels,
+  nested scrolling, Views and Compose. A drag is a finger that moves past the touch slop: a tap still drops a pin, and
+  a drag never does. The tint stays, × and the pins' controls stay, and the pins move with what they point at, frame
+  by frame; a pin that leaves the screen joins "↑ n above" or "↓ n below", which count live. The hint hides from the
+  touch until the scroll has settled (after any fling); then the screen freezes again where it is, with a new masked
+  screenshot, so the next pin and its screenshot are of what shows now. While a pin waits for its comment (its sheet
+  open), a drag doesn't scroll. With drawings or hidden areas on the frozen screen, a drag doesn't scroll either.
+  TalkBack's scroll forward and back scroll the app the same way, in place of the "Scroll the app first" action.
+- The status bar stays as the app has it in feedback mode, from the moment it opens until it closes: visible (it
+  no longer hides on Android 11 and later), or hidden when the app hid it itself (a full-screen player, a game). The
+  app behind never lays out again when feedback opens, scrolls or closes, and × and the filter button sit below the
+  bar, in the same place at rest, while the app scrolls, after it and with a pin waiting. The bar's icons keep the
+  app's light or dark look.
+- At rest, the stepper shows the topmost pin on screen ("1 of 5"), and "–" only when no pin is on screen; ‹ and ›
+  step on from it.
+- The stepper counts the pins in screen order, top to bottom. ‹ and › scroll the app so that pin sits near the
+  middle of the screen (or as near as the content lets it), smoothly, or at once with Remove animations on, then
+  open its thread. "↑ n above" and "↓ n below" do the same for the nearest pin that way.
+- A comment still held behind "Sent" (its Undo) goes at once when the app scrolls.
+- A pin with no view of its own (placed by its x and y) follows the view under it, and once that view goes (a list
+  reused its row), the scrolling view it's in: scrolled away and back, it comes back with its content. Off-screen pins
+  count in the order of the content (their list row) for the stepper and the edge markers.
+- When the screen can't be frozen again after a scroll (a screen marked secure: pintiv never captures it), the last
+  screenshot shows again with its pins where they were on it.
+- The live view tree is read once per frame of the app while it scrolls (about 1 ms on a list of 30 rows on an
+  emulator); a tree whose read takes over 4 ms is read every second to fourth frame instead.
+- `PintivEvent.PIN_MODE_LEFT_TO_SCROLL` (`pinModeLeftToScroll`) is removed with the drag that left pin mode.
+  `PintivEvent.PIN_MODE_SCROLLED` (`pinModeScrolled`) counts each scroll of the person's in pin mode once it has
+  settled, with `PintivEventProperties.axis`: `x` (across) or `y` (up and down). The stepper's and the edge markers'
+  own scrolls aren't counted.
+
+- A change made in pintiv's dashboard shows in the app at once, with nothing opened. While the app is in the
+  foreground, pintiv waits on the server's change signal (one request at a time, on its own background thread,
+  cancelled when the app goes to the background) and fetches the settings again when they change; the settings are
+  also asked for when the floating button first shows in a launch and on every return to the foreground, whatever
+  their age, with `If-None-Match` (a `304` keeps the copy). When the theme or accent colors, "Powered by pintiv",
+  statuses, the tour or features change, the floating button, its tip, "Go to the screen"'s pin and an open
+  feedback overlay (pin mode, its pins, the comment sheet) take it now, colors in a 0.2 s crossfade (none with the
+  phone's animations off); the chooser and My feedback take it when they next open. An open overlay is rebuilt in
+  the new colors, and closes when feedback or pins are turned off, only when nothing would be lost (nobody writing,
+  no thread, menu, filters or question open): otherwise it waits. A tip the settings turn off goes at once. The floating button starts in the theme kept from the last launch
+  (`shared_prefs/pintiv_branding.xml`: the Branding and a SHA-256 of the project key and server, deleted by every
+  `reset()`), and the kept theme is always the newest answer's. The debug API adds `PintivDebug.floatingButtonColor` and `PintivDebug.isFreshConfigWaiting`.
+
+- The comment box is a rounded sheet, as designed: the field on top, then Screenshot, Images (with its count), Draw
+  and Updates as round buttons under it, with × and Send on the right. Send is dimmed until there's text. Added
+  images show as thumbnails between the field and the buttons, each with its own remove ×. The sheet reaches the
+  screen's bottom edge behind the keyboard, light or dark, so the app never shows between them; on short screens the
+  thumbnails give way first, and the field and the buttons always stay. × (or the grabber) closes the sheet and keeps
+  pin mode on: the comment is kept, the pill reads "Your comment is kept. Tap where to pin it.", and the next tap
+  drops the pin and reopens the sheet with it. The type chip (⋯) is gone from the sheet. New events:
+  `commentSheetClosed` (`via` `close_button` or `swipe_down`, at the tap) and `pinRedropped` (the same `via`).
+
+- The floating pintiv button (and the pin while you choose a screen) has a 2 dp ring and its mark in the pin's edge
+  color, in every color: white on a dark or strong color, dark ink on a light one. It restyles at once when a new
+  config changes the color. The tour's outline around an element and the magnifier's ring get a thin line in the edge
+  color beside the accent, and the others' pins turn the rule around on a light color (a dark disc with the color as
+  its ring and number).
+
+- A capture takes up to about 35 ms longer from call to masked image (two screen frames, less on faster screens): it
+  checks the masks again two frames later before keeping the copy. The main thread walks the view tree once more,
+  and three more times for each try while the screen keeps moving.
+- Screenshot privacy with a wrapper SDK's view (a content provider: `pintiv_flutter`'s Flutter view, the Capacitor
+  plugin's web view): its password and one-time-code fields are masked at every level from its answer, and the view is
+  covered whole at every level, "Hide nothing" included, when it gives no complete, settled answer in time. A view
+  with no provider is masked by the SDK's own rules, so at "Hide nothing" nothing in it is covered.
+
+Fixed:
+
+- A wrapper SDK's view that got its content provider while a capture waited for another view's answer (an activity
+  just recreated, a Flutter view registered late) was captured by the SDK's own rules, so at "Hide nothing" nothing in
+  it was masked. It is now covered whole at every level, as a view that doesn't answer in time.
+- A dashboard color saved while the app scrolls under pin mode (a drag or fling, the stepper's or an edge marker's
+  scroll) waits until the screen has frozen again, so the scroll is never cut off and pin mode never shows the screen
+  from before it. Pin mode rebuilt in new colors keeps its pins (yours with "Y") on screen at once, instead of
+  showing none until they're fetched again. The new colors stay readable where the accent is text or a line: the
+  custom color picker's Cancel, the color menu's selected swatch, the selected drawing tool on a dark accent, and the
+  thread's Edit field outline. Your pins' "Y" and ring follow the pin visibility rule for their own disc's color.
+  "Go to the screen"'s pin keeps a color that came while it showed when it's moved. The debug API adds
+  `PintivDebug.isPinModeScrolling`.
+
+- Picking 👍 on someone's feedback in a pin's thread no longer upvotes it. 👍 is now a reaction like any other on
+  the feedback too: it shows as a chip with its own count (👍 reactions given on the web or by the team too), counts
+  toward the comment's 20 emoji, and is reported as `reactionAdded` / `reactionRemoved`. The upvote is its own box at
+  the right of the comment (an up chevron over the count, yours outlined), as on iOS and the web: only the box
+  upvotes, reported as `pinUpvoted` / `pinUnupvoted`, and its count is apart from the 👍 count.
+
+- A screenshot taken while a list was still scrolling could show the edge of private content beside its mask. A
+  capture is now kept only when the masks held still while it was taken. While the screen keeps moving, it tries
+  again for about a second, then sends the feedback without a screenshot. A list that moved a few pixels during a
+  capture no longer makes it give up at once, and Compose list items that aren't on screen no longer count.
+
+- Pins no longer disappear when the brand color is white or very light. A pin color with under 3:1 contrast with
+  white (WCAG 2.2's non-text contrast) now draws in dark ink `#040838` everything that was white on a pin: the dropped
+  pin's border and the hole in it, the ring and number or initials on numbered, avatar and sample pins, your pins'
+  mark and ring, and the above and below markers. Other colors keep white. The pin's color and its edge are then
+  always opposites, so one of them stands out on any screen.
+- App Review no longer turns feedback off for the rest of a launch when a window it watched for taps went away while
+  it stopped watching (a race with the garbage collector). Each watch comes off on its own, and a failure while App
+  Review cleans up stays in App Review: App Review stays off for the launch, feedback stays on.
+- On Android 7 to 10, a screenshot taken with the keyboard up says so (`meta.capture.keyboardVisible`): it was always
+  false below Android 11.
+- `shakeOpened` is counted once each time a shake opens feedback, also when the open waited for the project's settings,
+  and never when nothing opened.
+
+Upgrade notes:
+
+- `PintivEvent` has 12 new values: `PIN_MODE_SCROLLED`, `PINS_FILTERS_OPENED`, `COMMENT_SHEET_CLOSED`, `PIN_REDROPPED`,
+  `DISCARD_PROMPT_SHOWN`, `DISCARD_PROMPT_ANSWERED`, `COMMENT_EDITED`, `PIN_NUDGED`, `DRAFT_OFFERED`, `DRAFT_DISCARDED`,
+  `UPVOTED_INSTEAD` and `UPVOTED_INSTEAD_UNDONE`; `PintivEventProperties` has one new property, `axis`.
+  `PIN_MODE_LEFT_TO_SCROLL` is removed (a drag scrolls the app in pin mode now). A `when` over `PintivEvent` with no
+  `else` branch needs a branch for each new value and none for the removed one.
+- `feedbackDiscardAsked` and `feedbackDiscarded` are no longer sent (× keeps the comment instead of asking).
+- A dialog or bottom sheet is a screen of its own for pins and feedback: name one with `setScreen` while it's on show
+  if two sheets share their content (see "Dialogs and bottom sheets" in the install guide).
+- `PintivNetwork.setContactEmail` is `@Deprecated` (its docs already said so): the server ignores a contact email.
+  This version still sends it. Give an identity token with an `email` claim, or use sign-in for updates, instead.
+
 ## [0.5.0] - 2026-12-21
 
 App Review in tester builds, Where users may get stuck (counts only), Sample feedback with a sandbox key, "Is this

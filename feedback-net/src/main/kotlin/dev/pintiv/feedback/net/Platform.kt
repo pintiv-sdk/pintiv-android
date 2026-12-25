@@ -100,6 +100,21 @@ internal class SerialLane(private val name: String) : Scheduler {
  * after 15 seconds idle. Its work is bounded by design: one config fetch, one draft's submission and one sign-in call
  * at a time.
  */
+/**
+ * The change signal's cancels: each on a short-lived daemon thread of its own, so a background or a reset disconnects
+ * the held request at once, never waiting behind [NetExecutor]'s requests, and never on the main thread. A cancel only
+ * closes a socket. Never throws.
+ */
+internal object CancelThreads {
+    fun run(task: Runnable) {
+        try {
+            Thread(guarded(task), "pintiv-config-changes-cancel").apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
+            NetLog.d("config changes: cancel not started")
+        }
+    }
+}
+
 internal object NetExecutor : Scheduler {
     private val count = AtomicInteger()
 
@@ -166,6 +181,47 @@ internal object UsageExecutor : Scheduler {
         } catch (_: Throwable) {
             NetLog.d("usage executor refused a task")
         }
+    }
+}
+
+/**
+ * The change signal's own lane: one background thread, created on first use (never at configure) and gone after 15
+ * seconds idle, so its held request (up to a minute) never takes one of [NetExecutor]'s threads. Its timers can be
+ * cancelled (and are removed from the queue then), so a cancelled wait never keeps the thread alive.
+ */
+internal object ConfigChangesExecutor : WatcherLane {
+    private val executor by lazy {
+        ScheduledThreadPoolExecutor(1, ThreadFactory { r ->
+            Thread({
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                } catch (_: Throwable) {
+                }
+                r.run()
+            }, "pintiv-config-changes").apply { isDaemon = true }
+        }).apply {
+            setKeepAliveTime(15, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
+        }
+    }
+
+    override fun execute(task: Runnable) {
+        schedule(0, task)
+    }
+
+    override fun schedule(delayMillis: Long, task: Runnable): () -> Unit = try {
+        val f = executor.schedule(guarded(task), delayMillis.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        ({
+            try {
+                f.cancel(false)
+            } catch (_: Throwable) {
+            }
+        })
+    } catch (_: Throwable) {
+        NetLog.d("config changes executor refused a task")
+        ({})
     }
 }
 

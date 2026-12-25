@@ -12,6 +12,8 @@ internal data class PinReply(
     val reactions: List<ReviewReactionUi> = emptyList(),
     /** Who wrote it, as the server shows it; null from a server without bylines. */
     val byline: Byline? = null,
+    /** On your own reply: whether it can still be changed, as the server says; null when it doesn't say. */
+    val editable: Boolean? = null,
 )
 
 /**
@@ -40,14 +42,19 @@ internal data class PinThread(
     val upvotes: Int,
     val upvoted: Boolean,
     val replies: List<PinReply>,
-    /** All five reactions on the feedback, in the API's order (👍 is the upvote). */
+    /** All five reactions on the feedback, in the API's order (👍 an ordinary one, apart from [upvotes]). */
     val reactions: List<PinReaction> = emptyList(),
     /** The comment's images' links (your own feedback only), at most 3. */
     val imageUrls: List<String> = emptyList(),
-    /** Every emoji given on the feedback, any emoji, in the order first given (👍 is the upvote). */
+    /** Every emoji given on the feedback, any emoji, in the order first given (👍 too, apart from [upvotes]). */
     val emojiReactions: List<ReviewReactionUi> = emptyList(),
     /** Who wrote the comment, as the server shows it; null from a server without bylines. */
     val byline: Byline? = null,
+    /**
+     * On your own feedback: whether its comment can still be edited, as the server says; null when it doesn't say
+     * (anyone else's, or an older server: [OwnActions.editable] then decides).
+     */
+    val editable: Boolean? = null,
 )
 
 /** A status the app's users may see (`config.statuses`), with its color parsed. */
@@ -68,8 +75,12 @@ internal data class PinsRequest(
     }
 }
 
-/** How a pins call ended. [FEATURE_OFF] (`403 feature_off`) quietly turns pins off; [NOT_FOUND] closes the thread. */
-internal enum class PinsFailure { FEATURE_OFF, NOT_FOUND, FAILED }
+/**
+ * How a pins call ended. [FEATURE_OFF] (`403 feature_off`) quietly turns pins off; [NOT_FOUND] closes the thread;
+ * [EDIT_CLOSED] (`409 edit_closed`): the team has replied or set a status since, so an edit or a reply's delete is
+ * refused for good.
+ */
+internal enum class PinsFailure { FEATURE_OFF, NOT_FOUND, EDIT_CLOSED, FAILED }
 
 internal sealed class PinsAnswer<out T> {
     data class Ok<out T>(val value: T) : PinsAnswer<T>()
@@ -98,7 +109,7 @@ internal interface PinsClient {
     /**
      * Adds ([on]) or takes back any one [emoji] (`PUT`/`DELETE .../reactions/{emoji}`) on the feedback [id] ([replyId]
      * null) or one of its replies; [from]: where it was picked. The answer's [ReactionsState.emoji] is the message's
-     * reactions now (on the feedback, with its upvotes).
+     * reactions now (on the feedback, with its upvotes, which a reaction never changes: 👍 included).
      */
     fun reactEmoji(id: String, replyId: String?, emoji: String, on: Boolean, from: String?, done: (PinsAnswer<ReactionsState>) -> Unit) =
         done(PinsAnswer.Failed(PinsFailure.FAILED))
@@ -114,6 +125,12 @@ internal interface PinsClient {
 
     /** Deletes your own feedback [id] for everyone (`DELETE /v1/sdk/feedback/{id}`). One attempt. */
     fun deleteFeedback(id: String, done: (PinsAnswer<Unit>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
+
+    /**
+     * Edits your own comment on feedback [id] (`PATCH /v1/sdk/feedback/{id}` with `{text}`): the answer is the comment
+     * as the server keeps it. [PinsFailure.EDIT_CLOSED] once the team has replied or set a status. One attempt.
+     */
+    fun editFeedback(id: String, text: String, done: (PinsAnswer<String>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))
 
     /** Deletes your own reply [replyId] on feedback [id] (`DELETE /v1/sdk/feedback/{id}/replies/{replyId}`). One attempt. */
     fun deleteReply(id: String, replyId: String, done: (PinsAnswer<Unit>) -> Unit) = done(PinsAnswer.Failed(PinsFailure.FAILED))

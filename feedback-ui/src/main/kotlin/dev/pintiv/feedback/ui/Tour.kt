@@ -219,6 +219,16 @@ internal object TourRules {
      * The where-to-find tip due now, if any: the anchored one with an anchor, else the unanchored one with the config's
      * text. Neither an anchor nor text: none.
      */
+    /**
+     * Whether a where-to-find [tip] on show goes when the config changes from [before] to [after]: feedback turned off
+     * ([remotelyOff]), the where-to-find tips off, or (the unanchored tip) its words removed or changed.
+     */
+    fun tipEndsWithConfig(tip: TourTip?, before: TourSettings, after: TourSettings, remotelyOff: Boolean): Boolean {
+        if (tip == null) return false
+        if (remotelyOff || !after.whereToFind) return true
+        return tip == TourTip.WHERE_TO_FIND_TEXT && after.whereToFindText != before.whereToFindText
+    }
+
     fun whereToFindTip(state: TourState, settings: TourSettings, hasAnchor: Boolean): TourTip? {
         if (!settings.whereToFind || state.visits < WHERE_TO_FIND_FROM_VISIT) return null
         if (hasAnchor) return if (TourTip.WHERE_TO_FIND in state.seen) null else TourTip.WHERE_TO_FIND
@@ -340,6 +350,9 @@ internal interface TourPresenter {
     /** Moves the anchored tip's spotlight (and its tip) to the anchor's bounds now. */
     fun retarget(spotlight: TourSpotlight)
     fun hide()
+
+    /** A fresh config's Branding: the tip on show takes its colors now. */
+    fun restyle() {}
 }
 
 /** A scheduled check, cancellable. */
@@ -366,6 +379,12 @@ internal interface TourEnvironment {
 
     /** The keyboard shows over the resumed activity. */
     fun keyboardShowing(): Boolean
+
+    /** The app holds pintiv's own prompts (`Pintiv.holdsPrompts`): no tip shows on its own. */
+    fun promptsHeld(): Boolean = false
+
+    /** The app shows a dialog or a bottom sheet over the resumed activity (a window of its own with the focus). */
+    fun appUiOver(): Boolean = false
 
     /** Whether the unanchored tip's fetch may run in this process (never in a unit-test process). */
     fun canFetchConfig(): Boolean
@@ -593,7 +612,8 @@ internal object Tour {
     /** The project's config turned feedback off (the remote off switch): no tips at all. */
     private val isRemotelyOff: Boolean get() = keptConfig?.enabled == false
 
-    private val shakeOn: Boolean get() = if (keptConfig == null) false else state?.shakeOn ?: false
+    /** Never while a wrapper's development build owns the shake (React Native's dev menu), where it doesn't open pintiv. */
+    private val shakeOn: Boolean get() = if (keptConfig == null || WrapperShake.ownedByHost) false else state?.shakeOn ?: false
 
     /** Feedback is opening with a config (or a fetch ended): its `tour` (or off switch) and shake are kept. */
     fun rememberConfig(): Unit = guard("tour config") {
@@ -607,6 +627,22 @@ internal object Tour {
                 is TourConfigReading.On -> s.copy(config = KeptTourConfig(scope, settings = reading.settings, fetchedAtMillis = wallNow()), shakeOn = reading.shakeOn)
             }
         }
+    }
+
+    /**
+     * A fetched config changed what shows: its `tour` (or off switch) is kept when it changed ([tourChanged]), and the
+     * tip on show takes its colors now; a tip the config no longer allows goes at the next check.
+     */
+    fun freshConfig(tourChanged: Boolean): Unit = guard("tour fresh config") {
+        if (tourChanged && state != null) {
+            val before = settings
+            rememberConfig()
+            // A tip on show that the config no longer allows (feedback off, the tip off, its words gone or changed)
+            // goes now; the next check decides what shows.
+            if (showingTip != null && TourRules.tipEndsWithConfig(showingTip, before, settings, isRemotelyOff)) hideWhereToFind()
+            evaluate()
+        }
+        if (showingTip != null) presenter?.restyle()
     }
 
     // ---- The unanchored tip's config before the first open ----
@@ -785,6 +821,8 @@ internal object Tour {
         val env = environment ?: return@guard
         if (showingTip != null || !foreground || !env.allowed() || isRemotelyOff) return@guard
         val tip = dueTip(s) ?: return@guard
+        // Held by the app: never polled (and no look counted); setting `holdsPrompts` back to false looks again.
+        if (env.promptsHeld()) return@guard
         var wait = 1_000L
         var early = false
         if (tip == TourTip.WHERE_TO_FIND_TEXT) {
@@ -794,7 +832,7 @@ internal object Tour {
                 early = true
             }
         }
-        if (!early && !env.pintivUiShowing() && !env.keyboardShowing() && show(tip, env)) return@guard
+        if (!early && !env.pintivUiShowing() && !env.keyboardShowing() && !env.appUiOver() && show(tip, env)) return@guard
         // Bounded: at most MAX_CHECKS_PER_ACTIVATION looks per foreground (10 minutes); the next foreground, anchor or
         // close of feedback starts again.
         checksThisActivation++

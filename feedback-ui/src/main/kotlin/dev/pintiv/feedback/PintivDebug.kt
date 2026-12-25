@@ -68,6 +68,21 @@ public object PintivDebug {
     @JvmStatic
     public val isFloatingButtonShowing: Boolean get() = onMain { dev.pintiv.feedback.ui.FloatingButton.isShowing } ?: false
 
+    /**
+     * The floating button's fill color now (opaque ARGB; mid-crossfade, the color it is fading to), or null when it isn't
+     * showing.
+     */
+    @JvmStatic
+    public val floatingButtonColor: Int? get() = onMain { dev.pintiv.feedback.ui.FloatingButton.fillColorForDebug }
+
+    /** A fresh config changed what shows and the open flow hasn't taken it yet (someone is writing, for example). */
+    @JvmStatic
+    public val isFreshConfigWaiting: Boolean get() = onMain { FeedbackFlow.freshConfigPending } ?: false
+
+    /** The app scrolls under pin mode now (a drag, a fling or pintiv's own scroll), until the screen has frozen again. */
+    @JvmStatic
+    public val isPinModeScrolling: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.isScrolling } ?: false
+
     /** A tap on the floating button (as the person's). False when it isn't showing. */
     @JvmStatic
     public fun tapFloatingButton(): Boolean = onMain { dev.pintiv.feedback.ui.FloatingButton.performClickForDebug() } ?: false
@@ -183,15 +198,31 @@ public object PintivDebug {
     @JvmStatic
     public val networkWatchers: List<String> get() = onMain { dev.pintiv.feedback.ui.Connectivity.watchers.sorted() } ?: emptyList()
 
-    /** Whether a closed draft is kept (and would be restored by the next open). */
+    /** Whether a closed draft is kept (and would be offered by the next open). */
     @JvmStatic
     public val hasKeptDraft: Boolean get() = onMain { FeedbackFlow.drafts.peek(FeedbackFlow.scope) != null } ?: false
+
+    /** "Continue your comment?"'s second line while the card shows in the open flow, else null. */
+    @JvmStatic
+    public val draftOfferText: String? get() = onMain { FeedbackFlow.session?.let { dev.pintiv.feedback.ui.DraftOffers.detailText(it) } }
+
+    /** Taps "Continue your comment?"'s Continue ([continueIt]) or Discard; false with no card. */
+    @JvmStatic
+    public fun tapDraftOffer(continueIt: Boolean): Boolean = onMain {
+        FeedbackFlow.session?.let { dev.pintiv.feedback.ui.DraftOffers.tapForDebug(it, continueIt) }
+    } ?: false
 
     /** The open draft's comment length, the person's mask count and whether it has a screenshot; null when closed. */
     @JvmStatic
     public val draftSummary: IntArray? get() = onMain {
         val d = FeedbackFlow.session?.draft ?: return@onMain null
         intArrayOf(d.comment.length, d.customerMasks.size, if (d.hasScreenshot) 1 else 0)
+    }
+
+    /** The draft's parts, as [text length, images attached, drawn marks, hidden areas], or null without a draft. */
+    public val draftParts: IntArray? get() = onMain {
+        val d = FeedbackFlow.session?.draft ?: return@onMain null
+        intArrayOf(d.comment.length, d.images.size, d.drawing.marks.size, d.drawing.hides.size)
     }
 
     /**
@@ -220,6 +251,30 @@ public object PintivDebug {
     @JvmStatic
     public val isDockShowing: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.dock?.isShown } ?: false
 
+    /** The comment sheet's bounds on screen (left, top, right, bottom; its background), or null when it doesn't show. */
+    @JvmStatic
+    public val commentSheetBoundsOnScreen: IntArray? get() = onMain {
+        FeedbackFlow.session?.dialog?.root?.dock?.takeIf { it.isShown && it.width > 0 }?.let { v ->
+            val loc = IntArray(2)
+            v.getLocationOnScreen(loc)
+            intArrayOf(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+        }
+    }
+
+    /** Whether the strip's round × steps aside under the comment sheet now (landscape, the keyboard up). */
+    @JvmStatic
+    public val isCancelUnderCommentSheet: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.isCancelUnderSheet } ?: false
+
+    /** Whether the comment sheet's buttons are above the keyboard now (null: the sheet doesn't show). */
+    @JvmStatic
+    public val commentSheetButtonsAboveKeyboard: Boolean? get() = onMain { FeedbackFlow.session?.dialog?.root?.sheetButtonsAboveKeyboard() }
+
+    /** The pill while the pin waits to drop again after the comment sheet's × or grabber, or null when it doesn't show. */
+    @JvmStatic
+    public val redropPillText: String? get() = onMain {
+        FeedbackFlow.session?.dialog?.root?.redropPillView?.takeIf { it.isShown }?.text?.toString()
+    }
+
     /** Whether the Updates popover ("Updates go to …") shows above the dock now. */
     @JvmStatic
     public val isUpdatesPopoverShowing: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.updatesPopover?.isShown } ?: false
@@ -231,10 +286,10 @@ public object PintivDebug {
         FeedbackFlow.session?.dialog?.root?.updatesPopover?.takeIf { it.isShown }?.let { "${it.title.text}\n${it.detail.text}" }
     }
 
-    /** The dock's Updates chip: its label and whether it's on ("Updates ✓:true"), or null when it doesn't show. */
+    /** The comment sheet's Updates button: its name and whether it's on ("Updates:true"), or null when it doesn't show. */
     @JvmStatic
     public val updatesChipState: String? get() = onMain {
-        FeedbackFlow.session?.dialog?.root?.dock?.updatesChip?.takeIf { it.isShown }?.let { "${it.text}:${it.isChecked}" }
+        FeedbackFlow.session?.dialog?.root?.dock?.updatesChip?.takeIf { it.isShown }?.let { "${it.contentDescription}:${it.isOn}" }
     }
 
     /** `meta.updates` the open draft would send now: true, false or null (absent). */
@@ -428,9 +483,12 @@ public object PintivDebug {
         onMain { dev.pintiv.feedback.ui.Triggers.onShake() }
     }
 
-    /** Whether a closed feedback overlay is still on screen, waiting for the app to settle before it goes. */
+    /**
+     * Whether a closed feedback overlay is still on screen. Always false now: feedback mode keeps the status bar as the
+     * app has it, so the overlay goes as soon as it closes (nothing to wait for).
+     */
     @JvmStatic
-    public val isOverlayExiting: Boolean get() = onMain { FeedbackFlow.exiting > 0 } ?: false
+    public val isOverlayExiting: Boolean get() = false
 
     /** Whether the pin's magnifier shows (while the pin is dragged). */
     @JvmStatic
@@ -664,9 +722,42 @@ public object PintivDebug {
     @JvmStatic
     public val isComposerLowered: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.isLowered } ?: false
 
-    /** Whether "Discard this feedback?" shows. */
+    /** Whether "Discard your comment?" shows on screen now (× no longer asks anything; see [isDiscardCommentAsking]). */
     @JvmStatic
     public val isDiscardAsking: Boolean get() = onMain { FeedbackFlow.session?.dialog?.root?.isDiscardAsking } ?: false
+
+    /**
+     * "Discard your comment?" while it shows (after the comment sheet is swiped down, or back, with something in it):
+     * its title, its quote (or "" with none), the quote's lines as laid out, and whether Keep it has TalkBack's focus.
+     * Null when it doesn't show.
+     */
+    @JvmStatic
+    public val discardCommentPrompt: List<String>? get() = onMain {
+        val root = FeedbackFlow.session?.dialog?.root ?: return@onMain null
+        val p = root.discardCommentPrompt ?: return@onMain null
+        listOf(
+            p.title.text.toString(), if (p.quote.visibility == android.view.View.VISIBLE) p.quote.text.toString() else "",
+            p.quote.lineCount.toString(), p.keep.isAccessibilityFocused.toString(),
+        )
+    }
+
+    /** Whether the comment sheet's own "Discard your comment?" (swiped down or back) asks now. */
+    @JvmStatic
+    public val isDiscardCommentAsking: Boolean get() = onMain { FeedbackFlow.session?.discardPrompt } ?: false
+
+    /** Answers the swiped-down sheet's "Discard your comment?": Keep it, or Discard. False when it isn't asking. */
+    @JvmStatic
+    public fun answerDiscardComment(keep: Boolean): Boolean = onMain {
+        val s = FeedbackFlow.session ?: return@onMain false
+        FeedbackFlow.answerDiscardCommentForDebug(s, keep)
+    } ?: false
+
+    /** The comment sheet swiped down by its grabber, as a drag far enough does. False when the sheet couldn't close. */
+    @JvmStatic
+    public fun swipeCommentSheetDown(): Boolean = onMain {
+        val s = FeedbackFlow.session ?: return@onMain false
+        FeedbackFlow.swipeDownForDebug(s)
+    } ?: false
 
     /** The pintiv pin's side ("left" or "right") while "Go to the screen" shows, else null. */
     @JvmStatic
@@ -789,8 +880,25 @@ public object PintivDebug {
 
     // --- Archive and Delete on your own feedback ---
     // Controls (controlCenterOnScreen): "pins.threadMore" (the thread's ⋮), "pins.threadReplyMore.<n>" (your nth reply's
-    // ⋮), "pins.menuArchive", "pins.menuDelete", "pins.deleteCancel", "pins.deleteConfirm", "pins.snackbarUndo"; My
-    // feedback's "myFeedbackArchived" (the "Archived (n) ›" row), "myFeedbackArchivedBack" and "myFeedbackRestore<n>".
+    // ⋮), "pins.menuEdit", "pins.menuArchive", "pins.menuDelete", "pins.deleteCancel", "pins.deleteConfirm",
+    // "pins.snackbarUndo"; the comment's editor: "pins.editField", "pins.editCancel", "pins.editSave"; My feedback's
+    // "myFeedbackArchived" (the "Archived (n) ›" row), "myFeedbackArchivedBack" and "myFeedbackRestore<n>".
+
+    /** Whether the open thread's comment is being edited (its editor shows). */
+    @JvmStatic
+    public val isPinThreadEditing: Boolean get() = onMain { pins?.threadIsEditing } ?: false
+
+    /** The text in the open thread's comment editor, or null without one. */
+    @JvmStatic
+    public val pinThreadEditText: String? get() = onMain { pins?.threadEditText }
+
+    /** The line under the open thread's comment editor, else null. */
+    @JvmStatic
+    public val pinThreadEditFailure: String? get() = onMain { pins?.threadEditFailureText }
+
+    /** Types [text] into the open thread's comment editor (replacing what's there); false when it isn't open. */
+    @JvmStatic
+    public fun typePinEdit(text: String): Boolean = onMain { pins?.typeEdit(text) } ?: false
 
     /** Whether the thread's ⋮ shows (your own feedback only). */
     @JvmStatic
@@ -868,6 +976,17 @@ public object PintivDebug {
 
     @JvmStatic
     public val isPinFiltersOpen: Boolean get() = onMain { pins?.isFiltersOpen } ?: false
+
+    /**
+     * The room Filters keeps under its content and the navigation bar's height (px), or null when Filters is closed:
+     * never a keyboard's room, also when Filters opened over a comment being typed.
+     */
+    @JvmStatic
+    public val pinFiltersBottomRoom: IntArray? get() = onMain {
+        val root = FeedbackFlow.session?.dialog?.root ?: return@onMain null
+        val room = pins?.filtersBottomRoom?.takeIf { it >= 0 } ?: return@onMain null
+        intArrayOf(room, root.safeBottomForDebug)
+    }
 
     /** The filter button's badge count. */
     @JvmStatic

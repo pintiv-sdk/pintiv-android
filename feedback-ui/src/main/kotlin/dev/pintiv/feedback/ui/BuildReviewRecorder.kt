@@ -168,6 +168,8 @@ internal class BuildReviewRecorder(
             return
         }
         stop()
+        // Stopping the last build's recording can turn App Review off for the launch (its cleanup failed): no new one.
+        if (!env.allowed()) return
         session = next
         env.observeTaps(true)
         scheduleTick()

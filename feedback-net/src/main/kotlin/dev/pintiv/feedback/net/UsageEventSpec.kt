@@ -110,6 +110,7 @@ internal object UsageEventSpec {
     private val PLAIN: List<String> = listOf(
         "shortcutUsed", "shakeOpened", "draftRestored",
         "chooserShown", "chooserCaptureChosen", "chooserIdeasChosen", "chooserLinkOpened", "chooserDismissed",
+        // pinModeLeftToScroll: older builds' (a drag left pin mode); a drag now scrolls the app (pinModeScrolled).
         "pickScreenShown", "pickScreenHintShown", "pinModeLeftToScroll",
         "pinPlaced", "areaSelected", "reviewOpened", "areaHidden", "screenshotRemoved", "pinMovedBeforeSend",
         "composerShown", "composerLowered", "composerRestored", "typeChosen", "sendTapped", "tryAgainTapped", "retried",
@@ -121,19 +122,19 @@ internal object UsageEventSpec {
         "similarUpvoted", "myFeedbackOpened", "myFeedbackItemOpened",
         "screenshotPromptShown", "screenshotPromptAccepted", "screenshotPromptDismissed", "poweredByTapped",
         "commentFieldOpened", "commentUndone", "imageRemoved", "imageLimitReached", "screenshotReviewed", "screenshotRemoveAsked",
-        // Your own feedback or reply deleted from its thread, as the web SDK sends it.
-        "commentDeleted",
+        // Your own feedback or reply deleted from its thread, and your own comment edited, as the web SDK sends them.
+        "commentDeleted", "commentEdited",
         // The API takes these too (sdk-web sends them); the Android SDK doesn't send them.
-        "commentEdited", "pinHovered", "pinsBrowseHidden", "pinOpenedFromBrowse",
+        "pinHovered", "pinsBrowseHidden", "pinOpenedFromBrowse",
         // The Updates popover (a person the app's identity covers update emails for), on every platform.
         "updatesPopoverShown",
-        // iOS's pin mode: the filters sheet opened. This SDK doesn't send it yet.
+        // Pin mode: the filters sheet opened from the filter button (iOS and this SDK).
         "pinsFiltersOpened",
         // Sample feedback in pin mode (a sandbox key only; on screen only).
         "sandboxSamplesShown", "sandboxSampleReplyShown",
-        // iOS's restored draft offered or thrown away, and its pin nudged into place; this SDK doesn't send them yet.
+        // A kept draft offered ("Continue your comment?") or discarded, and the pin nudged into place. This SDK sends them.
         "draftOffered", "draftDiscarded", "pinNudged",
-        // iOS's "upvote instead" of a similar report, and its undo; this SDK doesn't send them yet.
+        // "Sounds like…": the similar band's Upvote took the comment's place, and its Undo. This SDK sends them.
         "upvotedInstead", "upvotedInsteadUndone",
         // App Review (tester builds): a screen's masked image saved for this build; this SDK sends it.
         "buildReviewCaptureSaved",
@@ -169,12 +170,24 @@ internal object UsageEventSpec {
             mapOf("count" to count, "from" to oneOf(PIN_FILTER_SOURCES, required = false)) +
                 FILTER_NAMES.associateWith { Prop(Kind.BOOL, required = false) },
         )
-        // iOS's pin mode: the pin dropped again after the comment was swiped down; this SDK doesn't send it yet.
-        put("pinRedropped", mapOf("via" to oneOf(listOf("swipe_down"))))
+        // The pin dropped again after the comment was swiped down (iOS; Android's grabber) or closed with × (Android).
+        put("pinRedropped", mapOf("via" to oneOf(listOf("swipe_down", "close_button"))))
+        // The comment sheet's × or grabber, counted at the tap.
+        put(
+            "commentSheetClosed",
+            mapOf(
+                "via" to oneOf(listOf("close_button", "swipe_down")),
+                "kept" to Prop(Kind.BOOL, required = true), "pinModeOn" to Prop(Kind.BOOL, required = true),
+            ),
+        )
         put("drawToolUsed", mapOf("tool" to oneOf(DRAW_TOOLS)))
         // The web's pin mode tools (sdk-web sends them); this SDK doesn't.
         put("pinModeToolPicked", mapOf("tool" to oneOf(PIN_MODE_TOOLS)))
+        // The web's scroll under pin mode (sdk-web sends it); this SDK doesn't.
+        put("pinModeScrolled", mapOf("axis" to oneOf(listOf("x", "y"))))
         put("pinModeColorChanged", mapOf("kind" to oneOf(listOf("default", "custom"))))
+        // The app scrolled under pin mode, once per settled scroll of the person's: the way it mostly went.
+        put("pinModeScrolled", mapOf("axis" to oneOf(listOf("x", "y"))))
         // The web's pintiv button moved, once per drop (sdk-web sends it); this SDK doesn't.
         put("pintivButtonMoved", mapOf("side" to oneOf(listOf("left", "right")), "by" to oneOf(listOf("drag", "keyboard"))))
         put("similarShown", mapOf("count" to count))
@@ -203,7 +216,7 @@ internal object UsageEventSpec {
             )
         }
         put("emojiPickerOpened", mapOf("on" to oneOf(REACTION_ON)))
-        // The web sends where the upvote came from; this SDK sends no properties of its own.
+        // Where the upvote came from: this SDK sends `box` (the thread's upvote box), as iOS does.
         for (name in listOf("pinUpvoted", "pinUnupvoted")) put(name, mapOf("from" to oneOf(listOf("box", "picker", "similar"), required = false)))
         put("threadOpened", mapOf("from" to oneOf(listOf("pin_mode", "browse"))))
         // Your own feedback archived (the thread's ⋮ menu) or put back (the snackbar's Undo, My feedback).
@@ -231,6 +244,9 @@ internal object UsageEventSpec {
         put("clusterExpanded", mapOf("size" to count))
         put("screenshotTurnedOff", mapOf("from" to oneOf(listOf("preview"))))
         put("wholeScreenStarted", mapOf("from" to oneOf(listOf("pill", "voiceover"))))
+        // The comment sheet swiped down (Android: or Back) with something in it: "Discard your comment?" and its answer.
+        put("discardPromptShown", emptyMap())
+        put("discardPromptAnswered", mapOf("answer" to oneOf(listOf("keep", "discard"))))
         // "Is this fixed for you?": the ask shown, answered (the answer, never its text) or dismissed
         // (Not now, ✕, a tap outside or back).
         put("reporterAskShown", emptyMap())

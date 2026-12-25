@@ -24,8 +24,8 @@ internal class NetCore(
     private val appId: () -> String? = { null },
     private val retry: RetryPolicy = RetryPolicy(),
     private val pkce: Pkce = Pkce(),
-    /** What kind of build is calling ([SdkBuild.of]): sent as `X-Pintiv-Build` on every request. */
-    val build: SdkBuild = SdkBuild.STORE,
+    /** What kind of build is calling at first ([SdkBuild.of]): sent as `X-Pintiv-Build` on every request. */
+    build: SdkBuild = SdkBuild.STORE,
     /** The config requests' bounds: `PintivNetwork` shares one across cores, so a project or host switch keeps them. */
     private val configBounds: ConfigBounds = ConfigBounds(),
     /**
@@ -50,6 +50,23 @@ internal class NetCore(
     private val reviewScheduler: Scheduler = scheduler,
 ) {
     val api = ApiClient(baseUrl, build)
+
+    /**
+     * What kind of build is calling now (`X-Pintiv-Build`, and the tester checks): set again by `configure` with the
+     * same key and server when the app's `PintivBuild` changes, for every request from then on.
+     */
+    var build: SdkBuild
+        get() = api.build
+        set(value) {
+            if (api.build == value) return
+            api.build = value
+            // The config in use was answered for the old build (App Review's `reviewBuild.capture` reads the header):
+            // it stays in use, and the next refresh asks again, for a whole answer (no If-None-Match).
+            synchronized(configLock) {
+                configAt = 0
+                forgetETagLocked()
+            }
+        }
 
     fun matches(key: String, base: String): Boolean = projectKey == key && baseUrl == base
 
@@ -76,11 +93,17 @@ internal class NetCore(
         synchronized(configLock) {
             config = null
             configAt = 0
+            forgetETagLocked()
             // A request still running answers for the old project: its answer is dropped, its waiters told now.
             if (configInFlight) configExpired = true
         }
         releaseConfigWaiters()
         disabledByServer = false
+        // The change signal's long poll was this project's: it stops, and the next core's watcher takes over.
+        try {
+            changesWatcher?.retire()
+        } catch (_: Throwable) {
+        }
     }
     val drafts = DraftStore(clock)
 
@@ -175,6 +198,11 @@ internal class NetCore(
         // request reads it from here), saved on the executor.
         val fresh = UUID.randomUUID().toString()
         synchronized(installIdLock) { installId = fresh }
+        // The change signal's held request carried the ID before: cancelled, and asked again under the new one.
+        try {
+            changesWatcher?.onReset()
+        } catch (_: Throwable) {
+        }
         scheduler.execute {
             try {
                 // Under the senders' lock: a keep for the person before reads their ID (not in memory) before this.
@@ -434,6 +462,30 @@ internal class NetCore(
     @Volatile
     private var disabledByServer = false
 
+    /** A route answered `403` turning feedback off: off until a config says it's on, and that config a whole answer. */
+    private fun turnOffByServer() {
+        disabledByServer = true
+        synchronized(configLock) { forgetETagLocked() }
+    }
+
+    /**
+     * The `ETag` of the `200` the config in use came with (sent back as `If-None-Match`), or null: none, one not worth
+     * sending back, or the copy (or what it says of the person) changed here since. Under [configLock].
+     */
+    private var configETag: String? = null
+
+    /** Bumped whenever [configETag] is forgotten: a request that began before keeps no ETag. Under [configLock]. */
+    private var configETagEpoch = 0
+
+    /** The lock held: the next config answer is a whole one (no If-None-Match). */
+    private fun forgetETagLocked() {
+        configETag = null
+        configETagEpoch++
+    }
+
+    /** The ETag kept with the config in use (tests). */
+    fun configETagForTests(): String? = synchronized(configLock) { configETag }
+
     fun cachedConfig(): SdkConfig? = synchronized(configLock) { config }
 
     /**
@@ -447,9 +499,15 @@ internal class NetCore(
         return if (samePerson(kept.second, now)) kept.first else null
     }
 
-    /** Forgets the person's updates (a reset, or the app identified someone else). */
+    /**
+     * Forgets the person's updates (a reset, or the app identified someone else), and the ETag: the next answer is a
+     * whole one (a `304` would keep a copy without them).
+     */
     private fun forgetAppUpdates() {
-        synchronized(configLock) { appUpdates = null }
+        synchronized(configLock) {
+            appUpdates = null
+            forgetETagLocked()
+        }
     }
 
     /** The remote off switch: the last config said `enabled: false`, or a route answered `403`. */
@@ -482,22 +540,29 @@ internal class NetCore(
      * open asked already), or a new one within [ConfigBounds]. True when it asked: [cb] (optional) then gets the config
      * now in use (the fresh one, or the last copy after a failure, a `429` or the 10-second timeout), on the main
      * thread. False when the bounds refuse (or a request is running and [joinRunning] is false): [cb] is never called
-     * and the copy in memory stays. Cheap on any thread: a lock and the bounds' check; the request runs on [scheduler].
+     * and the copy in memory stays. [skipGap]: a new request may go out within the minimum gap (the change signal said
+     * the config changed), still within the hourly cap. Cheap on any thread: a lock and the bounds' check; the request
+     * runs on [scheduler].
      */
-    fun requestConfig(cb: PintivCallback<SdkConfig?>?, joinRunning: Boolean = true, hints: ConfigHints? = null): Boolean {
-        val asked = synchronized(configLock) { askLocked(cb, joinRunning, hints) }
+    fun requestConfig(
+        cb: PintivCallback<SdkConfig?>?,
+        joinRunning: Boolean = true,
+        hints: ConfigHints? = null,
+        skipGap: Boolean = false,
+    ): Boolean {
+        val asked = synchronized(configLock) { askLocked(cb, joinRunning, hints, skipGap) }
         if (asked == Ask.REFUSED) return false
         startIfNeeded(asked)
         return true
     }
 
     /**
-     * The app came back to the foreground: a config in memory [FOREGROUND_REFRESH_MILLIS] old or more is asked for
-     * again, in the background, within the bounds. Nothing without a config. True when it asked.
+     * The app came back to the foreground: the config in memory is asked for again whatever its age, in the
+     * background, within the bounds. Nothing without a config. True when it asked.
      */
     fun refreshConfigOnForeground(): Boolean {
         val asked = synchronized(configLock) {
-            if (config == null || clock.nowMillis() - configAt < FOREGROUND_REFRESH_MILLIS) return false
+            if (config == null) return false
             askLocked(null, joinRunning = true)
         }
         if (asked == Ask.REFUSED) return false
@@ -505,13 +570,16 @@ internal class NetCore(
         return true
     }
 
+    /** Whether a config request is running now (its answer not yet in, nor past its timeout). */
+    fun isConfigRequestRunning(): Boolean = synchronized(configLock) { configInFlight && !configExpired }
+
     private enum class Ask { REFUSED, JOINED, STARTED }
 
     /**
      * The lock held: joins the running request or starts one (recording it, with [hints]: an open's named button,
      * sent on the request it starts only), or refuses.
      */
-    private fun askLocked(cb: PintivCallback<SdkConfig?>?, joinRunning: Boolean, hints: ConfigHints? = null): Ask {
+    private fun askLocked(cb: PintivCallback<SdkConfig?>?, joinRunning: Boolean, hints: ConfigHints? = null, skipGap: Boolean = false): Ask {
         if (configInFlight) {
             // A timed-out request's answer is dropped: waiting for it would be waiting for nothing.
             if (!joinRunning || configExpired) return Ask.REFUSED
@@ -519,7 +587,7 @@ internal class NetCore(
             return Ask.JOINED
         }
         val now = clock.nowMillis()
-        if (!configBounds.mayStart(now, config)) {
+        if (!configBounds.mayStart(now, config, skipGap)) {
             NetLog.d("config request skipped: within the bounds")
             return Ask.REFUSED
         }
@@ -542,15 +610,16 @@ internal class NetCore(
 
     /** The request [id] hasn't answered within the timeout: its waiters go on with the config in use. */
     private fun expireConfigRequest(id: Long) {
-        val expired = synchronized(configLock) {
+        val (inUse, seq) = synchronized(configLock) {
             if (!configInFlight || configExpired || configRequestId != id) return
             configExpired = true
-            true
+            config to ++configOutcomeSeq
         }
-        if (expired) {
-            NetLog.d("config: timed out (kept the last copy)")
-            releaseConfigWaiters()
-        }
+        NetLog.d("config: timed out (kept the last copy)")
+        releaseConfigWaiters()
+        // The change signal's watcher hears it as a failed fetch (its late answer, when it comes, is dropped). Off this
+        // timer's thread (the main one in the app): a delivery under way may hold the lock for a preferences write.
+        scheduler.execute { deliverInOrder(seq) { tellOutcome(ConfigOutcome(ok = false, config = inUse, retryAfterSeconds = null)) } }
     }
 
     /** Tells every waiter the config in use now. */
@@ -565,6 +634,33 @@ internal class NetCore(
 
     private fun ttlMillis(c: SdkConfig): Long = minOf(CONFIG_TTL_MILLIS, c.cacheSeconds * 1000L)
 
+    /** Numbers each request's end (an answer applied, or a timeout), in the order they were applied. Under [configLock]. */
+    private var configOutcomeSeq = 0L
+
+    /** Held while a request's end is delivered ([configFetched], [configListener], [configOutcome]), one at a time. */
+    private val deliveryLock = Any()
+
+    /** The newest end delivered: an older one is never delivered after it. Under [deliveryLock]. */
+    private var deliveredSeq = 0L
+
+    /** Runs [block] for the end numbered [seq], unless a newer one was delivered already. Never under [configLock]. */
+    private fun deliverInOrder(seq: Long, block: () -> Unit) {
+        synchronized(deliveryLock) {
+            if (seq <= deliveredSeq) return
+            deliveredSeq = seq
+            block()
+        }
+    }
+
+    private fun tellOutcome(o: ConfigOutcome) {
+        configOutcome?.let { f ->
+            try {
+                f(o)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun fetchConfig(id: Long, hints: ConfigHints? = null) {
         // Whether reset() has anything to forget: read once, here on the worker the first open's config fetch runs on
         // anyway (never at configure, which starts no thread). The same preferences file as the
@@ -574,9 +670,14 @@ internal class NetCore(
         } catch (_: Throwable) {
         }
         var fetched: SdkConfig? = null
+        var fetchedETag: String? = null
+        var unchanged = false
+        var retryAfter: Long? = null
         var updatesFetched: Pair<String, String>? = null
         // A reset() while this runs: its answer may be the person before's, so their updates are never kept.
         val epoch = resetEpoch.get()
+        // The ETag sent (the copy in use's), and whether it's still kept when the answer comes.
+        val (sentETag, etagEpoch) = synchronized(configLock) { configETag to configETagEpoch }
         var turnedOff = false
         try {
             val appIdValue = try {
@@ -588,25 +689,33 @@ internal class NetCore(
             // With the identity token and the session: the server finds a due "Is this fixed for you?" by them, and
             // says whether the identified person's update emails are covered (`updates`).
             val c = credentials(withSession = true, withIdentity = true)
-            val r = transport.execute(api.config(c, appIdValue, hints, app))
-            if (r.isSuccess) {
+            val r = transport.execute(api.config(c, appIdValue, hints, app, ifNoneMatch = sentETag))
+            if (r.status == 200) {
                 fetched = ApiClient.parseConfig(r.body)
                 if (fetched == null) NetLog.d("config: malformed answer (kept the last copy)")
+                fetchedETag = ApiClient.validETag(r.header("ETag"))
                 // The person's updates, tied to the token the request carried (none without one, or after a reset).
                 val token = c.identityToken
                 val email = if (token != null && epoch == resetEpoch.get()) ApiClient.parseAppUpdatesEmail(r.body) else null
                 updatesFetched = if (email != null && token != null) email to token else null
+            } else if (r.status == 304 && sentETag != null) {
+                // Not modified: the copy in use is still the API's.
+                unchanged = true
+                NetLog.d("config: 304 (kept the copy)")
             } else {
-                // A 429 (the API's limit) or any other status: the config in use stays.
+                // A 429 (the API's limit), a 304 to a request that named no ETag, or any other status: the config in
+                // use stays.
                 NetLog.d("config: ${r.status} ${ApiClient.errorCode(r.body) ?: ""}")
                 turnedOff = PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))
+                retryAfter = r.header("Retry-After")?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
             }
         } catch (_: IOException) {
             NetLog.d("config: network error (kept the last copy)")
         } catch (t: Throwable) {
             NetLog.d("config: failed (${t.javaClass.simpleName})")
         }
-        val (result, waiters) = synchronized(configLock) {
+        var ok = false
+        val (result, waiters, seq) = synchronized(configLock) {
             if (configRequestId != id) return
             configInFlight = false
             // Past its timeout (or retired): the answer comes too late and is dropped; its waiters were told.
@@ -617,22 +726,58 @@ internal class NetCore(
                 appUpdates = if (epoch == resetEpoch.get()) updatesFetched else null
                 configFetchedWall = System.currentTimeMillis()
                 disabledByServer = !fetched.enabled
+                // Kept only when nothing forgot the ETag while this ran (the person before's answer is never named).
+                configETag = if (etagEpoch == configETagEpoch) fetchedETag else null
+                ok = true
+            } else if (unchanged && config != null) {
+                // The copy stays, as if fetched again; the off switch a route set stays as it is.
+                configAt = clock.nowMillis()
+                configFetchedWall = System.currentTimeMillis()
+                ok = true
             } else if (turnedOff) {
                 disabledByServer = true
+                forgetETagLocked()
             }
-            val w = ArrayList(configWaiters)
-            configWaiters.clear()
-            config to w
+            Triple(config, ArrayList(configWaiters).also { configWaiters.clear() }, ++configOutcomeSeq)
         }
         for (w in waiters) deliver(w, PintivResult.Success(result))
-        // Where users may get stuck keeps the newest `stuckSignals` (this worker thread: its preferences file).
-        if (fetched != null) configFetched?.let { f -> try { f(fetched) } catch (_: Throwable) { } }
-        configListener?.let { l -> main.post(guarded(Runnable { l(result) })) }
+        val stored = fetched
+        val outcome = ConfigOutcome(ok, result, retryAfter)
+        // In the order the answers were applied: an older one never reaches the listeners after a newer one.
+        deliverInOrder(seq) {
+            // Where users may get stuck keeps the newest `stuckSignals`, and the Branding is kept for the next launch
+            // (this worker thread: their preferences files). A 304 changes nothing kept.
+            if (stored != null) configFetched?.let { f -> try { f(stored) } catch (_: Throwable) { } }
+            configListener?.let { l -> main.post(guarded(Runnable { l(result) })) }
+            tellOutcome(outcome)
+        }
     }
 
-    /** Told on the worker thread after each config fetched and parsed (Where users may get stuck's flag). */
+    /** Told on the worker thread after each config fetched and parsed (a `200`; never a `304`), in request order. */
     @Volatile
     var configFetched: ((SdkConfig) -> Unit)? = null
+
+    /**
+     * Told after each config request ends (an answer, a failure, or its timeout), in the order they were applied, on
+     * the thread it ended on (a worker, or the timeout's timer): the change signal's watcher. Must be quick.
+     */
+    @Volatile
+    var configOutcome: ((ConfigOutcome) -> Unit)? = null
+
+    /** The change signal's long poll for this core, or null (retired with it). */
+    @Volatile
+    var changesWatcher: ConfigChangesWatcher? = null
+
+    /**
+     * Worker only (the watcher's own thread): `GET /v1/sdk/config/changes?since=[since]` with this core's project key
+     * and install ID, held until the server answers or [cancel] ends it. Null when the network is off or this core was
+     * replaced (nothing sent). A network error or a cancel throws [IOException].
+     */
+    @Throws(IOException::class)
+    fun waitForConfigChange(since: String, cancel: CancelHandle): HttpResponse? {
+        if (baseUrl == BaseUrls.OFF || retired) return null
+        return transport.execute(api.configChanges(credentials(), since, cancel))
+    }
 
     /** When the config in use was fetched, in wall-clock milliseconds (0 without one). Under [configLock]. */
     private var configFetchedWall = 0L
@@ -965,7 +1110,7 @@ internal class NetCore(
             error = PintivError.fromHttp(r.status, code)
             NetLog.d("submit: ${r.status} ${code ?: ""}")
             if (error.kind == PintivError.Kind.INVALID_SESSION) c.sessionToken?.let { dropSession(it) }
-            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+            if (PintivError.turnsFeedbackOff(r.status, code)) turnOffByServer()
         } catch (_: IOException) {
             NetLog.d("submit: network error")
             error = PintivError.network()
@@ -1216,7 +1361,7 @@ internal class NetCore(
                 val code = ApiClient.errorCode(r.body)
                 NetLog.d("outbox: ${r.status} ${code ?: ""}")
                 if (r.status == 401 && code == "invalid_session") session?.let { dropSession(it) }
-                if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                if (PintivError.turnsFeedbackOff(r.status, code)) turnOffByServer()
                 val transient = r.status == 408 || r.status == 429 || r.status == 401 || r.status in 500..599
                 if (!transient && !(r.status == 403 && code != PintivError.FEATURE_OFF_CODE)) emit(NetEvent.SUBMIT_FAILED, startEpoch = epoch)
                 Delivery.Status(r.status, code)
@@ -1405,7 +1550,7 @@ internal class NetCore(
                 return
             }
             val code = ApiClient.errorCode(r.body)
-            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+            if (PintivError.turnsFeedbackOff(r.status, code)) turnOffByServer()
             signInFailed(cb, PintivError.fromHttp(r.status, code), started)
         } catch (_: IOException) {
             signInFailed(cb, PintivError.network(), started)
@@ -1424,7 +1569,7 @@ internal class NetCore(
                 return
             }
             val code = ApiClient.errorCode(r.body)
-            if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+            if (PintivError.turnsFeedbackOff(r.status, code)) turnOffByServer()
             signInFailed(cb, PintivError.fromHttp(r.status, code), started)
         } catch (_: IOException) {
             signInFailed(cb, PintivError.network(), started)
@@ -1485,8 +1630,8 @@ internal class NetCore(
     }
 
     /**
-     * Any one [emoji] on the feedback [id] ([replyId] null: `.../reactions/{emoji}`, 👍 the upvote) or on one of its
-     * replies (`.../replies/{replyId}/reactions/{emoji}`), added ([on]) or taken back. [from]: where it was picked (on an
+     * Any one [emoji] on the feedback [id] ([replyId] null: `.../reactions/{emoji}`; 👍 too, never the upvote) or on
+     * one of its replies (`.../replies/{replyId}/reactions/{emoji}`), added ([on]) or taken back. [from]: where it was picked (on an
      * added one). A bad ID fails [PintivError.Kind.NOT_FOUND], a bad emoji [PintivError.Kind.INVALID_REQUEST], with
      * nothing sent. [cb] gets the message's reactions now (on the feedback, with its upvotes).
      */
@@ -1563,6 +1708,18 @@ internal class NetCore(
         sdkCall("delete", cb, { Unit }) { c -> api.deleteFeedback(c, id) }
     }
 
+    /**
+     * `PATCH /v1/sdk/feedback/{id}`: the caller's own comment, edited. One attempt, never saved to send later. Text that
+     * isn't 1 to 5,000 characters, is only white space or holds a NUL fails [PintivError.Kind.INVALID_REQUEST], and an
+     * [id] that isn't a UUID [PintivError.Kind.NOT_FOUND], with nothing sent. Once the team has replied or set a status,
+     * the server refuses it: `409` with the code `edit_closed`. The text is never logged.
+     */
+    fun editFeedback(id: String, text: String, cb: PintivCallback<FeedbackEdited>) {
+        if (!PinsParser.isUuid(id)) return failLocally("edit", cb, PintivError.Kind.NOT_FOUND)
+        if (!PinsParser.isValidComment(text)) return failLocally("edit", cb, PintivError.Kind.INVALID_REQUEST)
+        sdkCall("edit", cb, PinsParser::feedbackEdited, sends = true) { c -> api.editFeedback(c, id, text) }
+    }
+
     /** `DELETE /v1/sdk/feedback/{id}/replies/{replyId}`: the caller's own reply. One attempt. */
     fun deleteReply(id: String, replyId: String, cb: PintivCallback<Unit>) {
         if (!PinsParser.isUuid(id) || !PinsParser.isUuid(replyId)) return failLocally("delete reply", cb, PintivError.Kind.NOT_FOUND)
@@ -1628,7 +1785,7 @@ internal class NetCore(
                         NetLog.d("$route: ${r.status} ${code ?: ""}")
                         val error = if (r.status == 404) PintivError(PintivError.Kind.NOT_FOUND, code, 404) else PintivError.fromHttp(r.status, code)
                         if (error.kind == PintivError.Kind.INVALID_SESSION) c.sessionToken?.let { dropSession(it) }
-                        if (PintivError.turnsFeedbackOff(r.status, code) && code !in ownGates) disabledByServer = true
+                        if (PintivError.turnsFeedbackOff(r.status, code) && code !in ownGates) turnOffByServer()
                         PintivResult.Failure(error)
                     }
                 }
@@ -1687,7 +1844,7 @@ internal class NetCore(
             val req = api.fixAskShown(credentials(withSession = true, withIdentity = true), askId, fixAskAppVersion()) ?: return false
             val r = transport.execute(req)
             NetLog.d("fix ask shown: ${r.status}")
-            if (PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))) disabledByServer = true
+            if (PintivError.turnsFeedbackOff(r.status, ApiClient.errorCode(r.body))) turnOffByServer()
             r.isSuccess
         } catch (_: IOException) {
             NetLog.d("fix ask shown: network error")
@@ -1746,7 +1903,7 @@ internal class NetCore(
                     FixSendOutcome.RETRY
                 }
                 else -> {
-                    if (PintivError.turnsFeedbackOff(r.status, code)) disabledByServer = true
+                    if (PintivError.turnsFeedbackOff(r.status, code)) turnOffByServer()
                     FixSendOutcome.DROP
                 }
             }
@@ -1803,8 +1960,6 @@ internal class NetCore(
          */
         val REVIEW_GATES: Set<String> = setOf("plan_required", "review_builds_off", "not_a_tester_build")
 
-        /** The app coming back to the foreground asks for a config this old or older again. */
-        const val FOREGROUND_REFRESH_MILLIS: Long = 60_000
         const val PENDING_MAX_MILLIS: Long = 10 * 60 * 1000
         const val MAX_COMMENT: Int = 5000
         const val MAX_CONTEXT_KEYS: Int = 20

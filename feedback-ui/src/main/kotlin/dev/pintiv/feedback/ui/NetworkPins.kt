@@ -40,7 +40,8 @@ internal object NetworkPins : PinsClient {
             statusIds = request.statusIds,
             types = request.types.map { toNet(it) }.toSet(),
         )
-        call({ cb -> PintivNetwork.fetchPins(q, cb) }, done) { list ->
+        // Each pin's date is parsed off the main thread, as a thread's.
+        call({ cb -> PintivNetwork.fetchPins(q, cb) }, done, mapOffMain = true) { list ->
             PinsPage(list.pins.map { pin(it) }, list.versions)
         }
     }
@@ -54,10 +55,11 @@ internal object NetworkPins : PinsClient {
                 t.replies.map {
                     PinReply(
                         it.id, author(it.author), it.text, parseIsoMillis(it.createdAt), it.imageUrls, NetworkReviewPins.reactions(it.reactions),
-                        byline(it.byline),
+                        byline(it.byline), it.editable,
                     )
                 },
                 reactions(t.reactions), t.imageUrls, NetworkReviewPins.reactions(t.emojiReactions), byline(t.byline),
+                editable = t.editable,
             )
         }
     }
@@ -101,7 +103,25 @@ internal object NetworkPins : PinsClient {
         call({ cb -> PintivNetwork.deleteFeedback(id, cb) }, done) { }
     }
 
-    /** A reply closed by the team's action since (`409 edit_closed`) answers [PinsFailure.NOT_FOUND], as one that's gone. */
+    override fun editFeedback(id: String, text: String, done: (PinsAnswer<String>) -> Unit) {
+        try {
+            PintivNetwork.editFeedback(id, text) { r ->
+                safely("edit answer") {
+                    done(
+                        when (r) {
+                            is PintivResult.Success -> PinsAnswer.Ok(r.value.comment)
+                            is PintivResult.Failure -> PinsAnswer.Failed(closedOr(r.error))
+                        },
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            UiLog.d("edit failed: ${t.javaClass.simpleName}")
+            FeedbackFlow.onMain(Runnable { done(PinsAnswer.Failed(PinsFailure.FAILED)) })
+        }
+    }
+
+    /** A reply closed by the team's action since (`409 edit_closed`) answers [PinsFailure.EDIT_CLOSED]. */
     override fun deleteReply(id: String, replyId: String, done: (PinsAnswer<Unit>) -> Unit) {
         try {
             PintivNetwork.deleteReply(id, replyId) { r ->
@@ -109,8 +129,7 @@ internal object NetworkPins : PinsClient {
                     done(
                         when (r) {
                             is PintivResult.Success -> PinsAnswer.Ok(Unit)
-                            is PintivResult.Failure ->
-                                PinsAnswer.Failed(if (r.error.code == "edit_closed") PinsFailure.NOT_FOUND else failure(r.error.kind))
+                            is PintivResult.Failure -> PinsAnswer.Failed(closedOr(r.error))
                         },
                     )
                 }
@@ -120,6 +139,12 @@ internal object NetworkPins : PinsClient {
             FeedbackFlow.onMain(Runnable { done(PinsAnswer.Failed(PinsFailure.FAILED)) })
         }
     }
+
+    /** `409 edit_closed` (the team acted since) is [PinsFailure.EDIT_CLOSED]; anything else as [failure] reads it. */
+    fun closedOr(error: PintivError): PinsFailure = closedOr(error.kind, error.code, error.httpStatus)
+
+    fun closedOr(kind: PintivError.Kind, code: String?, httpStatus: Int?): PinsFailure =
+        if (code == "edit_closed" && (httpStatus == null || httpStatus == 409)) PinsFailure.EDIT_CLOSED else failure(kind)
 
     private fun reactions(list: List<dev.pintiv.feedback.net.SdkReaction>): List<PinReaction> =
         list.map { PinReaction(it.key.wire, it.count, it.reacted) }
@@ -145,11 +170,13 @@ internal object NetworkPins : PinsClient {
                         }
                         is PintivResult.Failure -> PinsAnswer.Failed(failure(result.error.kind))
                     }
-                    if (mapOffMain && result is PintivResult.Success) {
-                        FeedbackFlow.offMain(Runnable {
+                    // Mapped on the background thread; when it can't take the work, here, so an answer always comes.
+                    if (mapOffMain && result is PintivResult.Success && FeedbackFlow.offMainPosted(Runnable {
                             val answer = answerOf()
                             FeedbackFlow.onMain(Runnable { safely("pins answer mapped") { done(answer) } })
                         })
+                    ) {
+                        Unit
                     } else {
                         val answer = answerOf()
                         safely("pins answer done") { done(answer) }
@@ -181,6 +208,8 @@ internal object NetworkPins : PinsClient {
             )
         },
         byline = byline(p.byline),
+        createdAtMillis = parseIsoMillis(p.createdAt),
+        reactions = NetworkReviewPins.reactions(p.emojiReactions),
     )
 
     /** The server's byline for the UI, as it was sent; null without one. */

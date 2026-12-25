@@ -30,13 +30,13 @@ Then add pintiv to your app module:
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.pintiv:pintiv:0.5.0")
+    implementation("com.pintiv:pintiv:0.6.0")
     // Jetpack Compose apps, also:
-    implementation("com.pintiv:pintiv-compose:0.5.0")
+    implementation("com.pintiv:pintiv-compose:0.6.0")
 }
 ```
 
-Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.5.0'`.
+Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.6.0'`.
 
 Your app's `minSdk` must be 24 or more.
 
@@ -56,7 +56,7 @@ build is minified.
 
 ### Versions
 
-Releases follow [Semantic Versioning](https://semver.org) (`0.5.0`, `0.5.1`, …). Before 1.0.0 a
+Releases follow [Semantic Versioning](https://semver.org) (`0.6.0`, `0.6.1`, …). Before 1.0.0 a
 minor release (`0.6.0`) may change the public API; patch releases never do. Each release's changes
 are in [CHANGELOG.md](CHANGELOG.md). A version on Maven Central never changes.
 
@@ -169,6 +169,64 @@ With product flavors, put the two `buildConfigField` lines in each flavor instea
 Each server keeps its own sign-in session and installation ID. Configuring another key or server
 closes an open feedback flow and starts over: nothing of one server is sent to the other.
 
+### Testing builds on production
+
+Google Play doesn't tell an app which track it was installed from. So by itself, pintiv counts a
+release build on the production server as a Google Play build, even when testers installed it from
+an internal or closed testing track. To send those builds to production and still have their
+feedback show as "Play testing" in the Inbox (counted under tester builds), mark them with
+`build = PintivBuild.TESTING`:
+
+| `PintivBuild` | Debuggable app | Release build on `STAGING` | Release build on `PRODUCTION` |
+| --- | --- | --- | --- |
+| `AUTOMATIC` (the default) | Debug | Play testing | Google Play |
+| `TESTING` | Debug | Play testing | Play testing |
+
+Set it from a build type or flavor, for example a `beta` flavor you upload to Play's internal or
+closed testing track:
+
+```kotlin
+// app/build.gradle.kts
+android {
+    buildFeatures { buildConfig = true }
+    defaultConfig {
+        buildConfigField("String", "PINTIV_KEY", "\"<your production project key>\"")
+    }
+    flavorDimensions += "track"
+    productFlavors {
+        create("beta") {
+            dimension = "track"
+            buildConfigField("boolean", "PINTIV_TESTING", "true")
+        }
+        create("store") {
+            dimension = "track"
+            buildConfigField("boolean", "PINTIV_TESTING", "false")
+        }
+    }
+}
+```
+
+```kotlin
+Pintiv.configure(
+    this,
+    BuildConfig.PINTIV_KEY, // your production project's key
+    build = if (BuildConfig.PINTIV_TESTING) PintivBuild.TESTING else PintivBuild.AUTOMATIC,
+)
+```
+
+From Java: `Pintiv.configure(this, key, PintivApiHost.PRODUCTION, BuildConfig.PINTIV_TESTING ?
+PintivBuild.TESTING : PintivBuild.AUTOMATIC)`.
+
+**Never set `TESTING` in the build you publish to everyone.** pintiv treats everyone using a
+`TESTING` build as a tester, so they would get tester-only features: App Review's screen capture
+and review pins (when App Review is on for the app), and every feature you set to testers only.
+
+Like `apiHost`, each `configure` call says it: a call that leaves it out is `AUTOMATIC`. Calling
+`configure` again with another value applies it from that call on: the key, the server, the session
+and an open feedback flow stay, and the next settings request asks again for the new build. When
+that makes the build start or stop being a tester's, App Review's recording stops until those
+settings say otherwise.
+
 ## Send feedback buttons
 
 Call `Pintiv.feedback()` from every "Send feedback" button in your app. What it does is set in pintiv's
@@ -217,8 +275,8 @@ does nothing when pintiv isn't configured, is turned off, or no activity is resu
 
 In feedback mode the screenshot keeps its true colors under a light pintiv tint, framed by a pintiv
 border; both come from the project's settings and are drawn on screen only, never in the image that
-is sent. The status bar hides while the frozen screen shows (Android 11 and later), so × and "No
-screenshot" sit in its strip, and they fade while a finger is down. Dragging the pin shows a
+is sent. The status bar stays as the app has it: × and "No screenshot" sit below it, or in its strip,
+clear of the cutout, when the app hid it itself; they fade while a finger is down. Dragging the pin shows a
 magnifier (1.6×) above the finger.
 
 ### The menu (Ask first)
@@ -251,28 +309,51 @@ Send feedback buttons, `feedback()` follows that setting too.
 
 - **The comment field** rides on the keyboard: a tap drops the pin and opens it, with chips for the
   screenshot, images and updates (and Draw, when the project turns drawing on, and ⋯ for the
-  feedback type) above a rounded field and a round Send. Enter adds a line; Send sends. × and back
-  ask before discarding a typed comment.
+  feedback type) above a rounded field and a round Send. Enter adds a line; Send sends. ×
+  keeps a typed comment and never asks (see "Continue your comment" below). Swiping the sheet down (or
+  back) with something in it asks "Discard your comment?": Keep it keeps it for the next tap, Discard
+  drops it and nothing is offered later.
+- **Nudge the pin:** while the comment is written, the dropped pin can be held and dragged; the
+  keyboard and the text stay, a dashed outline follows the element under the pin, and letting go keeps
+  the new spot. TalkBack's "Move pin" steps it through the nearest elements.
+- **Continue your comment:** a comment closed before Send (×, back once the sheet is down, another screen, the app going to
+  the background or being ended) is kept for 24 hours, and the next time pin mode opens, "Continue your
+  comment?" offers it back with its first line and its screen's name: Continue puts the pin and the
+  field back on that screen (on another screen it says "Go to <screen> to continue" and keeps it; a
+  dialog or sheet with no name of its own reads "a sheet on <screen>"),
+  Discard deletes it. Only for the person who wrote it, under the same project key and server;
+  `reset()`, another project or server, and identifying someone else drop it.
 - **After a send** pin mode stays on: the sent pin stays on the frozen screen, and "Sent" shows with
   Undo while the comment is held, 5 seconds (20 with a screen reader on), before it uploads (the
   next pin, or removing the screenshot, sends it at once). Undo puts it back in the field and
-  nothing is sent. Done ends pin mode ("Tap anywhere to comment again"). With no screenshot
+  nothing is sent. A tap anywhere comments again, and × (top left) ends pin mode. With no screenshot
   (text-only), Send sends at once and feedback ends as before.
 - **Removing the screenshot** asks first ("Send without the screenshot?"): Keep it (the default),
   Hide part, or Remove anyway.
 - **Images:** up to 3 per comment, from the system Photo Picker (see "Images" under "Privacy").
-- **Drag to scroll:** a drag before the pin drops hands the screen back, so the person can scroll
-  first and then tap pintiv's pin.
+- **Scroll in pin mode:** before a pin drops, a drag scrolls the app under pin mode, the way it
+  would without pintiv (lists, pages, carousels, nested scrolling); a tap still drops a pin. The tint
+  stays and the pins move with what they point at; the hint hides until the scroll settles, then the
+  screen freezes again where it is, so the next pin and its screenshot are of what shows now. The
+  app behind never moves when pin mode opens or closes. While a pin waits for its comment, a drag doesn't scroll.
+  TalkBack's scroll actions scroll the app the same way.
 - **Pins** (when the project turns them on): the pins already left on this screen show, numbered,
   with a ‹ n of N › stepper. Tapping one opens its thread card: the author, the comment, its images,
   its status and replies, with Reply at the bottom. Reactions (👍 👀 ❤️ 🎉 😂) show once given,
-  yours outlined; 👍 is the upvote. Edge markers ("↑ 2 above", "↓ 1 below") lead to pins scrolled off screen, and Filters
+  yours outlined; 👍 is a reaction like the others, on the feedback too. The upvote is its own box
+  at the right of the comment (an up chevron over the count, yours outlined): only the box upvotes,
+  and its count is apart from the 👍 count. The stepper counts the pins top to bottom (at rest it shows the topmost pin on screen, "–" with none); ‹ and › scroll
+  the app so the pin sits near the middle of the screen (at once with Remove animations on) and open its thread.
+  Edge markers ("↑ 2 above", "↓ 1 below") count the pins scrolled off screen as the app scrolls, and a tap on one
+  brings the nearest pin that way; Filters
   narrows them: Show (All or Mine), app version, when, status and type.
 - **Drawing** (when the project turns it on): arrow, box, pen, highlight and hide, in four colors,
   with undo. Hide is painted black into the screenshot on the device.
-- **Similar feedback** (when the project turns it on): from 12 characters, a line above the comment
-  field shows the closest similar item from the same screen, which the person can upvote instead of
-  sending.
+- **Similar feedback, "Sounds like…"** (when the project turns it on): from 3 words, a band on top of
+  the comment sheet shows the closest similar item from the same screen ("Sounds like", its first line,
+  "▲ n · Upvote"). Upvote adds the person's vote instead of sending: the comment and its pin go,
+  "Upvoted instead. Your text wasn't sent." shows with Undo for 5 seconds, and Undo takes the vote back
+  and brings the comment back. Ignoring it and pressing Send works as before.
 
 A dropped pin remembers the view it points at, so everyone's pins stay on the same views as the
 layout or the scroll changes. Give the views people comment on (rows, buttons, cards) resource IDs,
@@ -283,6 +364,7 @@ or Compose test tags with `pintiv-compose`, for the best results.
 ```kotlin
 Pintiv.isFloatingButtonEnabled = true   // pintiv's draggable button on every screen; off by default
 Pintiv.isEnabled = false                // feedback() does nothing and the button hides; true by default
+Pintiv.holdsPrompts = true              // pintiv shows nothing on its own (see "Choose when pintiv may ask")
 Pintiv.setTheme(PintivTheme(primary = 0xFF006A60.toInt())) // pintiv's colors, from the next open
 ```
 
@@ -291,20 +373,48 @@ button hides on excluded screens, while feedback is open and when the project tu
 The feedback UI uses its own colors and never reads your app's theme; every `PintivTheme` color has
 a default.
 
+### Choose when pintiv may ask
+
+pintiv shows a few things nobody opened: "Is this fixed for you?" (after a fix ships, to the person
+who reported the problem), the tip pointing at your feedback button, the screenshot feedback prompt
+and the "saved feedback sent" pill. Some screens shouldn't be interrupted. Hold them there:
+
+```kotlin
+Pintiv.holdsPrompts = true  // a purchase or onboarding screen opens
+Pintiv.holdsPrompts = false // it's done: a held "Is this fixed for you?" shows a second later
+```
+
+From Java: `Pintiv.setHoldsPrompts(true)`. It's false by default and never kept: each launch starts
+at false. While it's true, pintiv shows nothing on its own. What the person opens still opens, the
+floating button stays, feedback and usage counts still go, and nothing is deleted. A card already
+open stays open: a hold never closes it under someone's finger.
+
+pintiv also waits by itself, with no code, while the app shows something over its screen or the
+person is typing: one of the app's dialogs or bottom sheets (Views, Compose or React Native), or a
+text field with the keyboard up. Another activity of the app is an ordinary screen; Google Play's
+billing activity on top (its purchase flow) holds the ask until the app's own activity is back.
+Once nothing holds it, the ask waits one more second and looks again, so it doesn't open between
+two screens. A purchase or onboarding screen that is a plain screen, with none of these, is what
+`holdsPrompts` is for.
+
+Holding never uses an ask up. An ask that never showed isn't reported as shown, and the server
+counts an ask only once it's shown (at most two showings, 24 hours apart): one held to the end of
+the session is served again in a later session.
+
 ## Feedback experience
 
 Each project turns these on in pintiv's dashboard (App settings › Feedback tools; the screenshot
 feedback prompt and shake are in Buttons & triggers), for everyone, for testers
 only, or not at all, with no app update. New projects start with drawing, My feedback and the
 screenshot feedback prompt on, and similar feedback, pins and shake off. Testers are a debug build of the
-app, a build configured with `PintivApiHost.STAGING`, or a user whose identity token says
+app, a build configured with `PintivApiHost.STAGING` or `PintivBuild.TESTING`, or a user whose identity token says
 `"tester": true`. Until the settings are read, a feature is off; the screenshot feedback prompt and shake
 read them when they fire.
 
 | Setting | What it turns on |
 | --- | --- |
 | Drawing | The drawing tools in pin mode. |
-| Similar feedback | The closest similar item, from the same screen, above the comment field. |
+| Similar feedback | "Sounds like…": the closest similar item, from the same screen, above the comment field, with Upvote instead. |
 | Pins | Everyone's pins in pin mode, their threads, upvotes, reactions, replies and filters. |
 | My feedback | "My feedback" in the chooser: the person's own feedback, its status, the team's replies (a badge for new ones) and "Fixed in" a version. |
 | Screenshot feedback prompt | Android 14 and later: after a system screenshot, a banner offers to send feedback for 6 seconds, with pintiv's own masked capture. The screenshot file is never read. |
@@ -332,9 +442,11 @@ feedback"), if any. `Pintiv.tour.show()` shows the pin mode tips again.
 Masking is on by default. pintiv paints a solid box over private content in memory, before the
 screenshot is shown, kept or sent. If the masks can't be worked out safely, there is no screenshot
 and feedback goes text-only. A screen is written to disk only for feedback on its way or saved with
-no connection (see "Offline feedback") and for an answer to "Is this fixed for you?" saved with no
-connection, both masked as Screenshot privacy says (at "Nothing", only password and one-time-code fields), and in tester builds for
-App Review's screens waiting to be sent, always masked.
+no connection (see "Offline feedback"), for an answer to "Is this fixed for you?" saved with no
+connection, and for a comment kept for "Continue your comment?" (closed before Send, or open when the
+app goes to the background; up to 24 hours), all masked as Screenshot privacy says (at "Hide nothing",
+only password and one-time-code fields), and in tester builds for App Review's screens waiting to be
+sent, always masked.
 
 Masked without any code:
 
@@ -352,7 +464,7 @@ Masked without any code:
 - Flutter views, whole.
 
 **Password and one-time-code fields are always masked**, at every Screenshot privacy level,
-"Nothing" included: password input types and `PasswordTransformationMethod`, views whose autofill
+"Hide nothing" included: password input types and `PasswordTransformationMethod`, views whose autofill
 hints name a password or a one-time code, and, with `pintiv-compose`, Compose fields with the
 `Password` semantics (`PasswordVisualTransformation`, `SecureTextField`) or a password or one-time
 code content type. `pintivMasked = false` doesn't unmask them.
@@ -393,16 +505,24 @@ What is masked is set per app in pintiv's dashboard (App settings › Privacy �
 with no app update and no code: the SDK reads it from the settings it fetches when feedback opens,
 so a change applies the next time feedback opens.
 
-- **Passwords, card details and what your app marks private** (the default): everything above.
-- **Only passwords and card details**: password, one-time code and card fields, web views (unless
+- **Hide sensitive fields** (the default): passwords, card details and what your app marks private,
+  everything above.
+- **Hide passwords and card details only**: password, one-time code and card fields, web views (unless
   opted out) and views pintiv can't see into (Flutter, Compose without `pintiv-compose`).
   `pintivMasked = true` and `Modifier.pintivMask()` are ignored; a password field inside such a view
   is still masked.
-- **Nothing**: pintiv masks only password and one-time-code fields (see above). Card fields, what
+- **Hide nothing**: pintiv masks only password and one-time-code fields (see above). Card fields, what
   your app marks private, web views, Flutter views and Compose views show as they are. A Compose
-  view's password fields are found only with `pintiv-compose`: without it, and in web pages and
-  Flutter views, they aren't masked at this level. Feedback saved offline (or on its way) then keeps
-  that screenshot on the device until it is sent.
+  view's password fields are found only with `pintiv-compose`, and those in a Flutter view or a
+  web page only with pintiv's Flutter or Capacitor plugin: without it, they aren't masked at this
+  level. Feedback saved offline (or on its way) then keeps that screenshot on the device until it is
+  sent, and a comment kept for "Continue your comment?" for up to 24 hours.
+
+**With pintiv's Flutter or Capacitor plugin**, the plugin tells the SDK where the password and
+one-time-code fields are in its Flutter view or web view, and they are masked at every level. A
+view whose plugin doesn't give a complete answer in time (it is busy, or the screen is still
+moving) is covered whole, at every level, "Hide nothing" included. Likewise a Compose view that
+`pintiv-compose` can't read.
 
 An older server, or a value this version doesn't know, keeps the default. The person sending
 feedback can always hide more with Hide, at every level. `PintivCapture.capture` always masks as the
@@ -454,7 +574,8 @@ your server to the new one first, then choose Remove old secret.
 With a `name` claim in the token, other people in the app see that person's name on their pins,
 threads and replies, as pintiv's dashboard sets it (Names on pins: first name and last initial by
 default, the full name, or off), with a round avatar of its first letter. The server decides the
-name; the SDK shows it as it comes. People the app doesn't identify stay "A tester", and "You" and
+name; the SDK shows it as it comes. People the app doesn't identify show as "App user" (a reply's,
+"Another app user"), and "You" and
 the team's replies show as before.
 
 With an `email` claim, update emails (the team's replies, a status change) go to that email with no
@@ -589,7 +710,7 @@ All the SDK's own requests go over HTTPS to the server picked with `apiHost`, wi
 HTTP cache. Each carries the project key, the installation's random install ID, a `User-Agent` of
 `pintiv-android/<version>` (instead of the platform's, which names the device; inside one of pintiv's
 cross-platform packages, that package's name and version come first) and an `X-Pintiv-Build` header:
-`debug` (a debuggable app), `internal` (`STAGING`) or `store`. Two exceptions: the error reports
+`debug` (a debuggable app), `internal` (`STAGING`, or `PintivBuild.TESTING`) or `store`. Two exceptions: the error reports
 (below) carry only the project key and a fixed `User-Agent` of `pintiv-android/<version>`, even
 inside a cross-platform package (no install ID, no `X-Pintiv-Build`), and
 the thumbnail of "Is this fixed for you?" (below) carries none of these: only the `User-Agent`.
@@ -599,7 +720,11 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   on a system screenshot or a shake when none are in memory; and, while `usageAnalytics` is on and
   `isEnabled` is true, at most once a day in the background, once the app has been in the foreground
   for 3 seconds (never at launch itself), to learn whether "Where users may get stuck" is on (see
-  below). They send the platform (`android`), the SDK version, the app's package name, its version
+  below); when the floating button first shows in a launch, and on every return to the foreground once
+  feedback was opened or with the floating button on. While the app is in the foreground, one request
+  is held open to the server's change signal (`GET /v1/sdk/config/changes`, with the project key and
+  install ID and the headers every request carries, never the identity token or the sign-in session),
+  cancelled when the app goes to the background. They send the platform (`android`), the SDK version, the app's package name, its version
   name and version code (`X-Pintiv-App-Version`, `X-Pintiv-App-Build`), and the identity token and
   the sign-in session when there are any (see "Is this fixed for you?" below). Nothing about the
   device or the OS version.
@@ -612,7 +737,11 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   - the comment, and the feedback type when the user picked one;
   - the images the person added (up to 3; see "Images" below);
   - whether the person asked for updates on it, when they signed in for them;
-  - the screen name (from `setScreen`, or the activity's class name), or null;
+  - the screen name (from `setScreen`, or the activity's class name), or null; on a dialog or bottom
+    sheet with no name of its own, the screen's name and `/Dialog<…>` with the first resource ID, test
+    tag or `testID` in it, or `/Dialog` alone when it has none (at most 100 characters in all; never its
+    text). Similar feedback and the pins use the same key; on such a sheet, the pins of the screen under
+    it are asked for too;
   - the app's version name and version code, the platform, the Android version, the device's
     manufacturer and model (for example `Google Pixel 8`), the SDK version and the locale;
   - the context from `setContext`, when set;
@@ -623,7 +752,7 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
     scrolling container's path and offset: never text or values, at most 1 KB); and the marks
     drawn (each tool, color and points). Hidden areas are painted into the JPEG, not sent apart;
   - the identity token from `identify` and the sign-in session, when there are any.
-- **Similar feedback**, when the project turns it on: once the comment has 12 characters, after a
+- **Similar feedback**, when the project turns it on: once the comment has 3 words, after a
   short pause, the comment typed so far and the screen name, to find similar items, even if the
   feedback is never sent. Not stored by the SDK.
 - **Pins and My feedback**, when the project turns them on, only while pin mode is open or My
@@ -633,6 +762,9 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   `search` or `long_press`); a reply's text; the list of the person's own feedback, its screenshots'
   thumbnails and the images on their own comments and replies (both from the API's own server only)
   and "seen" for an item.
+- **Edit** on the person's own feedback, only when they pick Edit in its thread's ⋮ menu and tap Save:
+  the new text (1 to 5,000 characters), with the identity token and the sign-in session when there are
+  any.
 - **Archive and Delete** on the person's own feedback, only when they pick them: the feedback's or
   reply's ID (and `from`: `menu`, `toast` or `my_feedback`); no text. My feedback also asks for the
   person's archived list. Deleting a just-sent pin whose feedback reached the server anyway deletes it
@@ -668,14 +800,13 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   10 answers and 10 MB, deleted after 7 days, after 20 tries the server asked to wait for, and by
   `reset()`) and sent later, only as the person who answered. The ask
   and its thumbnail stay in memory only.
-- **App Review**, only in tester builds (a debuggable build, or one on the `STAGING` server; never a
-  Google Play install with the production server), only once feedback was asked to open in that
+- **App Review**, only in tester builds (a debuggable build, one on the `STAGING` server, or one
+  configured with `PintivBuild.TESTING`; never any other release build on the production server), only once feedback was asked to open in that
   launch, and only while the app's App Review setting in pintiv's web app is on: for each screen
   people open, once per build, its key (the `setScreen` name, else the activity's class name and the
   fragment on show; never text read from the screen) and the build (platform, version name, version
   code, `debug` or `internal`); and, only when the server asks for it because the build has none yet,
-  the screen's JPEG, masked on the device at least at "Passwords, card details and what your app
-  marks private", whatever Screenshot privacy says (never a `FLAG_SECURE` window, an excluded screen
+  the screen's JPEG, masked on the device at least at "Hide sensitive fields", whatever Screenshot privacy says (never a `FLAG_SECURE` window, an excluded screen
   or the keyboard), at most 1,600 pixels on its longest edge. Also the taps between screens: the
   tapped area as fractions of the window and the next screen's key. These screens and taps carry
   the identity token when there is one, never the sign-in session. Nothing while Data Saver is on or
@@ -776,7 +907,7 @@ server). Nothing is sent at `configure`, and nothing at all while `isEnabled` is
 ### What is never sent
 
 - Unmasked pixels: masks are painted in memory before the screenshot is shown, kept or sent, at the
-  level Screenshot privacy sets (at "Nothing", which the team chooses in pintiv's dashboard,
+  level Screenshot privacy sets (at "Hide nothing", which the team chooses in pintiv's dashboard,
   only password and one-time-code fields are masked in feedback's screenshot; App Review's screens are always
   masked). If drawing or
   masking fails, there is no screenshot.
@@ -823,7 +954,7 @@ server). Nothing is sent at `configure`, and nothing at all while `isEnabled` is
 - **`no_backup/pintiv/build-review`** (tester builds with App Review on only): App Review's screens that
   couldn't be sent yet (no connection, the server asked to wait, or the key was refused; one already
   waiting stays if the setting is turned off, as it may come back): each
-  screen's JPEG, always masked at least at "Passwords, card details and what your app marks private",
+  screen's JPEG, always masked at least at "Hide sensitive fields",
   and its build, screen key, when it was saved and a SHA-256 of the project key and server. At most 20
   screens and 10 MB, 7 days each (older ones are deleted the next time App Review runs); `reset()`
   deletes them. The taps between screens stay in memory only.
@@ -840,15 +971,32 @@ server). Nothing is sent at `configure`, and nothing at all while `isEnabled` is
   Project settings only, no personal data; written by settings requests, whatever the plan (at most
   once a UTC day, or when the answer changes), and when a stuck-signal send is refused (`403`);
   deleted, file and all, by a full `reset()` (not one that does nothing).
+- **`shared_prefs/pintiv_branding.xml`**: the last project settings' Branding (the theme, light or dark or
+  auto, and the two accent colors as `#RRGGBB`) and a SHA-256 of the project key and server they belong to,
+  so the floating button shows the project's colors at the next launch before the settings are fetched.
+  Project settings only, nothing about the person or their session. Replaced by each settings answer
+  (written only when it changed, off the main thread); deleted, file and all, by every `reset()`.
 - **`shared_prefs/dev.pintiv.review_ask.xml`** (tester builds): the builds whose App Review tip was
   closed with "Got it" (at most 20). `reset()` clears it.
 - **`shared_prefs/dev.pintiv.emoji.xml`**: the emoji picker's Frequently used (at most 16 emoji) and
   skin tone. Emoji only; `reset()` clears it.
+- **`no_backup/pintiv/draft`**: at most one comment closed before Send, or still being written when the
+  app went to the background, for "Continue your comment?", 24 hours from when it was kept: its text,
+  type and screen name, the pin and what it points at, the drawing's marks, whether updates were asked
+  for, the Screenshot privacy level and the capture's geometry, where the app's masks are (as boxes, no
+  pixels), the feedback's idempotency key, the project key and server, and a one-way hash of the identified person (the outbox's
+  key) or `anon`, never a token or email (`draft.json`); its screenshot with every mask painted in, never
+  an unmasked one (`draft.jpg`); and up to 3 images, already shrunk and stripped (`draft.<n>.img`).
+  Written and read off the main thread, and read only when pin mode opens. Deleted when it is sent or
+  discarded, after 24 hours (also at the app's first moment in the foreground of a later launch),
+  by `reset()`, with another project key or server, and when another person is identified (or nobody).
 - **Two Android Keystore keys**, which never leave the device: one encrypts the sign-in session, the
   other makes the outbox's one-way hashes. Only when an app's own tests turn on pintiv's fake network
   (`PintivDebug`): its stand-in outbox, `no_backup/pintiv/outbox-debug-fake`, with a key of its own.
-- **In memory only**: the screenshot, the images picked, the unsent draft (until it is sent,
-  discarded or 24 hours old; once Send starts it is in the outbox above), a sent comment and its images
+- **In memory only**: the screenshot, the images picked, the unsent draft while it is written (one
+  closed before Send, or open when the app goes to the background, is also in `no_backup/pintiv/draft`
+  above; once Send starts it is in the outbox
+  above), a comment set aside by "Upvoted instead" until its Undo ends, a sent comment and its images
   for the session (so its pin's thread opens at once), the emoji list while the picker is open, the
   email update emails go to for a person your app identified (from the settings request's answer,
   forgotten with that person's token), the identity token, the context, the cached project settings and the pins' filters (also in

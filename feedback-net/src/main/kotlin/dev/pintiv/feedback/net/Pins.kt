@@ -82,7 +82,8 @@ public object FeatureGate {
 
 /**
  * What kind of build of the host app is calling (`X-Pintiv-Build`, on every request): a debuggable app is [DEBUG],
- * else an app on pintiv's staging server is [INTERNAL], else [STORE]. [DEBUG] and [INTERNAL] are testers.
+ * else an app on pintiv's staging server, or one that `configure` marked a testing build, is [INTERNAL], else [STORE].
+ * [DEBUG] and [INTERNAL] are testers.
  */
 @PintivInternalApi
 public enum class SdkBuild(public val wireName: String) {
@@ -95,9 +96,14 @@ public enum class SdkBuild(public val wireName: String) {
     public val isTester: Boolean get() = this != STORE
 
     internal companion object {
-        /** [debuggable] wins (a debug base URL override included); then staging's base URL; else the store. */
-        fun of(debuggable: Boolean, baseUrl: String?): SdkBuild = when {
+        /**
+         * [debuggable] wins (a debug base URL override included); then a [testing] build (`configure`'s
+         * `PintivBuild.TESTING`, on any server: Google Play doesn't tell an app its track) or staging's base URL; else
+         * the store.
+         */
+        fun of(debuggable: Boolean, baseUrl: String?, testing: Boolean = false): SdkBuild = when {
             debuggable -> DEBUG
+            testing -> INTERNAL
             baseUrl != null && BaseUrls.sameServer(baseUrl, BaseUrls.STAGING) -> INTERNAL
             else -> STORE
         }
@@ -206,6 +212,13 @@ public class SdkPin internal constructor(
     public val anchor: SdkPinAnchor? = null,
     /** Who wrote it, as the server shows it; null from a server without bylines. */
     public val byline: SdkByline? = null,
+    /** When it was sent: the server's ISO 8601 time, as sent; null from a server without it. */
+    public val createdAt: String? = null,
+    /**
+     * Its comment's reactions, any emoji (as a thread's): only those someone gave, in the order first given, so its
+     * thread can show them from its first frame.
+     */
+    public val emojiReactions: List<ReviewReaction> = emptyList(),
 ) {
     override fun toString(): String = "SdkPin(#$number)"
 }
@@ -250,6 +263,11 @@ public class SdkThreadReply internal constructor(
     public val reactions: List<ReviewReaction> = emptyList(),
     /** Who wrote it, as the server shows it; null from a server without bylines. */
     public val byline: SdkByline? = null,
+    /**
+     * On the caller's own reply in a thread: whether it can still be changed (until the team replies or sets a status
+     * after it). Null on anyone else's, and from a server that doesn't say.
+     */
+    public val editable: Boolean? = null,
 ) {
     override fun toString(): String = "SdkThreadReply($author)"
 }
@@ -270,22 +288,37 @@ public class SdkThread internal constructor(
     public val upvotes: Int,
     public val upvoted: Boolean,
     public val replies: List<SdkThreadReply>,
-    /** All five reactions, always, in [ReactionKey] order (`thumbs_up` first: the same as [upvotes] and [upvoted]). */
+    /** All five reactions, always, in [ReactionKey] order (`thumbs_up` first: 👍 reactions, never [upvotes]). */
     public val reactions: List<SdkReaction>,
     /** The comment's images' links (your own feedback only), in order; at most 3. */
     public val imageUrls: List<String> = emptyList(),
     /**
-     * Every emoji given on the feedback (any one emoji, not only the five), in the order first given, at most 21; 👍 is
-     * the upvote ([upvotes], [upvoted]).
+     * Every emoji given on the feedback (any one emoji, not only the five), in the order first given; 👍 is an ordinary
+     * reaction, apart from [upvotes] and [upvoted].
      */
     public val emojiReactions: List<ReviewReaction> = emptyList(),
     /** Who wrote it, as the server shows it; null from a server without bylines. */
     public val byline: SdkByline? = null,
+    /**
+     * On the caller's own feedback: whether its comment can still be edited (until the team replies or sets a status).
+     * Null on anyone else's, and from a server that doesn't say.
+     */
+    public val editable: Boolean? = null,
 ) {
     override fun toString(): String = "SdkThread($author, ${replies.size} replies)"
 }
 
-/** An emoji reaction (`ReactionKey`), by its wire name. [THUMBS_UP] is the upvote. */
+/** The caller's comment after an edit (`SdkFeedbackEdited`). [editedAt] is the server's ISO 8601 time, as sent. */
+@PintivInternalApi
+public class FeedbackEdited internal constructor(
+    public val comment: String,
+    public val editedAt: String?,
+) {
+    // Never the text: logs carry kinds and counts only.
+    override fun toString(): String = "FeedbackEdited"
+}
+
+/** An emoji reaction (`ReactionKey`), by its wire name. [THUMBS_UP] is 👍, an ordinary reaction (never the upvote). */
 @PintivInternalApi
 public enum class ReactionKey(public val wire: String) {
     THUMBS_UP("thumbs_up"),
@@ -445,9 +478,17 @@ internal object PinsParser {
      * Whether a reply's text is sendable (`SdkReplyCreate`): 1 to 2,000 code points, not only white space, no NUL and
      * no unpaired surrogate.
      */
-    fun isValidReply(text: String?): Boolean {
+    fun isValidReply(text: String?): Boolean = isValidText(text, MAX_REPLY_CHARS)
+
+    /**
+     * Whether an edited comment is sendable (`SdkFeedbackUpdate`): 1 to 5,000 code points, not only white space, no NUL
+     * and no unpaired surrogate.
+     */
+    fun isValidComment(text: String?): Boolean = isValidText(text, MAX_TEXT_CHARS)
+
+    private fun isValidText(text: String?, max: Int): Boolean {
         if (text == null || text.isBlank()) return false
-        if (ApiClient.codePoints(text) !in 1..MAX_REPLY_CHARS) return false
+        if (ApiClient.codePoints(text) !in 1..max) return false
         var i = 0
         while (i < text.length) {
             val ch = text[i]
@@ -514,6 +555,8 @@ internal object PinsParser {
             preview = (o.opt("preview") as? String)?.let { ApiClient.clip(it, MAX_PREVIEW) } ?: "",
             anchor = anchor(o.optJSONObject("anchor")),
             byline = byline(o.opt("byline")),
+            createdAt = (o.opt("createdAt") as? String)?.let { ApiClient.clip(it, 64) },
+            emojiReactions = ReviewPinsParser.reactions(o.optJSONArray("reactions")),
         )
     }
 
@@ -598,11 +641,25 @@ internal object PinsParser {
                 upvotes = upvotes,
                 upvoted = upvoted,
                 replies = replies,
-                reactions = reactions(o.optJSONArray("reactions"), upvotes, upvoted),
+                reactions = reactions(o.optJSONArray("reactions")),
                 imageUrls = imageUrls(o.optJSONArray("images")),
                 emojiReactions = ReviewPinsParser.reactions(o.optJSONArray("reactions")),
                 byline = byline(o.opt("byline")),
+                editable = if (Author.fromWire(o.opt("author")) == Author.YOU) o.opt("editable") as? Boolean else null,
             )
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Reads `SdkFeedbackEdited`; null when its comment is missing. */
+    fun feedbackEdited(body: ByteArray): FeedbackEdited? = try {
+        val o = JSONObject(String(body, Charsets.UTF_8))
+        val comment = (o.opt("comment") as? String)?.takeIf { it.isNotEmpty() }
+        if (comment == null) {
+            null
+        } else {
+            FeedbackEdited(ApiClient.clip(comment, MAX_TEXT_CHARS), (o.opt("editedAt") as? String)?.let { ApiClient.clip(it, 64) })
         }
     } catch (_: Throwable) {
         null
@@ -621,6 +678,7 @@ internal object PinsParser {
             imageUrls = imageUrls(o.optJSONArray("images")),
             reactions = ReviewPinsParser.reactions(o.optJSONArray("reactions")),
             byline = byline(o.opt("byline")),
+            editable = if (Author.fromWire(o.opt("author")) == Author.YOU) o.opt("editable") as? Boolean else null,
         )
     }
 
@@ -664,7 +722,7 @@ internal object PinsParser {
         } else {
             val upvotes = count(o.opt("upvotes"))
             val upvoted = o.opt("upvoted") == true
-            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted, ReviewPinsParser.reactions(a))
+            ReactionState(reactions(a), upvotes, upvoted, ReviewPinsParser.reactions(a))
         }
     } catch (_: Throwable) {
         null
@@ -678,7 +736,7 @@ internal object PinsParser {
             null
         } else {
             val upvotes = count(o.opt("upvotes"))
-            ReactionState(reactions(a, upvotes, upvoted), upvotes, upvoted, ReviewPinsParser.reactions(a))
+            ReactionState(reactions(a), upvotes, upvoted, ReviewPinsParser.reactions(a))
         }
     } catch (_: Throwable) {
         null
@@ -686,9 +744,9 @@ internal object PinsParser {
 
     /**
      * Reads `SdkReactions` as all five, in [ReactionKey] order: unknown keys and malformed entries are skipped (the
-     * first of each key kept), a missing one is 0 and not reacted, and a missing `thumbs_up` is [upvotes] and [upvoted].
+     * first of each key kept), and a missing one is 0 and not reacted (`thumbs_up` too: 👍 is never the upvotes).
      */
-    fun reactions(a: JSONArray?, upvotes: Int, upvoted: Boolean): List<SdkReaction> {
+    fun reactions(a: JSONArray?): List<SdkReaction> {
         val found = HashMap<ReactionKey, SdkReaction>()
         if (a != null) {
             for (i in 0 until a.length()) {
@@ -700,7 +758,7 @@ internal object PinsParser {
             }
         }
         return ReactionKey.entries.map { key ->
-            found[key] ?: if (key == ReactionKey.THUMBS_UP) SdkReaction(key, upvotes, upvoted) else SdkReaction(key, 0, false)
+            found[key] ?: SdkReaction(key, 0, false)
         }
     }
 

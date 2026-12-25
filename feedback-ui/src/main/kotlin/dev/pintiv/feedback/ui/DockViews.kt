@@ -22,9 +22,13 @@ import android.widget.TextView
 import dev.pintiv.feedback.PintivTheme
 
 /**
- * The dock (Material): no comment sheet. A bar on the keyboard (the overlay's bottom inset
- * follows the keyboard, as `imePadding` does) with the attachment chips (Screenshot, Updates) above a rounded field
- * and a round Send. Enter adds a line; Send sends. Its failure line and the offline note sit above the chips.
+ * The comment sheet: a rounded sheet whose background runs to the screen's bottom
+ * edge, behind the keyboard and the navigation bar (the overlay pads its content above them), so the app never shows
+ * between or through them. From the top: the grabber, the field, then the round buttons under it (Screenshot, Images,
+ * Draw, Updates) with × and Send on the right; [CommentSheetLook]'s sizes and colors. Enter adds a line; Send sends. The
+ * failure line, the similar line, the offline note and the added images sit between the grabber and the field.
+ * × and the grabber close the sheet and the keyboard with pin mode still on: the pin lifts, what's written is kept,
+ * and the next tap drops the pin again and opens the sheet with it.
  */
 @SuppressLint("ViewConstructor")
 internal class DockView(
@@ -40,66 +44,68 @@ internal class DockView(
         fun onSend()
         fun onTryAgain()
 
-        /** The Screenshot chip: with a screenshot on, it asks first (the confirm dialog). */
+        /** Screenshot: with a screenshot on, it asks first (the confirm dialog). */
         fun onScreenshotChip()
         fun onUpdates()
 
-        /** The Images chip or the "+" tile: the Photo Picker, for the images still allowed. */
+        /** Images or the "+" tile: the Photo Picker, for the images still allowed. */
         fun onImagesChip()
         fun onRemoveImage(index: Int)
 
-        /** The Draw chip: the drawing tools, on the frozen screen. */
+        /** Draw: the drawing tools, on the frozen screen. */
         fun onDrawChip()
 
-        /** ⋯'s type: "Something's wrong", "An idea", or none. */
-        fun onTypeChosen(type: FeedbackType?)
+        /** ×: the sheet and the keyboard close, pin mode stays on, and the comment is kept for the pin's next drop. */
+        fun onCloseComment() = Unit
 
-        /** ⋯ opened or closed its type row (as any other chip, it closes the Updates popover). */
-        fun onMoreChip() = Unit
+        /** The grabber dragged down (or tapped): as ×. False when the sheet can't close now (it springs back). */
+        fun onGrabberClose(): Boolean = false
     }
+
+    /** The sheet's colors: the design's light ones, or its dark ones in the dark theme. */
+    val colors: CommentSheetColors = CommentSheetLook.colors(theme, SheetTheme.isDark(theme), SheetTheme.pinColor(theme))
 
     private val errorLine = TextView(context)
     val offlineNote = OfflineNoteView(context, theme)
-    private val chips = WrapRow(context)
-    val screenshotChip = DockChip(context, theme, R.string.pintiv_chip_screenshot, DockChip.Glyph.IMAGE)
-    val updatesChip = DockChip(context, theme, R.string.pintiv_chip_updates, DockChip.Glyph.BELL)
-    val imagesChip = DockChip(context, theme, R.string.pintiv_chip_images, DockChip.Glyph.CLIP)
-    val drawChip = DockChip(context, theme, R.string.pintiv_chip_draw, DockChip.Glyph.PEN)
-    val moreChip = DockChip(context, theme, R.string.pintiv_chip_more, null)
+    val grabber = SheetGrabber(context, colors)
+    private val toggles = WrapRow(context)
+    private val buttonRow = LinearLayout(context)
+    val screenshotChip = SheetRoundButton(context, colors, SheetGlyph.IMAGE, SheetRoundButton.Style.TOGGLE)
+    val imagesChip = SheetRoundButton(context, colors, SheetGlyph.CLIP, SheetRoundButton.Style.TOGGLE)
+    val drawChip = SheetRoundButton(context, colors, SheetGlyph.PEN, SheetRoundButton.Style.TOGGLE)
+    val updatesChip = SheetRoundButton(context, colors, SheetGlyph.BELL, SheetRoundButton.Style.TOGGLE)
+    val closeButton = SheetRoundButton(context, colors, SheetGlyph.CLOSE, SheetRoundButton.Style.RING)
+    val send = SheetRoundButton(context, colors, SheetGlyph.ARROW_UP, SheetRoundButton.Style.FILLED)
+    private val sendSpinner = SpinnerView(context, colors.sendIcon)
     private val imagesRow = LinearLayout(context)
 
-    /** ⋯'s row: the optional type. */
-    private val typeRow = WrapRow(context)
-    val problemChip = ChipView(context, theme, R.string.pintiv_type_problem)
-    val ideaChip = ChipView(context, theme, R.string.pintiv_type_idea_dock)
-    private var typeOpen = false
-
-    /** Similar feedback: one line above the field, with its upvote, once there's a match (from 12 characters). */
-    val similarLine = LinearLayout(context)
-    private val similarText = TextView(context)
-    val similarUpvote = TextView(context)
-    private var similarItem: SimilarEntry? = null
-    private val fieldRow = LinearLayout(context)
+    /** "Sounds like…": the top similar match and its Upvote, on top of the sheet, once there's a match (from 3 words). */
+    val similarLine = SoundsLikeBand(context, theme, colors, SheetTheme.isDark(theme)) { onSimilarUpvote(it) }
+    val similarUpvote: TextView get() = similarLine.upvote
     val comment = EditText(context).also { BrandingEnvironment.tintField(it, theme) }
-    val send = RoundSendButton(context, theme)
     private var binding = false
     private var failed = false
     private var offline = false
 
-    /** "Powered by pintiv", under the field when the config keeps it on. */
+    /** "Powered by pintiv", under the buttons when the config keeps it on. */
     val poweredBy = PoweredByFooter(context, theme) { safely("powered by") { onPoweredBy() } }
     var poweredByShown: Boolean = false
 
     init {
         orientation = VERTICAL
-        setBackgroundColor(theme.surface)
-        // A hairline above the dock, as in the frames.
-        background = android.graphics.drawable.LayerDrawable(
-            arrayOf(android.graphics.drawable.ColorDrawable(theme.outlineVariant), android.graphics.drawable.ColorDrawable(theme.surface)),
-        ).apply { setLayerInset(1, 0, dp(1), 0, 0) }
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        isClickable = true // taps on the dock never reach the frozen screen (they'd move the pin)
+        background = CommentSheetBackground(context, colors)
+        setPadding(dp(CommentSheetLook.SIDE), 0, dp(CommentSheetLook.SIDE), dp(CommentSheetLook.BOTTOM))
+        // The circles' touch targets reach 2 dp past the content's edges, and Images' badge above its circle.
+        clipChildren = false
+        clipToPadding = false
+        isClickable = true // taps on the sheet never reach the frozen screen (they'd move the pin)
         contentDescription = null
+        grabber.contentDescription = context.getString(R.string.pintiv_dock_grabber)
+        grabber.onTap = { closeFromGrabber() }
+        grabber.onDrag = { dy, done -> onGrabberDrag(dy, done) }
+        buildSimilarLine()
+        // The grabber's strip reaches the field: 8 above the bar, the bar, then the 12 under it.
+        addView(grabber, lp(dp(CommentSheetLook.GRABBER_TOP + CommentSheetLook.GRABBER_H + CommentSheetLook.GAP)))
         errorLine.apply {
             setText(R.string.pintiv_error_send)
             style(Type.BODY_MEDIUM, theme.onErrorContainer)
@@ -108,112 +114,51 @@ internal class DockView(
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
             visibility = GONE
         }
-        addView(errorLine, lp().apply { bottomMargin = dp(8) })
-        buildSimilarLine()
-        addView(offlineNote, lp().apply { bottomMargin = dp(8) })
+        addView(errorLine, lp().apply { bottomMargin = dp(CommentSheetLook.GAP) })
+        addView(offlineNote, lp().apply { bottomMargin = dp(CommentSheetLook.GAP) })
         offlineNote.visibility = GONE
-        chips.gapX = dp(8)
-        chips.gapY = dp(4)
-        screenshotChip.setOnClickListener { safely("screenshot chip") { callbacks.onScreenshotChip() } }
-        updatesChip.setOnClickListener { safely("updates chip") { callbacks.onUpdates() } }
-        chips.addView(screenshotChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        imagesChip.setOnClickListener { safely("images chip") { callbacks.onImagesChip() } }
-        // The frames' order: Screenshot, Images, (Draw), Updates.
-        chips.addView(imagesChip, 1, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        drawChip.setOnClickListener { safely("draw chip") { callbacks.onDrawChip() } }
-        chips.addView(drawChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        chips.addView(updatesChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        moreChip.contentDescription = context.getString(R.string.pintiv_chip_more_description)
-        moreChip.setOnClickListener { safely("more chip") { callbacks.onMoreChip(); typeOpen = !typeOpen; typeRow.visibility = if (typeOpen) VISIBLE else GONE; moreChip.isChecked = typeOpen || chosenType != null } }
-        chips.addView(moreChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        addView(chips, lp().apply { bottomMargin = dp(4) })
-        typeRow.gapX = dp(8)
-        problemChip.setOnClickListener { safely("type") { choose(FeedbackType.PROBLEM) } }
-        ideaChip.setOnClickListener { safely("type") { choose(FeedbackType.IDEA) } }
-        typeRow.addView(problemChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        typeRow.addView(ideaChip, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
-        typeRow.visibility = GONE
-        addView(typeRow, lp().apply { bottomMargin = dp(4) })
-        imagesRow.orientation = HORIZONTAL
-        imagesRow.visibility = GONE
-        addView(imagesRow, lp().apply { bottomMargin = dp(4) })
         buildField()
+        buildButtons()
+        addView(poweredBy, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(4) + dp(CommentSheetLook.INSET)
+        })
+        poweredBy.visibility = GONE
     }
 
-    private fun lp() = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-
-    private var chosenType: FeedbackType? = null
-
-    /** Opens ⋯'s row (the type), as a tap on ⋯ does. */
-    fun openTypeRow() {
-        if (typeOpen) return
-        typeOpen = true
-        typeRow.visibility = if (chips.visibility == VISIBLE) VISIBLE else GONE
-        moreChip.isChecked = true
-    }
-
-    private fun choose(t: FeedbackType) {
-        val next = if (chosenType == t) null else t
-        chosenType = next
-        problemChip.isChecked = next == FeedbackType.PROBLEM
-        ideaChip.isChecked = next == FeedbackType.IDEA
-        moreChip.isChecked = typeOpen || next != null
-        callbacks.onTypeChosen(next)
-    }
+    private fun lp(height: Int = LayoutParams.WRAP_CONTENT) = LayoutParams(LayoutParams.MATCH_PARENT, height)
 
     private fun buildSimilarLine() {
-        similarLine.apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(theme.surfaceContainer, dpF(12f))
-            setPaddingRelative(dp(12), 0, dp(4), 0)
-            minimumHeight = dp(48)
-            visibility = GONE
-        }
-        similarText.apply {
-            style(Type.BODY_MEDIUM, theme.onSurface)
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        similarLine.addView(similarText, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        similarUpvote.apply {
-            style(Type.LABEL_LARGE, theme.primary)
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            minWidth = dp(48)
-            setPadding(dp(12), 0, dp(12), 0)
-            isClickable = true
-            isFocusable = true
-            background = ripple(null, rounded(Color.BLACK, dpF(20f)), SheetTheme.ripple(theme))
-            setOnClickListener { safely("similar upvote") { similarItem?.let { onSimilarUpvote(it) } } }
-        }
-        similarLine.addView(similarUpvote, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        addView(similarLine, lp().apply { bottomMargin = dp(8) })
+        // Above the grabber, across the whole sheet (past its side padding).
+        addView(similarLine, lp().apply {
+            marginStart = -dp(CommentSheetLook.SIDE)
+            marginEnd = -dp(CommentSheetLook.SIDE)
+        })
     }
 
     /** The similar line: the best match, or none. */
     fun setSimilar(items: List<SimilarEntry>, comment: String) {
         val first = items.firstOrNull()
-        similarItem = first
         val on = first != null && DockRules.similarLineVisible(comment, items.size)
-        similarLine.visibility = if (on) VISIBLE else GONE
+        if (similarWanted != on) {
+            similarWanted = on
+            refreshOptional()
+            refit()
+        }
         if (first == null) return
-        similarText.text = context.getString(R.string.pintiv_similar_line, first.preview)
-        similarUpvote.text = context.getString(R.string.pintiv_similar_line_upvote, first.upvotes)
-        similarUpvote.contentDescription = context.getString(R.string.pintiv_similar_upvote, first.upvotes)
+        similarLine.bind(first)
     }
 
+    /** The band's Upvote is on its way: the pill waits. */
+    fun setSimilarBusy(busy: Boolean) = similarLine.setBusy(busy)
+
     private fun buildField() {
-        fieldRow.apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.BOTTOM
-            background = rounded(theme.surfaceContainer, dpF(28f))
-            setPadding(dp(16), dp(4), dp(4), dp(4))
-        }
         comment.apply {
-            style(Type.BODY_LARGE, theme.onSurface)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, CommentSheetLook.FIELD_TEXT_SP)
+            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+            setTextColor(colors.text)
             setHint(R.string.pintiv_dock_hint)
-            setHintTextColor(theme.onSurfaceVariant)
+            setHintTextColor(colors.placeholder)
             // Enter adds a line (a multi-line field with no action key); Send is the round button.
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
@@ -222,9 +167,12 @@ internal class DockView(
             maxLines = DockRules.FIELD_MAX_LINES
             isVerticalScrollBarEnabled = true
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            background = null
-            setPadding(0, dp(10), dp(8), dp(10))
-            minHeight = dp(48)
+            background = rounded(colors.field, dpF(CommentSheetLook.FIELD_CORNER))
+            // The frame's padding, less the font's own (the text is 21 tall in a 52 tall field).
+            includeFontPadding = false
+            setPadding(dp(CommentSheetLook.FIELD_PAD_H), dp(CommentSheetLook.FIELD_PAD_V), dp(CommentSheetLook.FIELD_PAD_H), dp(CommentSheetLook.FIELD_PAD_V))
+            minHeight = dp(CommentSheetLook.FIELD_MIN_H)
+            minimumHeight = dp(CommentSheetLook.FIELD_MIN_H)
             if (android.os.Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setOnFocusChangeListener { _, has -> if (has && !droppingFocus) safely("dock focus") { callbacks.onCommentFocused() } }
             setOnClickListener { safely("dock focus") { callbacks.onCommentFocused() } }
@@ -245,57 +193,109 @@ internal class DockView(
                 }
             })
         }
-        fieldRow.addView(comment, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        send.setOnClickListener { safely("dock send") { if (failed) callbacks.onTryAgain() else callbacks.onSend() } }
-        fieldRow.addView(send, LayoutParams(dp(48), dp(48)))
-        addView(fieldRow, lp().apply { topMargin = dp(4) })
-        addView(poweredBy, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            topMargin = dp(2)
-        })
-        poweredBy.visibility = GONE
+        addView(comment, lp())
+        // The field grows with the text: what fits is checked again (after this layout pass).
+        comment.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) refit()
+        }
     }
 
-    /** The images now, as thumbnails with ✕, and "+" while there's room. */
+    private fun buildButtons() {
+        val inset = dp(CommentSheetLook.INSET)
+        val gap = dp(CommentSheetLook.TARGET_GAP)
+        screenshotChip.contentDescription = context.getString(R.string.pintiv_chip_screenshot)
+        imagesChip.contentDescription = context.getString(R.string.pintiv_chip_images)
+        imagesChip.checkable = false
+        drawChip.contentDescription = context.getString(R.string.pintiv_chip_draw)
+        drawChip.checkable = false
+        updatesChip.contentDescription = context.getString(R.string.pintiv_chip_updates)
+        closeButton.contentDescription = context.getString(R.string.pintiv_dock_close)
+        screenshotChip.setOnClickListener { safely("screenshot chip") { callbacks.onScreenshotChip() } }
+        imagesChip.setOnClickListener { safely("images chip") { callbacks.onImagesChip() } }
+        drawChip.setOnClickListener { safely("draw chip") { callbacks.onDrawChip() } }
+        updatesChip.setOnClickListener { safely("updates chip") { callbacks.onUpdates() } }
+        closeButton.setOnClickListener { safely("dock close") { callbacks.onCloseComment() } }
+        send.setOnClickListener { safely("dock send") { if (failed) callbacks.onTryAgain() else callbacks.onSend() } }
+        // The frames' order: Screenshot, Images, Draw, Updates; they wrap to a second row before anything clips.
+        toggles.gapX = gap
+        toggles.gapY = dp(4)
+        for (b in listOf(screenshotChip, imagesChip, drawChip, updatesChip)) {
+            toggles.addView(b, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        toggles.clipChildren = false
+        toggles.clipToPadding = false
+        buttonRow.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.TOP
+            clipChildren = false
+            clipToPadding = false
+        }
+        buttonRow.addView(toggles, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
+        buttonRow.addView(closeButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = gap })
+        val sendBox = FrameLayout(context).apply { clipChildren = false }
+        sendBox.addView(send, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        sendBox.addView(sendSpinner, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        sendSpinner.visibility = GONE
+        buttonRow.addView(sendBox, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        // The thumbnails between the field and the buttons, 12 under the field (their badges use 6 of it).
+        imagesRow.orientation = HORIZONTAL
+        imagesRow.visibility = GONE
+        imagesRow.clipChildren = false
+        imagesRow.clipToPadding = false
+        // Each cell reaches above its picture for the remove targets: the pictures still sit 12 under the field.
+        val picTop = CommentSheetLook.thumbnailCell().third
+        addView(imagesRow, lp().apply { topMargin = dp(CommentSheetLook.GAP) - dp(picTop) })
+        // The circles line up with the field's edges, 12 under it (their targets reach 2 past both).
+        addView(buttonRow, lp().apply {
+            topMargin = dp(CommentSheetLook.GAP) - inset
+            marginStart = -inset
+            marginEnd = -inset
+            bottomMargin = -inset
+        })
+        // TalkBack's order: the field, the buttons, ×, Send, then the grabber.
+        for (v in listOf(comment, screenshotChip, imagesChip, drawChip, updatesChip, closeButton, send, grabber)) v.id = View.generateViewId()
+        grabber.accessibilityTraversalAfter = send.id
+        comment.accessibilityTraversalAfter = View.NO_ID
+    }
+
+    /** Image [n]'s (from 1) remove ×, or null (debug API and device tests). */
+    fun removeImageButton(n: Int): View? = (imagesRow.getChildAt(n - 1) as? SheetThumbnail)?.removeButton
+
+    /** The images now, as thumbnails with ✕. */
     private var shownImages: List<PickedImage> = emptyList()
     private var imagesBusy = false
 
     private fun bindImages(images: List<PickedImage>, busy: Boolean) {
         val n = images.size
         val max = ImageRules.MAX_IMAGES
-        imagesChip.text = if (n == 0) context.getString(R.string.pintiv_chip_images) else context.getString(R.string.pintiv_chip_images_count, n, max)
-        imagesChip.isChecked = n > 0
+        imagesChip.isOn = n > 0
+        imagesChip.badge = CommentSheetLook.badge(n)
         imagesChip.isEnabled = !busy && n < max
-        imagesChip.contentDescription = context.getString(R.string.pintiv_chip_images_description, n, max)
-        if (images == shownImages && busy == imagesBusy) return
+        imagesChip.state = context.getString(R.string.pintiv_dock_images_state, n, max)
+        if (images == shownImages && busy == imagesBusy) {
+            if (imagesWanted != n > 0) {
+                imagesWanted = n > 0
+                refreshOptional()
+            }
+            return
+        }
         shownImages = ArrayList(images)
         imagesBusy = busy
         imagesRow.removeAllViews()
+        // No "+" tile: the Images button adds them.
         images.forEachIndexed { i, img ->
-            val tile = ImageTile(context, theme, img, i) { safely("remove image") { callbacks.onRemoveImage(i) } }
+            val tile = SheetThumbnail(context, colors, img, i) { safely("remove image") { callbacks.onRemoveImage(i) } }
             tile.removeButton.isEnabled = !busy
-            imagesRow.addView(tile, LayoutParams(dp(64), dp(64)).apply { marginEnd = dp(8) })
+            val (cellW, cellH, _) = CommentSheetLook.thumbnailCell()
+            // Cells overlap where a target reaches past its picture: the pictures stay 10 apart.
+            val overRight = cellW - CommentSheetLook.THUMB
+            imagesRow.addView(tile, LayoutParams(dp(cellW), dp(cellH)).apply { if (i > 0) marginStart = dp(CommentSheetLook.THUMB_GAP) - dp(overRight) })
         }
-        if (n in 1 until max) {
-            val add = FrameLayout(context).apply {
-                background = ripple(rounded(theme.surfaceContainer, dpF(12f), theme.outline, dp(1)), rounded(Color.BLACK, dpF(12f)), SheetTheme.ripple(theme))
-                isClickable = true
-                isFocusable = true
-                isEnabled = !busy
-                contentDescription = context.getString(R.string.pintiv_image_add_description)
-                setOnClickListener { safely("add image") { callbacks.onImagesChip() } }
-                addView(ImageView(context).apply {
-                    setImageDrawable(IconDrawable(context, Icon.PLUS, 14f, theme.onSurfaceVariant))
-                    scaleType = ImageView.ScaleType.CENTER
-                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-                }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-            }
-            imagesRow.addView(add, LayoutParams(dp(64), dp(64)))
-        }
-        imagesRow.visibility = if (n > 0) VISIBLE else GONE
+        imagesWanted = n > 0
+        refreshOptional()
     }
 
-    /** Shows [draft] in [state]: the text, the chips' states, Send's. */
+    /** Shows [draft] in [state]: the text, the buttons' states, Send's. */
     fun bind(draft: Draft, state: SendState, updates: UpdatesChip, upvoting: Boolean, drawingOn: Boolean = false) {
         binding = true
         try {
@@ -310,56 +310,157 @@ internal class DockView(
         val busy = state == SendState.SENDING || state == SendState.STILL_SENDING
         errorLine.visibility = if (failed) VISIBLE else GONE
         offlineNote.visibility = if (offline && !failed && !busy) VISIBLE else GONE
-        poweredBy.visibility = if (poweredByShown && !busy) VISIBLE else GONE
+        poweredByWanted = poweredByShown && !busy
         comment.isEnabled = !busy
-        screenshotChip.isChecked = draft.hasScreenshot
+        screenshotChip.isOn = draft.hasScreenshot
         screenshotChip.visibility = if (draft.hasScreenshot) VISIBLE else GONE
         screenshotChip.isEnabled = !busy
-        screenshotChip.contentDescription = context.getString(
-            if (draft.hasScreenshot) R.string.pintiv_chip_screenshot_on_description else R.string.pintiv_chip_screenshot_off_description,
-        )
+        screenshotChip.state = context.getString(if (draft.hasScreenshot) R.string.pintiv_dock_on else R.string.pintiv_dock_off)
         bindUpdates(updates, busy)
         bindImages(draft.images, busy)
         drawChip.visibility = if (drawingOn && draft.hasScreenshot) VISIBLE else GONE
-        drawChip.isChecked = draft.drawing.marks.isNotEmpty() || draft.drawing.hides.isNotEmpty()
+        drawChip.isOn = draft.drawing.marks.isNotEmpty() || draft.drawing.hides.isNotEmpty()
         drawChip.isEnabled = !busy
-        chosenType = draft.type
-        problemChip.isChecked = draft.type == FeedbackType.PROBLEM
-        ideaChip.isChecked = draft.type == FeedbackType.IDEA
-        moreChip.isChecked = typeOpen || draft.type != null
-        // The chips once there's text, as on the web and iOS.
-        val chipsOn = DockRules.chipsVisible(draft.comment, draft.images.size)
-        chips.visibility = if (chipsOn) VISIBLE else GONE
-        typeRow.visibility = if (chipsOn && typeOpen) VISIBLE else GONE
-        if (!chipsOn) imagesRow.visibility = GONE
-        send.setBusy(busy)
-        send.isEnabled = DockRules.sendEnabled(draft.comment, busy, upvoting)
+        closeButton.isEnabled = !busy
+        setSend(DockRules.sendEnabled(draft.comment, busy, upvoting), busy)
+        refreshOptional()
+        fit()
+    }
+
+    // ---- Room: the sheet never runs past the top of the screen (landscape, large text, the keyboard up) ----
+
+    private var poweredByWanted = false
+    private var imagesWanted = false
+    private var similarWanted = false
+
+    /** How tall the sheet may be (px, its padding included), and its bottom padding once the keyboard settles; 0: no limit. */
+    private var room = 0
+    private var settledBottom = 0
+
+    /** [CommentSheetLook.compactLevel]'s level now: what's left out for room. */
+    var compact: Int = 0
+        private set
+
+    /**
+     * The room above the keyboard changed: [roomPx] for the whole sheet, with [bottomPaddingPx] under its content once
+     * the keyboard has settled (while it slides the padding follows it, frame by frame).
+     */
+    fun setRoom(roomPx: Int, bottomPaddingPx: Int) {
+        if (room == roomPx && settledBottom == bottomPaddingPx) return
+        room = roomPx
+        settledBottom = bottomPaddingPx
+        fit()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        // A new width (a rotation, the first layout) changes what fits: checked again after this layout pass.
+        if (w != oldw) refit()
+    }
+
+    private var refitPosted = false
+
+    /** [fit] once after this layout pass (the field grew, a row came or went, a new width); never twice queued. */
+    private fun refit() {
+        if (refitPosted) return
+        refitPosted = true
+        post {
+            refitPosted = false
+            fit()
+        }
+    }
+
+    /** Shows the optional rows that are wanted and fit the [compact] level. */
+    private fun refreshOptional() {
+        imagesRow.visibility = if (imagesWanted && compact < 1) VISIBLE else GONE
+        similarLine.visibility = if (similarWanted && compact < 2) VISIBLE else GONE
+        poweredBy.visibility = if (poweredByWanted && compact < 3) VISIBLE else GONE
+        val lines = if (compact >= 4) CommentSheetLook.COMPACT_FIELD_LINES else DockRules.FIELD_MAX_LINES
+        if (comment.maxLines != lines) comment.maxLines = lines
     }
 
     /**
-     * The Updates chip: pintiv's sign-in ("Updates", then on once signed in), or, for a person the app's identity covers,
-     * "Updates ✓" while on (outlined in the accent, a tap shows where they go) and "Updates" once turned off.
+     * Leaves out what the sheet can do without, step by step, until it fits [room], in this order: the thumbnails (Images
+     * keeps its count), then the similar line, then "Powered by", then the field's extra lines (it scrolls). The field
+     * and the buttons always show; the buttons wrap before they clip.
+     */
+    private fun fit() = safely("dock fit") {
+        val w = width.takeIf { it > 0 } ?: (parent as? View)?.width ?: 0
+        if (room <= 0 || w <= 0) {
+            if (compact != 0) {
+                compact = 0
+                refreshOptional()
+            }
+            return@safely
+        }
+        val before = compact
+        val spec = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY)
+        val unbounded = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        for (level in 0..CommentSheetLook.MAX_COMPACT) {
+            compact = level
+            refreshOptional()
+            measure(spec, unbounded)
+            if (CommentSheetLook.fits(measuredHeight, paddingBottom, settledBottom, room)) break
+        }
+        // The trial measures above leave this view's measured size stale: laid out again only when something changed.
+        if (compact != before) requestLayout()
+    }
+
+    /** Send: enabled with text, at 40% and disabled without; while sending, full and turning (TalkBack: "Sending"). */
+    private fun setSend(enabled: Boolean, busy: Boolean) {
+        send.isEnabled = enabled
+        if (busy) send.alpha = 1f
+        send.iconShown = !busy
+        sendSpinner.visibility = if (busy) VISIBLE else GONE
+        send.contentDescription = context.getString(if (busy) R.string.pintiv_dock_sending_description else R.string.pintiv_dock_send)
+    }
+
+    /** Send's state as the field changes (no full bind). */
+    fun setSendEnabled(enabled: Boolean) {
+        val busy = sendSpinner.visibility == VISIBLE
+        setSend(enabled && !busy, busy)
+    }
+
+    /**
+     * Updates: pintiv's sign-in (off, then on once signed in), or, for a person the app's identity covers, on (a tap
+     * shows where they go) and off once turned off.
      */
     private fun bindUpdates(updates: UpdatesChip, busy: Boolean) {
         updatesChip.visibility = if (updates == UpdatesChip.HIDDEN) GONE else VISIBLE
-        updatesChip.outlined = updates == UpdatesChip.APP_ON
-        updatesChip.isChecked = updates == UpdatesChip.SIGNED_IN || updates == UpdatesChip.APP_ON
-        val label = if (updates == UpdatesChip.APP_ON) R.string.pintiv_chip_updates_app_on else R.string.pintiv_chip_updates
-        val labelText = context.getString(label)
-        if (updatesChip.text.toString() != labelText) updatesChip.text = labelText
+        val on = updates == UpdatesChip.SIGNED_IN || updates == UpdatesChip.APP_ON
+        updatesChip.isOn = on
         updatesChip.isEnabled = !busy && updates != UpdatesChip.SIGNED_IN
-        updatesChip.contentDescription = context.getString(
-            when (updates) {
-                UpdatesChip.SIGNED_IN -> R.string.pintiv_chip_updates_on_description
-                UpdatesChip.APP_ON -> R.string.pintiv_chip_updates_app_on_description
-                UpdatesChip.APP_OFF -> R.string.pintiv_chip_updates_app_off_description
-                UpdatesChip.SIGN_IN, UpdatesChip.HIDDEN -> R.string.pintiv_chip_updates_off_description
-            },
-        )
+        updatesChip.state = context.getString(if (on) R.string.pintiv_dock_on else R.string.pintiv_dock_off)
     }
 
-    /** Whether the chips show now. */
-    val chipsShown: Boolean get() = chips.visibility == VISIBLE
+    /** The grabber follows the finger down; released far enough, the sheet closes (the pin lifts), else springs back. */
+    private fun onGrabberDrag(dy: Float, done: Boolean) = safely("dock grabber drag") {
+        if (!done) {
+            translationY = dy.coerceAtLeast(0f)
+            return@safely
+        }
+        if (dy > CommentSheetLook.dragThresholdPx(height, resources.displayMetrics.density) && callbacks.onGrabberClose()) {
+            translationY = 0f
+        } else {
+            animate().translationY(0f).setDuration(150).start()
+        }
+    }
+
+    private fun closeFromGrabber() {
+        callbacks.onGrabberClose()
+    }
+
+    /**
+     * Whether the grabber can close the sheet (pin mode: a screenshot to drop the pin on again). Text only, it's drawn
+     * as in the frames but takes no touch and TalkBack skips it (it would promise what it can't do).
+     */
+    fun setGrabberActive(on: Boolean) {
+        if (grabber.isEnabled == on) return
+        grabber.isEnabled = on
+        grabber.isClickable = on
+        grabber.isFocusable = on
+        grabber.importantForAccessibility = if (on) IMPORTANT_FOR_ACCESSIBILITY_YES else IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
 
     fun setOffline(on: Boolean) {
         offline = on
@@ -451,6 +552,8 @@ internal class DockView(
         safely("dock detach") {
             dropFocusWaiter()
             removeCallbacks(keyboardSettled)
+            animate().cancel()
+            translationY = 0f
         }
         super.onDetachedFromWindow()
     }
@@ -460,7 +563,12 @@ private const val KEYBOARD_SETTLE_MILLIS = 450L
 
 /** The dock's round Send: pintiv's filled button with an arrow, a spinner while sending. A 48 dp target. */
 @SuppressLint("ViewConstructor")
-internal class RoundSendButton(context: Context, private val theme: PintivTheme) : FrameLayout(context) {
+internal class RoundSendButton(
+    context: Context,
+    private val theme: PintivTheme,
+    /** What it sits on (the reply field's pill): a light accent on it, or a very dark one on the dark card, gets an edge. */
+    private val behind: Int = theme.surfaceContainer,
+) : FrameLayout(context) {
     private val arrowOn = IconDrawable(context, Icon.ARROW_UP, 16f, theme.onPrimary)
     private val arrowOff = IconDrawable(context, Icon.ARROW_UP, 16f, theme.onSurfaceVariant)
     private val arrow = ImageView(context)
@@ -493,6 +601,8 @@ internal class RoundSendButton(context: Context, private val theme: PintivTheme)
             android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.OVAL
                 setColor(if (on) theme.primary else theme.outlineVariant)
+                // Filled with the accent: an edge when the accent barely shows on what's behind it.
+                if (on) BrandColors.fillEdge(theme.primary, behind)?.let { setStroke(Math.round(dpF(BrandColors.FILL_EDGE_DP)), it) }
             },
             android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(Color.BLACK) },
         )
@@ -508,134 +618,6 @@ internal class RoundSendButton(context: Context, private val theme: PintivTheme)
             super.onInitializeAccessibilityNodeInfo(info)
             info.className = "android.widget.Button"
         }
-    }
-}
-
-/**
- * A Material 3 filter chip for the dock (Screenshot, Updates): 32 dp drawn in a 48 dp target, an icon before the
- * label, filled in pintiv's container color while on.
- */
-@SuppressLint("ViewConstructor")
-internal class DockChip(context: Context, private val theme: PintivTheme, labelRes: Int, private val glyph: Glyph?) : TextView(context) {
-    enum class Glyph { IMAGE, BELL, CLIP, PEN }
-
-    var isChecked: Boolean = false
-        set(value) {
-            field = value
-            restyle()
-        }
-
-    /** While checked: outlined in the accent, the label in the accent too (the Updates chip covered by the app). */
-    var outlined: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            restyle()
-        }
-
-    init {
-        text = context.getString(labelRes)
-        gravity = Gravity.CENTER
-        minHeight = dp(48)
-        isClickable = true
-        isFocusable = true
-        compoundDrawablePadding = dp(8)
-        restyle()
-    }
-
-    override fun setEnabled(enabled: Boolean) {
-        super.setEnabled(enabled)
-        alpha = if (enabled || isChecked) 1f else 0.6f
-    }
-
-    private fun restyle() {
-        val accent = isChecked && outlined
-        val fg = when {
-            accent -> theme.primary
-            isChecked -> theme.onPrimaryContainer
-            else -> theme.onSurfaceVariant
-        }
-        style(Type.LABEL_LARGE, fg)
-        val inset = dp(8)
-        val r = dpF(8f)
-        val fill = when {
-            accent -> rounded(theme.primaryContainer, r, theme.primary, dp(1))
-            isChecked -> rounded(theme.primaryContainer, r)
-            else -> rounded(theme.surfaceContainer, r, theme.outlineVariant, dp(1))
-        }
-        background = ripple(
-            android.graphics.drawable.InsetDrawable(fill, 0, inset, 0, inset),
-            android.graphics.drawable.InsetDrawable(rounded(Color.BLACK, r), 0, inset, 0, inset),
-            SheetTheme.ripple(theme),
-        )
-        val icon = when (glyph) {
-            Glyph.IMAGE -> IconDrawable(context, Icon.IMAGE, 18f, fg)
-            Glyph.BELL -> IconDrawable(context, Icon.BELL, 14f, fg)
-            Glyph.CLIP -> IconDrawable(context, Icon.ATTACH, 20f, fg)
-            Glyph.PEN -> IconDrawable(context, Icon.EDIT, 18f, fg)
-            null -> null
-        }
-        icon?.setBounds(0, 0, dp(18), dp(18))
-        setCompoundDrawablesRelative(icon, null, null, null)
-        // "Updates ✓" takes the room its check needs from the padding, so the chips' row doesn't reflow when it turns.
-        if (accent) {
-            compoundDrawablePadding = dp(2)
-            setPaddingRelative(dp(8), 0, dp(6), 0)
-        } else {
-            compoundDrawablePadding = dp(8)
-            setPaddingRelative(if (icon == null) dp(14) else dp(12), 0, dp(14), 0)
-        }
-    }
-
-    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
-        safely("dock chip accessibility") {
-            super.onInitializeAccessibilityNodeInfo(info)
-            info.isCheckable = true
-            info.isChecked = isChecked
-            info.className = "android.widget.CompoundButton"
-        }
-    }
-}
-
-/** An added image in the dock: its thumbnail, rounded, with a ✕ to remove it (a 48 dp target). */
-@SuppressLint("ViewConstructor")
-internal class ImageTile(context: Context, theme: PintivTheme, image: PickedImage, index: Int, onRemove: () -> Unit) : FrameLayout(context) {
-    val removeButton = ImageView(context)
-
-    init {
-        clipChildren = false
-        val pic = ImageView(context).apply {
-            setImageBitmap(image.thumbnail)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-            clipToOutline = true
-            outlineProvider = object : android.view.ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: android.graphics.Outline) =
-                    safely("dock tile outline") { outline.setRoundRect(0, 0, view.width, view.height, view.dpF(12f)) }
-            }
-            background = rounded(theme.surfaceContainer, dpF(12f))
-        }
-        addView(pic, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        removeButton.apply {
-            val dot = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(theme.inverseSurface)
-                setStroke(dp(2), Color.WHITE)
-            }
-            val icon = IconDrawable(context, Icon.CLOSE, 9f, theme.inverseOnSurface)
-            setImageDrawable(android.graphics.drawable.LayerDrawable(arrayOf(dot, icon)).apply {
-                // A 22 dp dot in the target's top right corner (the thumbnail's).
-                setLayerInset(0, dp(22), dp(4), dp(4), dp(22))
-                setLayerInset(1, dp(22), dp(4), dp(4), dp(22))
-            })
-            scaleType = ImageView.ScaleType.FIT_XY
-            isClickable = true
-            isFocusable = true
-            contentDescription = context.getString(R.string.pintiv_image_remove_description, index + 1)
-            setOnClickListener { onRemove() }
-        }
-        // A 48 dp target in the thumbnail's top right corner, its dot at the corner as in the frame.
-        addView(removeButton, LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END))
     }
 }
 
@@ -694,49 +676,19 @@ internal class SentToastView(
         addView(dismiss, LayoutParams(dp(48), dp(48)))
     }
 
-    /** Shows [textRes]; Undo only while it can still be used. */
-    fun show(textRes: Int, withUndo: Boolean) {
+    /** Shows [textRes]; Undo only while it can still be used (read as [undoDescription]); ✕ with [withDismiss]. */
+    fun show(textRes: Int, withUndo: Boolean, withDismiss: Boolean = true, undoDescription: Int = R.string.pintiv_toast_undo_description) {
         message.setText(textRes)
         undo.visibility = if (withUndo) VISIBLE else GONE
-    }
-}
-
-/** The Done bar: "✓ Done" and "Tap anywhere to comment again", on the inverse surface. Pin mode stays on. */
-@SuppressLint("ViewConstructor")
-internal class DoneBarView(context: Context, theme: PintivTheme, onDone: () -> Unit) : LinearLayout(context) {
-    val done = TextView(context)
-    val hint = TextView(context)
-
-    init {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        background = rounded(theme.inverseSurface, dpF(28f))
-        elevation = dpF(6f)
-        setPaddingRelative(dp(6), dp(6), dp(20), dp(6))
-        done.apply {
-            text = "✓ " + context.getString(R.string.pintiv_done)
-            style(Type.LABEL_BUTTON, theme.onPrimary)
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            setPadding(dp(16), 0, dp(16), 0)
-            background = ripple(rounded(theme.primary, dpF(24f)), rounded(Color.BLACK, dpF(24f)), 0x33FFFFFF)
-            isClickable = true
-            isFocusable = true
-            contentDescription = context.getString(R.string.pintiv_done_description)
-            setOnClickListener { safely("done") { onDone() } }
-        }
-        addView(done, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(12) })
-        hint.apply {
-            setText(R.string.pintiv_comment_again)
-            style(Type.BODY_LARGE, theme.inverseOnSurface)
-        }
-        addView(hint, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        undo.contentDescription = context.getString(undoDescription)
+        dismiss.visibility = if (withDismiss) VISIBLE else GONE
+        setPaddingRelative(dp(20), dp(4), if (withDismiss) dp(4) else dp(8), dp(4))
     }
 }
 
 /**
- * The comments sent in this pin-mode session, as your pins where they were: your initial when you're
- * identified, else a person icon. Display only: a sibling over the frozen screen, never in a screenshot.
+ * The comments sent in this pin-mode session, as your pins where they were: your initial, as your pins from the
+ * server show it. Display only: a sibling over the frozen screen, never in a screenshot.
  */
 internal class SentMarkersView(
     context: Context,
@@ -750,16 +702,21 @@ internal class SentMarkersView(
             invalidate()
             contentDescription = if (value.any { it.shown }) context.getString(R.string.pintiv_your_pin_person) else null
         }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = theme.primary }
-    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = context.dpF(2f) }
+    // The pin visibility rule: the ring and the letter in the pin's edge color (white, or dark ink on a light pin color).
+    private val pinColor = SheetTheme.pinColor(theme)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = pinColor }
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = BrandColors.pinEdge(pinColor)
+        style = Paint.Style.STROKE
+        strokeWidth = context.dpF(2f)
+    }
     private val shadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(40, 0, 0, 0) }
     private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = theme.onPrimary
+        color = ring.color
         textAlign = Paint.Align.CENTER
         textSize = context.dpF(13f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
-    private val mark = MarkAvatarDrawable.you(context, theme, 28f)
     private val out = FloatArray(2)
 
     init {
@@ -771,8 +728,8 @@ internal class SentMarkersView(
     override fun onDraw(canvas: Canvas) {
         safely("sent markers") {
             val r = dpF(14f)
-            // Your pins: pintiv's mark, white on brand blue (the design's rule), also when your initial is known.
-            val half = r.toInt()
+            // Your pins: your initial (as your pins from the server show it) in the edge color on the pin color, ringed in
+            // it, from the moment they're sent.
             for (m in markers) {
                 if (!m.shown) continue
                 val p = m.pin ?: continue
@@ -780,9 +737,9 @@ internal class SentMarkersView(
                 val cx = out[0]
                 val cy = out[1] - r
                 canvas.drawCircle(cx, cy + dpF(2f), r + dpF(1f), shadow)
-                canvas.drawCircle(cx, cy, r + dpF(2f), ring)
-                mark.setBounds((cx - half).toInt(), (cy - half).toInt(), (cx + half).toInt(), (cy + half).toInt())
-                mark.draw(canvas)
+                canvas.drawCircle(cx, cy, r + ring.strokeWidth / 2f, ring)
+                canvas.drawCircle(cx, cy, r, fill)
+                canvas.drawText(PinMarkerView.YOUR_PIN_MARK, cx, cy - (label.descent() + label.ascent()) / 2f, label)
             }
         }
     }

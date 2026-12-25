@@ -105,12 +105,17 @@ public class CaptureStats internal constructor(
     public val windowMethods: List<WindowMethod>,
     /** The masks painted, in output pixels. */
     public val masks: List<MaskRect>,
-    /** Time spent on the main thread, in milliseconds. */
+    /** Time spent on the main thread, in milliseconds (wall time: it counts time the thread waited for a CPU, too). */
     public val mainThreadMillis: Double,
     /** From the call to the result, in milliseconds. */
     public val totalMillis: Double,
     /** The most bitmap memory the capture held at once, in bytes. */
     public val peakBitmapBytes: Long,
+    /**
+     * The main thread's CPU time in the same steps as [mainThreadMillis], in milliseconds: the work itself, without the
+     * time the thread waited (for a CPU, a lock or the garbage collector). -1 when the device doesn't give it.
+     */
+    public val mainThreadCpuMillis: Double = -1.0,
 )
 
 /** The result of [PintivCapture.capture]. */

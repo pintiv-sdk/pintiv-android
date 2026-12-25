@@ -43,19 +43,21 @@ internal class OverlayRootView(
     interface Callbacks : ComposerView.Callbacks, DockView.Callbacks, ReviewView.Callbacks, SignInView.Callbacks {
         fun onCancel()
 
-        /** The Sent toast's Undo, its ✕, and the Done bar's Done. */
+        /** The Sent toast's Undo and its ✕. */
         fun onUndo() = Unit
         fun onToastDismissed() = Unit
-        fun onDoneCommenting() = Unit
 
         /** The screenshot confirm's answer. */
         fun onScreenshotChoice(choice: ScreenshotChoice) = Unit
 
-        /** The drawing tools folded (their ×, or Next). */
+        /** The drawing tools folded (Done). */
         fun onToolboxClosed() = Unit
 
         /** Your initial for your pins (identified), or null for a person icon. */
         fun yourInitial(): String? = null
+
+        /** "Discard your comment?" answered: Keep it ([keep]) or Discard. */
+        fun onDiscardCommentAnswered(keep: Boolean) = Unit
 
         /** The round Cancel button, on every screen of the flow but review. */
         fun onCancelButton()
@@ -70,6 +72,9 @@ internal class OverlayRootView(
 
         /** The pin moved while the sheet was lowered. */
         fun onPinMovedWhileLowered()
+
+        /** The pin was dragged somewhere else with the dock up, or TalkBack's "Move pin" moved it. */
+        fun onPinNudged() = Unit
         fun onCollapse()
         fun onFirstDraw()
         fun signInMethods(): List<SignInMethod>
@@ -95,20 +100,33 @@ internal class OverlayRootView(
         /** The screen's name (`setScreen`), for the pins' query. */
         fun pinsScreen(): String?
 
+        /** On a dialog or bottom sheet with no name of its own, the screen's key under it (its older pins); else null. */
+        fun pinsSharedScreen(): String? = null
+
+        /** A snapshot of the activity's own window under the sheet on show (main thread), or null. */
+        fun anchorsUnderSheet(): dev.pintiv.feedback.core.AnchorSnapshot? = null
+
         /** The app's version, when known. */
         fun runningVersion(): String?
 
         /** A pins event with its properties (counts only). */
         fun emit(event: dev.pintiv.feedback.PintivEvent, properties: dev.pintiv.feedback.PintivEventProperties)
 
-        /** Whether pin mode shows the drawing tools (`features.drawing`). */
+        /** Whether the comment field's Draw opens the drawing tools (`features.drawing`). */
         fun drawingOn(): Boolean = false
 
-        /** The drawing tools' Next: the comment sheet opens. */
+        /** The drawing tools' Done: the tools close and the comment field comes back with the keyboard. */
         fun onDrawingNext() = Unit
 
         /** Drag to scroll: pin mode hands the screen back to the app. True when it did. */
-        fun onDragToScroll(at: android.graphics.PointF?): Boolean = false
+        /** The app began scrolling under pin mode (a drag, TalkBack's scroll, or pintiv's own: the stepper, a marker). */
+        fun onScrollStarted() = Unit
+
+        /** A scroll of the person's ended: counted (`pinModeScrolled`), [axis] the way it mostly went (`x` or `y`). */
+        fun onScrollCounted(axis: String) = Unit
+
+        /** The scroll settled: the screen freezes again ([frozenAgain] follows). */
+        fun onScrollSettled() = Unit
     }
 
     private var screenshot: ScreenshotView? = null
@@ -118,22 +136,72 @@ internal class OverlayRootView(
         private set
     private var pinProxy: PinAccessibilityView? = null
     private var catcher: View? = null
+    private var nudge: PinNudge? = null
     private var borderView: BorderView? = null
     private val cancel = CancelButton(context, screenTheme) { safely("cancel") { callbacks.onCancelButton() } }
     private var pill: TextView? = null
+
+    /** The pill while the pin waits to drop again after × or the grabber, near the bottom. */
+    private var redropPill: TextView? = null
+
+    /**
+     * Whether the comment sheet's buttons sit above the keyboard (or the navigation bar) now, laid out: null when the
+     * sheet doesn't show (debug API and device tests).
+     */
+    fun sheetButtonsAboveKeyboard(): Boolean? {
+        if (dock.visibility != VISIBLE || !dock.isShown || height <= 0) return null
+        val at = IntArray(2)
+        val me = IntArray(2)
+        dock.send.getLocationInWindow(at)
+        getLocationInWindow(me)
+        val sendBottom = at[1] - me[1] + dock.send.height
+        return sendBottom <= height - maxOf(safe.bottom, safe.ime) && at[1] - me[1] >= 0
+    }
+
+    /**
+     * The strip's round × steps aside while the comment sheet reaches over it (landscape with the keyboard up): it would
+     * sit on the field's top left. Back still cancels, and it comes back once the sheet goes down.
+     */
+    private fun updateCancelUnderSheet() {
+        if (!FlowRules.cancelVisible(session.stage)) return
+        val covered = CommentSheetLook.coversStrip(
+            sheetShown = dock.visibility == VISIBLE && dock.height > 0, sheetTop = dock.top, stripBottom = cancel.bottom.takeIf { cancel.height > 0 },
+        )
+        val want = if (covered) INVISIBLE else VISIBLE
+        if (cancel.visibility != want) cancel.visibility = want
+        // The pins' filter button too, while the pins show it.
+        stripFilter?.let { f -> if (f.visibility != GONE && f.visibility != want) f.visibility = want }
+    }
+
+    /** Whether the strip's round × is hidden under the comment sheet now (debug API). */
+    val isCancelUnderSheet: Boolean get() = cancel.visibility == INVISIBLE && dock.visibility == VISIBLE
+
+    /** [redropPill], for the debug API. */
+    val redropPillView: TextView? get() = redropPill
     private val sheet = SheetView(context, theme)
     private val composer = ComposerView(context, theme, callbacks)
 
-    /** The dock on the keyboard (no comment sheet), and the Sent toast, the Done bar, the sent pins, the confirm. */
+    /** The dock on the keyboard (no comment sheet), and the Sent toast, the sent pins, the confirm. */
     val dock = DockView(context, theme, callbacks, onPoweredBy = { callbacks.onPoweredBy() }, onSimilarUpvote = { callbacks.onSimilarUpvote(it) })
     private var toast: SentToastView? = null
-    private var doneBar: DoneBarView? = null
     private var sentMarkers: SentMarkersView? = null
 
     /** The sent pins' tap targets: one per pin that opens, over its marker, while placing. */
     private val sentTargets = ArrayList<SentPinTarget>()
     private var shotConfirm: ScreenshotConfirmView? = null
-    private var discardDialog: View? = null
+
+    /**
+     * Something open over the overlay that a rebuild would close: a question (the screenshot's, discard's), the pin-mode
+     * tip, a pin's or a sample's thread, a menu or the filters sheet; or the app scrolling under pin mode (the person's
+     * drag or fling, the stepper's own scroll, from its start until the screen has frozen again), which a rebuild would
+     * cut off. A fresh config waits for it.
+     */
+    val isLiveBusy: Boolean
+        get() = isScrolling || shotConfirm != null || discardComment != null || tapTip != null || adjustTip != null || pinsLayer?.isBusy == true ||
+            reviewLayer?.isBusy == true || samplesLayer?.isBusy == true
+
+    /** "Discard your comment?" while it asks ([Session.discardPrompt]). */
+    private var discardComment: DiscardCommentPrompt? = null
 
     /** pinHere(from)'s prompt pointer: a small triangle at the button's centre. */
     private var promptPointer: View? = null
@@ -241,8 +309,7 @@ internal class OverlayRootView(
                             } else {
                                 borderView?.reveal()
                             }
-                            // The status bar hides once feedback mode shows: hiding it relays out the app's window behind
-                            // too, which shouldn't delay the frozen screen's first frame.
+                            // The status bar as the app has it (the window asked for it before it showed; again here).
                             safely("status bar") { applyStatusBar() }
                         }
                     }
@@ -256,14 +323,19 @@ internal class OverlayRootView(
             if (top != oldTop) post { safely("sheet top") { updateSheetTop(animate = true) } }
         }
         dock.onKeyboardSettled = { updateSheetTop(animate = true); placeToast(); placeUpdatesPopover() }
+        followKeyboardAnimation()
         dock.addOnLayoutChangeListener { _, _, top, _, _, _, oldTop, _, _ ->
-            if (top != oldTop) post { safely("dock top") { updateSheetTop(animate = true); placeToast(); placeAdjustTip(); placeUpdatesPopover() } }
+            // While the keyboard slides (API 30+) the frozen screen follows frame by frame, with no animator of its own.
+            if (top != oldTop) post {
+                safely("dock top") { updateSheetTop(animate = imeAnimating == null); placeToast(); placeAdjustTip(); placeUpdatesPopover(); updateCancelUnderSheet() }
+            }
         }
         render()
     }
 
     /** Builds the children for the session's mode, then shows its stage. */
     fun render() {
+        endScrolling()
         tapHintSuppressed = false
         reviewLayer?.release()
         reviewLayer = null
@@ -271,18 +343,21 @@ internal class OverlayRootView(
         pinsLayer?.release()
         pinsLayer = null
         removeAllViews()
-        discardDialog = null
+        // A question that showed is built again by applyStage when the session still asks it.
+        discardComment = null
+        hiddenForDiscardComment = emptyList()
         loweredHint = null
         screenshot = null
         drawingLayer = null
         pinProxy = null
         catcher = null
+        nudge = null
         borderView = null
         pill = null
+        redropPill = null
         promptPointer = null
         review = null
         toast = null
-        doneBar = null
         sentMarkers = null
         sentTargets.clear()
         shotConfirm = null
@@ -311,7 +386,10 @@ internal class OverlayRootView(
                 drawingLayer = d
                 addView(d, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             }
-            shot.dragToScroll = { at -> dragToScroll(at) }
+            shot.scrollDrag = { down, move -> scrollDrag(shot, down, move) }
+            shot.scrollForward = { ev -> pinScroll?.forward(shot, ev) }
+            shot.accessibilityScroll = { forward -> accessibilityScroll(forward) }
+            shot.touchesBlocked = { isScrolling }
             // The comments sent in this session, where their pins were.
             val markers = SentMarkersView(
                 context, screenTheme,
@@ -331,6 +409,9 @@ internal class OverlayRootView(
                 setOnClickListener { safely("collapse") { callbacks.onCollapse() } }
             }
             addView(catcher, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            // The pin can be held and dragged with the dock up (and TalkBack's "Move pin").
+            nudge = PinNudge(context, session, shot, screenTheme.primary, catcher, keyboardUp = { keyboardUp() }) { callbacks.onPinNudged() }
+                .also { it.attach() }
             pill = TextView(context).apply {
                 setText(R.string.pintiv_tap_hint)
                 style(Type.LABEL_LARGE, screenTheme.inverseOnSurface)
@@ -342,6 +423,21 @@ internal class OverlayRootView(
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
             }
             addView(pill, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            redropPill = TextView(context).apply {
+                setText(R.string.pintiv_redrop_pill)
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, CommentSheetLook.PILL_TEXT_SP)
+                typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(dp(CommentSheetLook.PILL_PAD_H), dp(CommentSheetLook.PILL_PAD_V), dp(CommentSheetLook.PILL_PAD_H), dp(CommentSheetLook.PILL_PAD_V))
+                background = rounded(CommentSheetLook.PILL_FILL, dpF(CommentSheetLook.PILL_CORNER))
+                elevation = dpF(3f)
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+                // Taps go through it: the next tap anywhere drops the pin.
+                isClickable = false
+                visibility = GONE
+            }
+            addView(redropPill, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         } else {
             setBackgroundColor(Color.argb((theme.scrimDim.coerceIn(0f, 1f) * 255).toInt(), 0, 0, 0))
             // Tapping the scrim above the sheet cancels, as on a Material modal sheet.
@@ -352,10 +448,6 @@ internal class OverlayRootView(
         (dock.parent as? ViewGroup)?.removeView(dock)
         addView(dock, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
         if (screenshot != null) {
-            val bar = DoneBarView(context, screenTheme) { safely("done") { callbacks.onDoneCommenting() } }
-            bar.visibility = GONE
-            doneBar = bar
-            addView(bar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             val t = SentToastView(context, screenTheme, onUndo = { callbacks.onUndo() }, onDismiss = { callbacks.onToastDismissed() })
             t.visibility = GONE
             toast = t
@@ -375,6 +467,8 @@ internal class OverlayRootView(
             loweredBar.visibility = GONE
         }
         addView(cancel, LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.START))
+        // "Continue your comment?" at the bottom of pin mode, when it shows.
+        if (screenshot != null) DraftOffers.attach(this, session, theme)
         val shot = screenshot
         if (shot != null) startPins(shot)
         shot?.samplesTapInterceptor = { samplesLayer?.handleCanvasTap() == true }
@@ -439,91 +533,50 @@ internal class OverlayRootView(
         }
     }
 
-    /**
-     * The strip's × with something typed: "Discard this feedback?" with Discard and Keep editing, a Material
-     * 3 dialog card over a scrim inside the overlay (light or dark as the sheet). Back or a tap on the scrim keeps
-     * editing.
-     */
-    fun askDiscard(onDiscard: () -> Unit) {
-        if (discardDialog != null) return
-        val scrim = FrameLayout(context).apply {
-            setBackgroundColor(Color.argb(82, 0, 0, 0))
-            isClickable = true
-            setOnClickListener { safely("keep editing") { closeDiscard() } }
-            translationZ = dpF(32f)
+    /** Shows or removes "Discard your comment?" as [Session.discardPrompt] says. */
+    private fun syncDiscardComment() {
+        if (!session.discardPrompt || screenshot == null) {
+            closeDiscardComment()
+            return
         }
-        val card = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(theme.surface, dpF(28f))
-            setPadding(dp(24), dp(24), dp(24), dp(16))
-            elevation = dpF(6f)
-            isClickable = true
-            if (android.os.Build.VERSION.SDK_INT >= 28) accessibilityPaneTitle = context.getString(R.string.pintiv_discard_title)
-        }
-        card.addView(TextView(context).apply {
-            setText(R.string.pintiv_discard_title)
-            style(Type.HEADLINE_SMALL, theme.onSurface)
-            if (android.os.Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
-        }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(24) })
-        val buttons = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        val keep = PintivButton(context, theme, ButtonKind.TEXT, R.string.pintiv_keep_editing, 40, Type.LABEL_LARGE).apply {
-            setOnClickListener { safely("keep editing") { closeDiscard() } }
-        }
-        val discard = PintivButton(context, theme, ButtonKind.TEXT, R.string.pintiv_discard, 40, Type.LABEL_LARGE).apply {
-            setOnClickListener {
-                safely("discard") {
-                    closeDiscard()
-                    onDiscard()
-                }
-            }
-        }
-        buttons.addView(keep)
-        buttons.addView(discard, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
-        card.addView(buttons, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        scrim.addView(card, LayoutParams(minOf(dp(312), width - dp(48)).coerceAtLeast(dp(240)), LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        if (discardComment != null) return
+        val prompt = DiscardCommentPrompt(
+            context, SheetTheme.isDark(theme), dock.colors.send, dock.colors.sendIcon, session.draft?.comment.orEmpty(),
+            onKeep = { callbacks.onDiscardCommentAnswered(true) },
+            onDiscard = { callbacks.onDiscardCommentAnswered(false) },
+        )
+        prompt.setSafe(safe.top, safe.bottom, safe.left, safe.right)
         hideKeyboard()
         // Modal for TalkBack too: everything else is hidden from it while the question shows.
-        hiddenForDiscard = (0 until childCount).map { getChildAt(it) }.filter { it.importantForAccessibility != IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
+        hiddenForDiscardComment = (0 until childCount).map { getChildAt(it) }
+            .filter { it.importantForAccessibility != IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
             .map { it to it.importantForAccessibility }
-        for ((v, _) in hiddenForDiscard) v.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        discardDialog = scrim
-        discardKeep = keep
-        discardDiscard = discard
-        addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        card.post { safely("discard a11y") { card.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED) } }
+        for ((v, _) in hiddenForDiscardComment) v.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        discardComment = prompt
+        addView(prompt, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        prompt.post { safely("discard comment a11y") { if (discardComment === prompt) prompt.announce() } }
     }
 
-    private var hiddenForDiscard: List<Pair<View, Int>> = emptyList()
-    private var discardKeep: View? = null
-    private var discardDiscard: View? = null
+    private var hiddenForDiscardComment: List<Pair<View, Int>> = emptyList()
 
-    /** Closes "Discard this feedback?" (Keep editing, back, or after Discard). True when it was open. */
-    fun closeDiscard(): Boolean {
-        val d = discardDialog ?: return false
-        discardDialog = null
-        discardKeep = null
-        discardDiscard = null
-        for ((v, mode) in hiddenForDiscard) v.importantForAccessibility = mode
-        hiddenForDiscard = emptyList()
-        removeView(d)
+    /** Removes "Discard your comment?" (once answered). True when it showed. */
+    fun closeDiscardComment(): Boolean {
+        val p = discardComment ?: return false
+        discardComment = null
+        for ((v, mode) in hiddenForDiscardComment) v.importantForAccessibility = mode
+        hiddenForDiscardComment = emptyList()
+        removeView(p)
         return true
     }
 
-    /** Whether "Discard this feedback?" shows now (debug API). */
-    val isDiscardAsking: Boolean get() = discardDialog != null
+    /** "Discard your comment?" while it shows (debug API and tests). */
+    val discardCommentPrompt: DiscardCommentPrompt? get() = discardComment
+
+    /** Whether "Discard your comment?" shows now (debug API). */
+    val isDiscardAsking: Boolean get() = discardComment != null
 
     /** Whether pinHere's spread is growing now (debug API and tests). */
     val isSpreading: Boolean get() = screenshot?.isSpreading == true
-
-    /** Debug API: answers the open question (Discard, or Keep editing). */
-    fun answerDiscard(discard: Boolean): Boolean {
-        val b = (if (discard) discardDiscard else discardKeep) ?: return false
-        return b.performClick()
-    }
-
 
     /**
      * pinHere(from): "Tap anywhere to leave feedback" points at the app's button: under it when its centre is
@@ -642,12 +695,9 @@ internal class OverlayRootView(
         anim.start()
     }
 
-    /** A closed flow's overlay, waiting for the app to settle, takes no input: nothing can act on the ended flow. */
     override fun dispatchTouchEvent(ev: android.view.MotionEvent?): Boolean =
         safelyOr("sheet overlay touch", false) {
-            if (exiting) {
-                true
-            } else {
+            run {
                 // A touch anywhere but the Updates popover and its chip closes the popover (the touch still goes where
                 // it goes).
                 if (ev?.actionMasked == android.view.MotionEvent.ACTION_DOWN && updatesPopover != null) {
@@ -658,6 +708,12 @@ internal class OverlayRootView(
                 super.dispatchTouchEvent(ev)
             }
         }
+
+    /**
+     * Whether the keyboard is up now: the IME's inset (Android 11 and later), or a bottom inset taller than a navigation
+     * bar could be (before, where the keyboard's height is part of the system window's inset).
+     */
+    private fun keyboardUp(): Boolean = if (android.os.Build.VERSION.SDK_INT >= 30) safe.ime > 0 else safe.bottom > dp(120)
 
     /** Whether [ev] (in this view) falls on [v], shown. */
     private fun hits(v: View?, ev: android.view.MotionEvent): Boolean {
@@ -672,41 +728,60 @@ internal class OverlayRootView(
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent?): Boolean =
-        safelyOr("sheet overlay key", false) { if (exiting) true else super.dispatchKeyEvent(event) }
+        safelyOr("sheet overlay key", false) { super.dispatchKeyEvent(event) }
 
     /**
-     * Whether the status bar should hide now: over the frozen screen (not text-only), on API 30+ only, where the window
-     * insets controller hides it from pintiv's window alone (below 30 it stays, and the controls sit below it).
+     * Whether the status bar is hidden in feedback mode: only when the app hid it itself (a full-screen player, a game;
+     * read on API 30+). Pin mode keeps whatever the app had, from the moment it opens until it closes, so the app behind
+     * never lays out again (an app that pads for the bar would shift under the frozen screen, and when the app scrolls).
      */
-    val wantsStatusBarHidden: Boolean get() = screenshot != null && StatusBarControl.HIDES && hostShowsStatusBar
+    val wantsStatusBarHidden: Boolean get() = !hostShowsStatusBar
 
     /**
-     * Over the frozen screen, the status bar hides (a swipe shows it for a moment), so the controls can sit in its
-     * strip; text-only shows it again. It's this window's own request: when the overlay closes, by any path (×, back,
-     * send, failure, the process ending), the app's window is in front again with its own bars.
+     * The status bar as the app has it: this window's own request matches the app's (its icons' light or dark look too,
+     * from [HostBars]), so nothing changes when the overlay opens or closes, by any path.
      */
     private fun applyStatusBar() {
-        // After the first frame (above), and on later mode changes (text-only shows it again).
-        if (exiting || !isAttachedToWindow || !reportedFirstDraw) return
-        val hide = wantsStatusBarHidden
-        StatusBarControl.apply(this, hidden = hide)
-        statusBarHiddenByUs = hide
+        // After the first frame (above), and on later mode changes.
+        if (!isAttachedToWindow) return
+        StatusBarControl.apply(this, hidden = wantsStatusBarHidden)
+        updateBarIcons()
     }
 
-    /** Whether this overlay hid the status bar (and hasn't shown it again). */
-    var statusBarHiddenByUs: Boolean = false
-        private set
-
-    private var exiting = false
-
-    /** Feedback mode is closing: the status bar comes back now, before the overlay goes (see HostSettle). */
-    fun showStatusBarForExit() {
-        exiting = true
-        hideKeyboard()
-        // Inert from now on: TalkBack skips it, and touches and keys are dropped (dispatch below).
-        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        StatusBarControl.apply(this, hidden = false)
-        statusBarHiddenByUs = false
+    /**
+     * The status bar's icons, readable over what's under them: over the frozen screenshot, dark icons on a light top
+     * (its status bar rows, under the tint) and light ones on a dark top. Where the screenshot doesn't reach the bar,
+     * or in text-only, they keep the app's own look ([HostBars]). This window's own setting: the app's comes back on close.
+     */
+    private fun updateBarIcons() {
+        try {
+            if (wantsStatusBarHidden || android.os.Build.VERSION.SDK_INT < 23) return
+            val shot = screenshot ?: return
+            val bmp = session.bitmap?.takeIf { !it.isRecycled } ?: return
+            val insets = rootWindowInsets ?: return
+            @Suppress("DEPRECATION")
+            val bar = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()).top
+            } else {
+                insets.systemWindowInsetTop
+            }
+            val c = session.canvasOnScreen ?: return
+            val canvasH = c.bottom - c.top
+            if (bar <= 0 || canvasH <= 0f || c.top > 0f) return
+            // The bar's rows of the image (it maps onto the activity's window, from the top of the screen here).
+            val rows = (bar * bmp.height / canvasH).toInt().coerceIn(1, bmp.height)
+            val samples = IntArray(BarIcons.COLUMNS * BarIcons.ROWS)
+            for (r in 0 until BarIcons.ROWS) {
+                val y = ((r + 0.5f) * rows / BarIcons.ROWS).toInt().coerceIn(0, bmp.height - 1)
+                for (k in 0 until BarIcons.COLUMNS) {
+                    val x = ((k + 0.5f) * bmp.width / BarIcons.COLUMNS).toInt().coerceIn(0, bmp.width - 1)
+                    samples[r * BarIcons.COLUMNS + k] = bmp.getPixel(x, y)
+                }
+            }
+            StatusBarControl.setDarkIcons(this, BarIcons.darkIcons(samples, shot.tint))
+        } catch (t: Throwable) {
+            UiLog.d("status bar icons: ${t.javaClass.simpleName}")
+        }
     }
 
     /** Shows the session's stage: which controls, which sheet page, which dim. */
@@ -716,19 +791,27 @@ internal class OverlayRootView(
         val draft = session.draft
         // The round Cancel stays top left over the screen in every state but review.
         cancel.visibility = if (FlowRules.cancelVisible(stage)) VISIBLE else GONE
-        // Once something was sent, the Done bar says "Tap anywhere to comment again" instead of the pill.
-        val doneBarOn = DockRules.doneBarVisible(stage, shotMode, session.sent.size, session.toolboxOpen) && session.pins?.hasPin != true && !tapHintSuppressed
-        doneBar?.visibility = if (doneBarOn) VISIBLE else GONE
+        // After × or the grabber, the pill says the comment is kept (instead of the hint) until the pin drops. There's no
+        // Done bar: × top left leaves pin mode, and a tap anywhere comments again.
+        val redropOn = shotMode && stage == Stage.PLACING && session.redrop != null && session.pins?.hasPin != true && !session.toolboxOpen
+        redropPill?.visibility = if (redropOn) VISIBLE else GONE
+        if (redropOn) post { safely("redrop pill place") { placeRedropPill() } }
         // The toast belongs to pin mode between comments: the next pin (and the dock) hides it.
         if (stage != Stage.PLACING) toast?.visibility = GONE
         // An offline pill showing over the overlay follows the bottom controls (once laid out).
         post { safely("pill place") { PillPresenter.reposition() } }
-        pill?.visibility = if (!doneBarOn && stage == Stage.PLACING && session.pins?.hasPin != true && !tapHintSuppressed && !session.toolboxOpen) VISIBLE else GONE
+        // "Upvoted instead." with its Undo stands alone at the bottom: no "Tap anywhere" hint meanwhile.
+        val upvotedInsteadShown = session.upvoteInstead?.isHolding == true
+        pill?.visibility = if (!redropOn && !upvotedInsteadShown && stage == Stage.PLACING && session.pins?.hasPin != true && !tapHintSuppressed && !session.toolboxOpen) VISIBLE else GONE
+        // "Continue your comment?" takes the hint's place while it shows; a new pin (or the tools) takes it away.
+        DraftOffers.sync(this, session)
+        if (DraftOffers.isShowing(session)) pill?.visibility = GONE
         updateTapTip(stage)
         promptPointer?.visibility = if (pill?.visibility == VISIBLE && promptPointer?.tag == true) VISIBLE else GONE
         // With the dock up and nothing typed yet, a tap or a drag on the screen moves the pin; once
         // there's text, a tap above the dock closes the keyboard instead.
-        val composingWithText = stage == Stage.COMPOSING && (draft?.comment?.isNotBlank() == true || screenshot == null)
+        // Never while drawing from the field's Draw: every touch on the frozen screen draws then.
+        val composingWithText = stage == Stage.COMPOSING && (draft?.comment?.isNotBlank() == true || screenshot == null) && !session.drawingFromDock
         catcher?.visibility = if (composingWithText || stage == Stage.SIGN_IN || stage == Stage.SUCCESS) VISIBLE else GONE
         screenshot?.setOverlay(look.overlay(stage))
 
@@ -747,13 +830,17 @@ internal class OverlayRootView(
                 ).also { success = it }
         }
         // Never with the old lowered bar, nor while drawing from the dock's Draw chip.
-        val dockOn = draft != null && DockRules.dockVisible(stage) && !(session.lowered && stage == Stage.PINNED) && !session.drawingFromDock
+        val dockOn = draft != null && DockRules.dockVisible(stage) && !(session.lowered && stage == Stage.PINNED) && !session.drawingFromDock &&
+            !session.discardPrompt
         if (draft != null && dockOn) {
             dock.setOffline(Connectivity.isOffline)
             dock.bind(draft, session.send?.state ?: SendState.IDLE, callbacks.updatesChip(), session.upvoting, callbacks.drawingOn())
             dock.setSimilar(session.similar?.items.orEmpty(), draft.comment)
         }
         dock.visibility = if (dockOn) VISIBLE else GONE
+        dock.setGrabberActive(shotMode)
+        // Once the sheet shows or goes: the strip's × steps aside only while the sheet reaches over it.
+        updateCancelUnderSheet()
         sentMarkers?.markers = session.sent
         syncSentTargets()
         if (page != null) sheet.setPage(page, header = if (page === composer) composer.header else null)
@@ -778,12 +865,26 @@ internal class OverlayRootView(
         if (stage != Stage.COMPOSING && stage != Stage.SIGN_IN) hideKeyboard()
         updatePinProxy()
         // Others' pins step aside while drawing.
-        pinsLayer?.setVisible(stage == Stage.PLACING && !session.toolboxOpen)
-        reviewLayer?.setVisible(stage == Stage.PLACING && !session.toolboxOpen)
+        // While the pin waits to drop again the pins stay in sight but take no taps: the next tap is the comment's pin,
+        // never another's thread. App Review's pins step aside then.
+        // While a comment is written (the pin down, the sheet up), others' pins stay in sight but take no taps.
+        val writing = (stage == Stage.PINNED || stage == Stage.COMPOSING) && shotMode
+        // The filter button stays live while a comment is written: Filters opens over the waiting pin, which stays.
+        pinsLayer?.setVisible(
+            stage == Stage.PLACING && !session.toolboxOpen,
+            markers = writing && !session.toolboxOpen && !session.drawingFromDock,
+            filter = writing && !session.toolboxOpen && !session.drawingFromDock,
+        )
+        pinsLayer?.setMarkersTouchable(session.redrop == null && stage == Stage.PLACING)
+        reviewLayer?.setVisible(stage == Stage.PLACING && !session.toolboxOpen && session.redrop == null)
+        // Once laid out: the strip's filter button steps aside under the sheet as × does.
+        updateCancelUnderSheet()
+        // "Discard your comment?" follows the session (also after the overlay is built again).
+        syncDiscardComment()
         // Sample feedback: only on a screen with nothing else of pin mode's, and only while placing.
         safely("samples") { updateSamples() }
-        // The tools: in pin mode before a pin (the pencil), and from the dock's Draw chip with a pin down.
-        drawingLayer?.setStageAllowsTools((stage == Stage.PLACING && session.pins?.hasPin != true) || session.drawingFromDock, page != null)
+        // The tools: only from the comment field's Draw (pin mode has no pencil of its own).
+        drawingLayer?.setStageAllowsTools(session.drawingFromDock)
         importantForAccessibility = if (shotMode) IMPORTANT_FOR_ACCESSIBILITY_AUTO else IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
@@ -826,6 +927,7 @@ internal class OverlayRootView(
     }
 
     fun release() {
+        endScrolling()
         reviewLayer?.release()
         reviewLayer = null
         samplesLayer.also { samplesLayer = null }?.release()
@@ -835,6 +937,56 @@ internal class OverlayRootView(
         review?.image?.release()
         composer.thumbnail.set(null, emptyList(), null)
         hideKeyboard()
+    }
+
+    /** The navigation bar's height (px), without the keyboard (debug API). */
+    val safeBottomForDebug: Int get() = FilterSheetInsets.of(safe, stableBottomInset()).sheetBottom
+
+    /**
+     * The window's bottom inset without a keyboard, before API 30 (where the keyboard is part of the system window
+     * inset): the stable inset (the navigation bar), or the display cutout's when taller. Null from API 30 on (the
+     * keyboard has its own inset there) or when unknown.
+     */
+    fun stableBottomInset(): Int? = try {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            null
+        } else {
+            rootWindowInsets?.let { i ->
+                @Suppress("DEPRECATION")
+                val stable = i.stableInsetBottom
+                val cutout = if (android.os.Build.VERSION.SDK_INT >= 28) i.displayCutout?.safeInsetBottom ?: 0 else 0
+                maxOf(stable, cutout)
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** Whether the comment field has the keyboard up now (the field focused and the keyboard showing, while the dock shows). */
+    fun isCommentKeyboardUp(): Boolean =
+        dock.visibility == VISIBLE && dock.comment.isFocused && keyboardShowing() &&
+            (session.stage == Stage.COMPOSING || session.stage == Stage.PINNED)
+
+    /**
+     * Whether a keyboard is up over this window: its inset (API 30+), or before that, the window's bottom inset taller than
+     * its stable one (the navigation bar) by more than 80 dp.
+     */
+    private fun keyboardShowing(): Boolean = try {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            safe.ime > 0
+        } else {
+            @Suppress("DEPRECATION")
+            rootWindowInsets?.let { it.systemWindowInsetBottom - it.stableInsetBottom > dp(80) } == true
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** The comment field takes the keyboard again (after Filters closed), while its sheet still shows. */
+    fun restoreCommentKeyboard() {
+        if (session.closed || !isAttachedToWindow || dock.visibility != VISIBLE || session.discardPrompt) return
+        if (session.stage != Stage.COMPOSING && session.stage != Stage.PINNED) return
+        dock.focusField()
     }
 
     fun hideKeyboard() {
@@ -852,19 +1004,112 @@ internal class OverlayRootView(
         post { safely("sheet") { applyInsets(); setSheetUp(sheetShown, animate = false, force = true) } }
     }
 
+    /** The keyboard's height in this frame while it slides (WindowInsetsAnimation, API 30+); null otherwise. */
+    private var imeAnimating: Int? = null
+
+    /** The sheet's padding over the keyboard ([ime], px) or the navigation bar; it stays at the screen's bottom edge. */
+    private fun applyDockInsets(ime: Int) {
+        (dock.layoutParams as? LayoutParams)?.let {
+            if (it.bottomMargin != 0 || it.leftMargin != 0 || it.rightMargin != 0) {
+                it.bottomMargin = 0
+                it.leftMargin = 0
+                it.rightMargin = 0
+                dock.layoutParams = it
+            }
+        }
+        val side = dp(CommentSheetLook.SIDE)
+        val bottom = CommentSheetLook.bottomPaddingPx(safe.bottom, ime, resources.displayMetrics.density)
+        if (dock.paddingBottom != bottom || dock.paddingLeft != safe.left + side || dock.paddingRight != safe.right + side) {
+            dock.setPadding(safe.left + side, 0, safe.right + side, bottom)
+        }
+    }
+
+    /**
+     * API 30+: the sheet's content follows the keyboard frame by frame as it slides (its background is already behind
+     * it), instead of jumping to where the keyboard will be.
+     */
+    private fun followKeyboardAnimation() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return
+        try {
+            setWindowInsetsAnimationCallback(object : android.view.WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                private var imeRunning = 0
+
+                override fun onPrepare(animation: android.view.WindowInsetsAnimation) = safely("keyboard animation") {
+                    if (animation.typeMask and android.view.WindowInsets.Type.ime() == 0) return@safely
+                    imeRunning++
+                    // Where it starts: the insets about to arrive are already the end's.
+                    imeAnimating = safe.ime
+                }
+
+                override fun onProgress(
+                    insets: android.view.WindowInsets,
+                    animations: MutableList<android.view.WindowInsetsAnimation>,
+                ): android.view.WindowInsets = safelyOr("keyboard animation progress", insets) {
+                    if (imeAnimating == null || animations.none { it.typeMask and android.view.WindowInsets.Type.ime() != 0 }) return@safelyOr insets
+                    val ime = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                    imeAnimating = ime
+                    applyDockInsets(ime)
+                    insets
+                }
+
+                override fun onEnd(animation: android.view.WindowInsetsAnimation) = safely("keyboard animation end") {
+                    if (animation.typeMask and android.view.WindowInsets.Type.ime() == 0) return@safely
+                    imeRunning = (imeRunning - 1).coerceAtLeast(0)
+                    if (imeRunning == 0) {
+                        imeAnimating = null
+                        applyDockInsets(safe.ime)
+                        if (dock.visibility == VISIBLE) post { safely("dock insets") { updateSheetTop(animate = true); placeToast() } }
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** The pins' stepper or "below" marker moved (or hid): "Your comment is kept" stays above them. */
+    fun stepperPlaced() {
+        if (redropPill?.visibility == VISIBLE) placeRedropPill()
+    }
+
+    /** The re-drop pill near the bottom, above the navigation bar (and the pins' bottom controls). */
+    private fun placeRedropPill() {
+        val v = redropPill ?: return
+        val lp = v.layoutParams as? LayoutParams ?: return
+        // Above the pins' stepper and "below" marker when they show at the bottom (they'd overlap).
+        val controlsTop = pinsLayer?.bottomControlsTop()?.takeIf { height > 0 }
+        val aboveStepper = if (controlsTop != null) (height - controlsTop).toInt() + dp(8) else 0
+        val bottom = maxOf(safe.bottom + dp(CommentSheetLook.PILL_BOTTOM), aboveStepper)
+        if (lp.bottomMargin == bottom && lp.leftMargin == safe.left + dp(24) && lp.rightMargin == safe.right + dp(24)) return
+        lp.setMargins(safe.left + dp(24), 0, safe.right + dp(24), bottom)
+        v.layoutParams = lp
+    }
+
+    /** After × or the grabber: TalkBack says the comment is kept and where to tap. */
+    fun announceRedrop() {
+        val v = redropPill ?: return
+        v.post {
+            safely("redrop announce") {
+                @Suppress("DEPRECATION")
+                v.announceForAccessibility(context.getString(R.string.pintiv_redrop_pill))
+            }
+        }
+    }
+
     private fun applyInsets() {
-        // The top strip: × at the start (and the pins' filter button at the end, from PinsLayer), one
-        // row in the hidden status bar's strip beside the camera cutout, never below it. Each is a 48 dp target around
+        discardComment?.setSafe(safe.top, safe.bottom, safe.left, safe.right)
+        // The top strip: × at the start (and the pins' filter button at the end, from PinsLayer), one row below the
+        // status bar (or, when the app hid the bar, in its strip beside the camera cutout). Each is a 48 dp target around
         // its 36 dp shape (6 dp around it).
         val density = resources.displayMetrics.density
         val w = if (width > 0) width else resources.displayMetrics.widthPixels
         val rtl = layoutDirection == LAYOUT_DIRECTION_RTL
-        // Beside the cutout whenever the status bar's strip is free: pintiv hid the bar, or the app already had (API 30+).
-        val stripFree = screenshot != null && StatusBarControl.HIDES
+        // Beside the cutout only when the app hid the bar itself: else the strip sits below the bar, the same at rest, while the app
+        // scrolls, after it and with a pin waiting.
+        val stripFree = screenshot != null && wantsStatusBarHidden
         val visualTop = if (stripFree) {
             Math.round(StripLayout.TOP_DP * density)
         } else {
-            // Text-only, or below API 30 (the bar stays): below the status bar, as before.
+            // The bar shows (the app's): below it.
             safe.top + dp(8)
         }
         val strip = StripLayout.place(
@@ -889,25 +1134,18 @@ internal class OverlayRootView(
         placeAdjustTip()
         placeUpdatesPopover()
         sheet.setInsets(safe.sheetBottom, safe.left, safe.right)
-        // The dock rides on the keyboard (imePadding): above it while it's up, above the navigation bar otherwise.
-        (dock.layoutParams as? LayoutParams)?.let {
-            if (it.bottomMargin != safe.ime || it.leftMargin != safe.left || it.rightMargin != safe.right) {
-                it.bottomMargin = safe.ime
-                it.leftMargin = safe.left
-                it.rightMargin = safe.right
-                dock.layoutParams = it
-            }
-        }
-        val dockPad = if (safe.ime > 0) dp(12) else safe.bottom + dp(12)
-        if (dock.paddingBottom != dockPad) dock.setPadding(dp(12), dp(12), dp(12), dockPad)
+        // The comment sheet runs to the screen's edges, behind the keyboard and the navigation bar, and pads its content
+        // above them (16 above the keyboard, or the navigation bar while it's down): the app never shows between them.
+        applyDockInsets(imeAnimating ?: safe.ime)
+        // Never past the screen's top: with little room (landscape, large text, the keyboard up) the sheet leaves out
+        // what it can do without, so the field and its buttons stay above the keyboard.
+        val roomH = if (height > 0) height else resources.displayMetrics.heightPixels
+        dock.setRoom(roomH - safe.top, CommentSheetLook.bottomPaddingPx(safe.bottom, safe.ime, resources.displayMetrics.density))
         // The keyboard moved the dock: the frozen screen follows once the dock is laid out again (the pin stays above it).
         if (dock.visibility == VISIBLE) post { safely("dock insets") { updateSheetTop(animate = true); placeToast() } }
-        (doneBar?.layoutParams as? LayoutParams)?.let {
-            it.bottomMargin = safe.bottom + dp(16)
-            doneBar?.layoutParams = it
-        }
         placeToast()
         loweredBar.setPadding(safe.left + dp(24), dp(16), safe.right + dp(16), safe.bottom + dp(16))
+        placeRedropPill()
         val h = if (height > 0) height else resources.displayMetrics.heightPixels
         // The sheet stops below the round Cancel (8 dp, 48 dp, 16 dp), so Cancel always stays reachable.
         sheet.maxHeightPx = (h - safe.top - dp(72)).coerceAtLeast(dp(200))
@@ -936,18 +1174,214 @@ internal class OverlayRootView(
         override fun onDrawingFinger(down: Boolean) = if (down) onFingerDown() else onFingerUp()
     }
 
+    // ---- Scrolling the app in pin mode ----
+
+    private var pinScroll: PinModeScroll? = null
+
+    /** The screen is freezing again after a scroll (its new capture is on its way). */
+    private var refreezing = false
+
+    /** The app has been live since the screen was last frozen (the scroll's start was handled). */
+    private var liveSinceFreeze = false
+
+    /** What runs once the screen froze again (the stepper's thread opening). */
+    private var afterFreeze: (() -> Unit)? = null
+
+    /** The sent pins followed while the app scrolls: each with the view under it and where it was. */
+    private var sentTrack: List<Triple<SentComment, ViewPoint, NormalizedPoint>> = emptyList()
+
+    /** The app scrolls under pin mode, or the screen is freezing again: taps drop no pin meanwhile. */
+    val isScrolling: Boolean get() = pinScroll?.isLive == true || refreezing
+
+    /** Debug API and tests: whether the "Tap anywhere" hint shows now (shown and not faded out). */
+    val isTapHintShowing: Boolean get() = pill?.let { it.visibility == VISIBLE && it.alpha > 0.5f } == true
+
+    /** Debug API and tests: whether the frozen screenshot gave way to the live app (a scroll under way). */
+    val isLiveShowing: Boolean get() = screenshot?.isLive == true
+
+    /** Debug API and tests: how many times the screen froze again after a scroll. */
+    var refreezeCount: Int = 0
+        private set
+
     /**
-     * Drag to scroll: in pin mode, before a pin drops, with the drawing tools closed and no thread or filters open, a
-     * drag hands the screen back (FeedbackFlow decides and leaves).
+     * Whether pin mode lets the app scroll now: while placing, before a pin drops (a waiting pin's sheet is open:
+     * no), with the drawing tools closed, nothing drawn or hidden, and no thread, filters or sample card open; nor while
+     * the pin waits to drop again after the sheet's × or grabber (a scroll would leave the kept comment's screenshot).
      */
-    private fun dragToScroll(at: android.graphics.PointF?): Boolean {
-        // Never with drawings on the frozen screen: leaving would drop them.
-        val allowed = GestureRules.dragLeavesToScroll(
-            session.stage, session.pins?.hasPin == true, session.toolboxOpen, session.drawing.hasMarks,
-            panelOpen = pinsLayer?.isThreadOpen == true || reviewLayer?.isThreadOpen == true || samplesLayer?.isCardOpen == true ||
-                tapHintSuppressed,
-        )
-        return allowed && callbacks.onDragToScroll(at)
+    private fun scrollAllowed(): Boolean = !refreezing && session.redrop == null && session.mode == OverlayMode.SCREENSHOT && PinScrollRules.canScroll(
+        session.stage, session.pins?.hasPin == true, session.toolboxOpen, session.drawing.hasMarks,
+        hasMasks = session.draft?.customerMasks?.isNotEmpty() == true,
+        panelOpen = pinsLayer?.isThreadOpen == true || reviewLayer?.isThreadOpen == true || samplesLayer?.isCardOpen == true ||
+            tapHintSuppressed,
+    )
+
+    private fun scroller(): PinModeScroll? {
+        pinScroll?.let { return it }
+        val activity = session.activity ?: return null
+        return PinModeScroll(activity, scrollHost, FeedbackFlow.mainScheduler, Clock { android.os.SystemClock.uptimeMillis() })
+            .also { pinScroll = it }
+    }
+
+    /** A drag past the slop: it goes on to the app, which scrolls under pin mode (pin mode stays on). */
+    private fun scrollDrag(shot: ScreenshotView, down: android.view.MotionEvent, move: android.view.MotionEvent): Boolean {
+        if (!scrollAllowed() && pinScroll?.isLive != true) return false
+        return scroller()?.beginDrag(shot, down, move) == true
+    }
+
+    /** TalkBack's scroll forward or back: the app scrolls most of a screen, as a drag would. */
+    private fun accessibilityScroll(forward: Boolean): Boolean {
+        if (!scrollAllowed()) return false
+        val (top, bottom) = scrollBand()
+        val band = bottom - top
+        return scroller()?.scrollBy(
+            width / 2f - appOffsetX(), top - appOffsetY(), bottom - appOffsetY(),
+            if (forward) -band * PinScrollRules.STROKE_SHARE else band * PinScrollRules.STROKE_SHARE,
+            touchSlop(), animationsEnabled(context), user = true,
+        ) {} == true
+    }
+
+    /** The part of the screen pins are brought to the middle of: inside the safe area, under the strip. */
+    fun scrollBand(): Pair<Float, Float> {
+        val top = maxOf(stripBottom(), safeInsets.top.toFloat())
+        val bottom = (height - safeInsets.bottom).toFloat()
+        return if (bottom > top) top to bottom else 0f to height.toFloat()
+    }
+
+    private fun touchSlop(): Float = android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+
+    /** This overlay's left and top on screen minus the app window's: overlay pixels to the app's window pixels. */
+    private fun appOffsetX(): Float = appOffset()[0]
+    private fun appOffsetY(): Float = appOffset()[1]
+    private fun appOffset(): FloatArray = try {
+        val mine = IntArray(2).also { getLocationOnScreen(it) }
+        val app = IntArray(2).also { session.activity?.window?.peekDecorView()?.getLocationOnScreen(it) }
+        floatArrayOf((app[0] - mine[0]).toFloat(), (app[1] - mine[1]).toFloat())
+    } catch (_: Throwable) {
+        floatArrayOf(0f, 0f)
+    }
+
+    /**
+     * pintiv's own scroll: the content moves [distance] pixels down (negative: up) by drags at [x] (overlay pixels);
+     * [then] runs once the screen froze again. False when nothing scrolls (too short, or a scroll is under way).
+     */
+    fun scrollAppBy(x: Float, distance: Float, then: () -> Unit): Boolean {
+        if (!scrollAllowedForPins()) return false
+        val (top, bottom) = scrollBand()
+        val ox = appOffsetX()
+        val oy = appOffsetY()
+        val margin = dpF(24f)
+        val fx = x.coerceIn(margin, (width - margin).coerceAtLeast(margin))
+        // Nothing there scrolls (a screen that doesn't): no scroll, the pin's thread opens at once.
+        val decor = session.activity?.window?.peekDecorView() ?: return false
+        if (!ViewPoint.scrollsAt(decor, fx - ox, (top + bottom) / 2f - oy)) return false
+        return scroller()?.scrollBy(fx - ox, top - oy, bottom - oy, distance, touchSlop(), animationsEnabled(context), user = false) {
+            afterFreeze = then
+        } == true
+    }
+
+    /** pintiv's own scroll stops after its stroke under way. */
+    fun stopOwnScroll() {
+        pinScroll?.stopAfterStroke()
+    }
+
+    /** The pins' own scroll may run with their thread open (the stepper closes it first): the rest of the rule holds. */
+    private fun scrollAllowedForPins(): Boolean = !refreezing && session.redrop == null && session.mode == OverlayMode.SCREENSHOT && PinScrollRules.canScroll(
+        session.stage, session.pins?.hasPin == true, session.toolboxOpen, session.drawing.hasMarks,
+        hasMasks = session.draft?.customerMasks?.isNotEmpty() == true,
+        panelOpen = reviewLayer?.isThreadOpen == true || samplesLayer?.isCardOpen == true,
+    )
+
+    private val scrollHost = object : PinModeScroll.Host {
+        override fun onLiveStarted() = safely("pin scroll start") {
+            // Once per frozen screen: pintiv's own scroll starts again for each of its strokes.
+            if (liveSinceFreeze) return@safely
+            liveSinceFreeze = true
+            callbacks.onScrollStarted()
+            fadeControls(0f)
+            goLive()
+            val decor = session.activity?.window?.peekDecorView()
+            pinsLayer?.beginLive(decor, appOffsetX(), appOffsetY())
+            sentTrack = if (decor == null || decor.width <= 0 || decor.height <= 0) emptyList() else session.sent.mapNotNull { s ->
+                val p = s.pin ?: return@mapNotNull null
+                val x = (p.x * decor.width).toFloat()
+                val y = (p.y * decor.height).toFloat()
+                // On screen: the view under it; scrolled away: the scrolling views at the middle of the screen.
+                val vp = if (p.y in 0.0..1.0) ViewPoint.at(decor, x, y) else ViewPoint.scrollersAt(decor, decor.width / 2f, decor.height / 2f)
+                vp?.let { Triple(s, it, p) }
+            }
+        }
+
+        override fun onLiveFrame(): Long = safelyOr("pin scroll frame", 0L) {
+            var sig = 17L
+            val decor = session.activity?.window?.peekDecorView()
+            sig = sig * 31 + (pinsLayer?.liveFrame(session.activity, decor) ?: 0L)
+            if (decor != null && decor.width > 0 && decor.height > 0 && sentTrack.isNotEmpty()) {
+                for ((s, vp, start) in sentTrack) {
+                    if (!vp.update()) continue
+                    s.pin = NormalizedPoint(start.x + vp.dx.toDouble() / decor.width, start.y + vp.dy.toDouble() / decor.height)
+                    sig = sig * 31 + vp.dy * 7 + vp.dx
+                }
+                sentMarkers?.invalidate()
+                placeSentTargets()
+            }
+            sig
+        }
+
+        override fun onCounted(axis: String) = safely("pin scroll counted") { callbacks.onScrollCounted(axis) }
+
+        override fun onSettled() = safely("pin scroll settled") {
+            refreezing = true
+            callbacks.onScrollSettled()
+        }
+    }
+
+    /** Pin mode closes, or its screen is built again: a scroll under way is let go (the app's drag cancelled). */
+    private fun endScrolling() {
+        // render() runs from init, before this class body's properties are set.
+        @Suppress("SENSELESS_COMPARISON")
+        if (sentTrack == null) return
+        pinScroll?.release()
+        pinScroll = null
+        refreezing = false
+        liveSinceFreeze = false
+        afterFreeze = null
+        sentTrack = emptyList()
+    }
+
+    private fun goLive() {
+        screenshot?.isLive = true
+        setBackgroundColor(Color.TRANSPARENT)
+    }
+
+    /**
+     * The screen froze again after a scroll: with the new capture ([ok]; the session holds its bitmap, pin state and
+     * view tree), or, when it couldn't be taken, with the last one again. The pins are placed for it.
+     */
+    fun frozenAgain(ok: Boolean) {
+        refreezing = false
+        liveSinceFreeze = false
+        // No new screenshot: the sent pins go back where they were on the last one (it shows again).
+        if (!ok) for ((s, _, start) in sentTrack) s.pin = start
+        sentTrack = emptyList()
+        val shot = screenshot ?: return
+        val bmp = session.bitmap
+        if (ok && bmp != null) {
+            refreezeCount++
+            shot.setFrame(bmp, session.pins)
+        } else {
+            shot.isLive = false
+        }
+        setBackgroundColor(Color.BLACK)
+        updateBarIcons()
+        pinsLayer?.endLive(ok && bmp != null)
+        onPinMoved()
+        refreshSentMarkers()
+        applyStage(animate = false)
+        // The hint comes back now (it hid for the scroll), unless a finger is down again.
+        if (pinScroll?.isFingerDown != true) fadeControls(1f)
+        val then = afterFreeze
+        afterFreeze = null
+        then?.let { safely("after freeze") { it() } }
     }
 
     private fun startPins(shot: ScreenshotView) {
@@ -955,7 +1389,11 @@ internal class OverlayRootView(
             val setup = callbacks.pinsSetup()
             val screen = callbacks.pinsScreen()?.takeIf { it.isNotEmpty() }
             if (setup != null && screen != null) {
-                pinsLayer = PinsLayer(this, shot, theme, screenTheme, setup, screen, { callbacks.runningVersion() }, callbacks::emit)
+                pinsLayer = PinsLayer(
+                    this, shot, theme, screenTheme, setup, screen, { callbacks.runningVersion() }, callbacks::emit,
+                    sharedScreen = callbacks.pinsSharedScreen()?.takeIf { it.isNotEmpty() && it != screen },
+                    anchorsUnderSheet = { callbacks.anchorsUnderSheet() },
+                )
                 pinsLayer?.onContentChanged = { safely("samples") { updateSamples() } }
             }
         } catch (t: Throwable) {
@@ -1139,9 +1577,9 @@ internal class OverlayRootView(
     // ---- The toast, the sent pins, the screenshot confirm ----
 
     /** Shows the Sent toast with [textRes], with Undo while [withUndo]; it hides with [hideToast]. */
-    fun showToast(textRes: Int, withUndo: Boolean) {
+    fun showToast(textRes: Int, withUndo: Boolean, withDismiss: Boolean = true, undoDescription: Int = R.string.pintiv_toast_undo_description) {
         val t = toast ?: return
-        t.show(textRes, withUndo)
+        t.show(textRes, withUndo, withDismiss, undoDescription)
         t.visibility = VISIBLE
         placeToast()
         // Placed again once the dock and the Done bar have their final heights (the keyboard may still be moving).
@@ -1165,7 +1603,7 @@ internal class OverlayRootView(
             out.add(v.top)
         }
         toast?.let { t -> if (((t.layoutParams as? LayoutParams)?.gravity ?: 0) and Gravity.BOTTOM == Gravity.BOTTOM) add(t) }
-        add(doneBar)
+        add(redropPill)
         add(dock)
         return out
     }
@@ -1176,25 +1614,23 @@ internal class OverlayRootView(
     fun toastMessage(): String? = toast?.message?.text?.toString()
 
     /**
-     * The toast sits above the Done bar (or the navigation bar when the bar is hidden). While the dock shows (after
+     * The toast sits above the navigation bar. While the dock shows (after
      * Undo, the comment is back in it), it sits at the top under the strip instead, clear of the pin above the dock.
      */
     private fun placeToast() {
         val t = toast ?: return
         val lp = t.layoutParams as? LayoutParams ?: return
         val dockUp = dock.visibility == VISIBLE
-        val barH = doneBar?.takeIf { it.visibility == VISIBLE }?.height?.takeIf { it > 0 }?.plus(dp(12)) ?: 0
         val gravity = Gravity.CENTER_HORIZONTAL or (if (dockUp) Gravity.TOP else Gravity.BOTTOM)
         val top = if (dockUp) Math.round(stripBottom()).coerceAtLeast(safe.top) + dp(12) else 0
-        val bottom = if (dockUp) 0 else safe.bottom + dp(16) + barH
+        val bottom = if (dockUp) 0 else safe.bottom + dp(16)
         if (lp.gravity != gravity || lp.topMargin != top || lp.bottomMargin != bottom) {
             lp.gravity = gravity
             lp.topMargin = top
             lp.bottomMargin = bottom
             t.layoutParams = lp
         }
-        if (doneBar?.visibility == VISIBLE && (doneBar?.height ?: 0) == 0) post { safely("toast") { placeToast() } }
-        // An offline pill showing over the overlay moves above the toast and the Done bar (once they're laid out).
+        // An offline pill showing over the overlay moves above the toast (once it's laid out).
         safely("pill place") { PillPresenter.reposition() }
         post { safely("pill place") { PillPresenter.reposition() } }
     }
@@ -1214,7 +1650,8 @@ internal class OverlayRootView(
      */
     private fun syncSentTargets() {
         val markers = sentMarkers
-        val want = if (markers != null && screenshot != null && session.stage == Stage.PLACING && !session.toolboxOpen) {
+        // Not while the pin waits to drop again: the next tap is the kept comment's pin.
+        val want = if (markers != null && screenshot != null && session.stage == Stage.PLACING && !session.toolboxOpen && session.redrop == null) {
             // Only where a tap does something: with pins on (its thread), or its Sample feedback box.
             session.sent.filter { InstantPins.opens(it) && (pinsLayer != null || samplesLayer?.isOwnPin(it.pin) == true) }
         } else {
@@ -1297,7 +1734,12 @@ internal class OverlayRootView(
 
     /** A control of the dock's UI on screen (debug API and device tests): its centre, or null when it isn't shown. */
     fun dockControlCenterOnScreen(name: String): IntArray? {
-        val v: View = when (name) {
+        val v: View = when {
+            // The thumbnails: "dockRemoveImage1" is the first image's remove ×.
+            name.startsWith("dockRemoveImage") -> name.removePrefix("dockRemoveImage").toIntOrNull()?.let { dock.removeImageButton(it) }
+            name == "dockThumbnail1" -> (dock.removeImageButton(1)?.parent as? ViewGroup)?.getChildAt(0)
+            else -> null
+        } ?: when (name) {
             "dockField" -> dock.comment
             "dockSend" -> dock.send
             "dockScreenshot" -> dock.screenshotChip
@@ -1305,15 +1747,16 @@ internal class OverlayRootView(
             "dockUpdatesPopover" -> updatesPopover
             "dockImages" -> dock.imagesChip
             "dockDraw" -> dock.drawChip
-            "dockMore" -> dock.moreChip
-            // The type's chips, under ⋯ (opened for the caller when it's closed).
-            "dockIdea" -> dock.ideaChip.also { dock.openTypeRow() }
-            "dockProblem" -> dock.problemChip.also { dock.openTypeRow() }
+            "dockClose" -> dock.closeButton
+            "dockGrabber" -> dock.grabber
+            "redropPill" -> redropPill
+            "discardPromptKeep" -> discardComment?.keep
+            "discardPromptDiscard" -> discardComment?.discard
+            "discardPromptCard" -> discardComment?.card
             "dockSimilarUpvote" -> dock.similarUpvote
             "dockPoweredBy" -> dock.poweredBy
             "toastUndo" -> toast?.undo
             "toastDismiss" -> toast?.dismiss
-            "doneBar" -> doneBar?.done
             "confirmRemove" -> shotConfirm?.remove
             "confirmHide" -> shotConfirm?.hide
             "confirmKeep" -> shotConfirm?.keep
@@ -1331,6 +1774,7 @@ internal class OverlayRootView(
         // The tour: a dropped pin is the pin-mode tip's step (and the comment-box tip comes with the sheet); moving it
         // is the comment-box tip's.
         if (isNew) tapTipStepDone() else adjustTipStepDone()
+        val before = session.draft?.pin
         val placed = session.pins?.normalized()
         session.draft?.pin = placed
         // What the pin points at, read from the app's view tree behind the frozen screen: once per drop or move.
@@ -1341,6 +1785,7 @@ internal class OverlayRootView(
         val byDrag = screenshot?.lastChangeByDrag == true
         if (isNew || (session.lowered && !viaAccessibility && !byDrag)) Haptics.pinDropped(screenshot)
         if (!isNew && session.lowered) callbacks.onPinMovedWhileLowered()
+        nudge?.onPinChanged(isNew, viaAccessibility, before, placed)
         updatePinProxy()
         val n = session.pins?.normalized()
         if (viaAccessibility && n != null) {
@@ -1368,6 +1813,7 @@ internal class OverlayRootView(
     }
 
     override fun onPinMoved() {
+        nudge?.onPinMoved()
         drawingLayer?.onScreenshotMoved()
         // The sent pins move with the frozen screen (zoom, pan, the shift above the dock).
         sentMarkers?.invalidate()
@@ -1382,6 +1828,8 @@ internal class OverlayRootView(
     override fun onFingerDown() {
         // Also with the dock up (the pin can be dragged while the comment is written).
         if (session.stage != Stage.PLACING && session.stage != Stage.PINNED && session.stage != Stage.COMPOSING) return
+        // Nudging the pin with the comment on the keyboard: × and the filter button stay, as its frames draw them.
+        if (session.stage == Stage.COMPOSING && !session.lowered && keyboardUp()) return
         fadeControls(0f)
     }
 
@@ -1393,14 +1841,23 @@ internal class OverlayRootView(
             v.animate().cancel()
             if (!animationsEnabled(context)) v.alpha = to else v.animate().alpha(to).setDuration(if (to == 0f) 120 else 200).start()
         }
+        val scrolling = isScrolling
         for (v in listOfNotNull(cancel, pill, tapTip) + extraFadeViews()) {
+            val hint = v === pill || v === tapTip
+            // While the app scrolls, only the hint hides (until the screen froze again); ×, the filters, the stepper and
+            // the edge markers stay, as the pins do.
+            val target = when {
+                scrolling && hint -> 0f
+                scrolling -> 1f
+                else -> to
+            }
             // Faded, they take no touches: a second finger near a corner reaches the screenshot (a pinch), not them.
-            if (v !== pill && v !== tapTip) v.isClickable = to > 0f
+            if (!hint) v.isClickable = target > 0f
             v.animate().cancel()
             if (!animationsEnabled(context)) {
-                v.alpha = to
+                v.alpha = target
             } else {
-                v.animate().alpha(to).setDuration(if (to == 0f) 120 else 200).start()
+                v.animate().alpha(target).setDuration(if (target == 0f) 120 else 200).start()
             }
         }
     }
@@ -1470,7 +1927,7 @@ internal class OverlayRootView(
     /** The on-screen center of a named control when it's shown (debug API, for the samples' device tests). */
     fun controlCenterOnScreen(name: String): IntArray? {
         // The dock, the toast, the Done bar and the screenshot confirm.
-        if (name.startsWith("dock") || name.startsWith("toast") || name == "doneBar" || name.startsWith("confirm")) {
+        if (name.startsWith("dock") || name.startsWith("toast") || name.startsWith("confirm") || name.startsWith("discardPrompt")) {
             return dockControlCenterOnScreen(name)
         }
         // The old comment sheet's names, for the dock's controls while it shows (the device tests from before it).
@@ -1480,14 +1937,11 @@ internal class OverlayRootView(
                 "send", "tryAgain" -> "dockSend"
                 "updates" -> "dockUpdates"
                 "thumbnail" -> "dockScreenshot"
-                "chipIdea" -> "dockIdea"
-                "chipProblem" -> "dockProblem"
                 // The old failure's Close: × keeps the failed comment, as Close did.
                 "close" -> return if (session.send?.state == SendState.FAILED) controlCenterOnScreen("cancel") else null
                 "draw" -> "dockDraw"
                 "poweredBy" -> "dockPoweredBy"
                 "similarUpvote0" -> "dockSimilarUpvote"
-                "more" -> "dockMore"
                 else -> null
             }
             if (alias != null) return dockControlCenterOnScreen(alias)
@@ -1503,7 +1957,7 @@ internal class OverlayRootView(
         }
         if (name.startsWith("review.")) return reviewLayer?.controlCenterOnScreen(name.removePrefix("review."))
         if (name.startsWith("samples.")) return samplesLayer?.controlCenterOnScreen(name.removePrefix("samples."))
-        if (name == "pencil" || name.startsWith("draw") || name.startsWith("color.")) return drawingLayer?.controlCenterOnScreen(name)
+        if (name.startsWith("draw") || name.startsWith("color.")) return drawingLayer?.controlCenterOnScreen(name)
         if (name == "poweredBy") return composer.poweredBy.takeIf { it.isShown && it.width > 0 }?.let { v ->
             val loc = IntArray(2)
             v.getLocationOnScreen(loc)
@@ -1520,8 +1974,6 @@ internal class OverlayRootView(
             return intArrayOf(loc[0] + v.width / 2, loc[1] + v.height / 2)
         }
         val v: View = when (name) {
-            "discardKeep" -> discardKeep
-            "discardDiscard" -> discardDiscard
             "prompt" -> pill
             "cancel" -> cancel
             "removeShot" -> composer.removeShot
@@ -1565,7 +2017,8 @@ internal class OverlayRootView(
         private set
 
     /** Each tip is offered once per overlay (the tour decides whether it shows at all). */
-    private var tapTipOffered = false
+    /** The pin-mode tip was offered (a rebuilt overlay carries it over, so it's offered once a pin mode). */
+    var tapTipOffered = false
     private var adjustTipOffered = false
 
     /** The tour's bubble colors: the hint's (the app's inverse surface; dark mode's light one). */
@@ -1580,7 +2033,9 @@ internal class OverlayRootView(
      */
     private fun updateTapTip(stage: Stage) {
         val shot = screenshot
-        val wanted = shot != null && stage == Stage.PLACING && session.pins?.hasPin != true && !tapHintSuppressed && !session.toolboxOpen
+        val wanted = shot != null && stage == Stage.PLACING && session.pins?.hasPin != true && !tapHintSuppressed && !session.toolboxOpen &&
+            session.upvoteInstead?.isHolding != true &&
+            session.redrop == null
         if (tapTip == null && !tapTipOffered && wanted && Tour.shouldShow(TourTip.TAP)) {
             tapTipOffered = true
             val (bubble, onBubble) = tipColors()
@@ -1715,7 +2170,7 @@ internal class OverlayRootView(
      */
     private fun updateUpdatesPopover() {
         val text = if (session.updatesPopover) callbacks.updatesPopoverText() else null
-        val wanted = text != null && dock.visibility == VISIBLE && dock.chipsShown && dock.updatesChip.visibility == VISIBLE
+        val wanted = text != null && dock.visibility == VISIBLE && dock.updatesChip.visibility == VISIBLE
         val existing = updatesPopover
         if (!wanted || text == null) {
             if (existing != null) {
@@ -1866,6 +2321,9 @@ internal class PinAccessibilityView(context: Context, private val shot: Screensh
             for ((id, label) in ACTIONS) {
                 info.addAction(AccessibilityNodeInfo.AccessibilityAction(id, context.getString(label)))
             }
+            if (shot.movePin != null) {
+                info.addAction(AccessibilityNodeInfo.AccessibilityAction(R.id.pintiv_action_nudge_pin, context.getString(R.string.pintiv_action_nudge_pin)))
+            }
         }
     }
 
@@ -1877,6 +2335,7 @@ internal class PinAccessibilityView(context: Context, private val shot: Screensh
             R.id.pintiv_action_move_left -> shot.stepPin(-step, 0f)
             R.id.pintiv_action_move_right -> shot.stepPin(step, 0f)
             R.id.pintiv_action_remove_pin -> shot.removePinByAccessibility()
+            R.id.pintiv_action_nudge_pin -> return@safelyOr shot.movePin?.invoke() == true
             else -> return@safelyOr super.performAccessibilityAction(action, arguments)
         }
         true
@@ -2080,8 +2539,23 @@ internal fun ViewGroup.findButton(textRes: Int): View? {
 
 /** Hides or shows the status bar from the overlay's own window (transient on swipe while hidden). Never throws. */
 internal object StatusBarControl {
-    /** Whether feedback mode hides the status bar on this device: API 30+ (WindowInsetsController). */
-    val HIDES: Boolean = android.os.Build.VERSION.SDK_INT >= 30
+    /** Dark icons ([dark]) or light ones on this window's status bar (API 23+; its own setting, not the app's). */
+    @Suppress("DEPRECATION")
+    fun setDarkIcons(view: View, dark: Boolean) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                val c = view.windowInsetsController ?: return
+                val flag = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                c.setSystemBarsAppearance(if (dark) flag else 0, flag)
+            } else if (android.os.Build.VERSION.SDK_INT >= 23) {
+                val decor = view.rootView ?: return
+                val flag = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                decor.systemUiVisibility = if (dark) decor.systemUiVisibility or flag else decor.systemUiVisibility and flag.inv()
+            }
+        } catch (t: Throwable) {
+            UiLog.w("status bar icons: ${t.javaClass.simpleName}")
+        }
+    }
 
     @Suppress("DEPRECATION")
     fun apply(view: View, hidden: Boolean) {

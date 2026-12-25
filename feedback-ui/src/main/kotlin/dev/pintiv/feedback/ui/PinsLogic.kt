@@ -56,6 +56,10 @@ internal data class PinItem(
     val anchor: dev.pintiv.feedback.core.PinAnchor? = null,
     /** Who wrote it, as the server shows it (until its thread is in); null from a server without bylines. */
     val byline: Byline? = null,
+    /** When it was sent (its thread's age shows from the first frame); null when the server didn't say. */
+    val createdAtMillis: Long? = null,
+    /** Its comment's reactions as the pins list gives them (its thread's chips from the first frame), any emoji. */
+    val reactions: List<ReviewReactionUi> = emptyList(),
 )
 
 /**
@@ -73,9 +77,12 @@ internal data class PinFilters(
 ) {
     val isAllVersions: Boolean get() = versions.isEmpty()
 
+    /** The types that filter: both kinds picked is the same as none (all), as on the web. */
+    private val typesInEffect: Set<FeedbackType> get() = if (types.containsAll(FeedbackType.values().toList())) emptySet() else types
+
     /** Ticks or unticks a version: picking one unticks "All versions"; clearing them all means All. */
     fun toggleVersion(version: String): PinFilters {
-        if (version.isEmpty()) return this
+        if (!isValidVersion(version)) return this
         return when {
             version in versions -> copy(versions = versions - version)
             versions.size < MAX_VERSIONS -> copy(versions = versions + version)
@@ -97,7 +104,7 @@ internal data class PinFilters(
     /** Reset: every row back to its default (Show: All; the version: the running one). */
     fun reset(): PinFilters = initial(runningVersion)
 
-    private val defaultVersions: Set<String> get() = runningVersion?.takeIf { it.isNotEmpty() }?.let { setOf(it) } ?: emptySet()
+    private val defaultVersions: Set<String> get() = runningVersion?.takeIf { isValidVersion(it) }?.let { setOf(it) } ?: emptySet()
 
     /** The badge: how many rows differ from their defaults (Show: Mine counts as one). */
     val badgeCount: Int
@@ -105,7 +112,7 @@ internal data class PinFilters(
             (if (versions != defaultVersions) 1 else 0) +
             (if (since != PinsSince.ALL_TIME) 1 else 0) +
             (if (statusIds.isNotEmpty()) 1 else 0) +
-            (if (types.isNotEmpty()) 1 else 0)
+            (if (typesInEffect.isNotEmpty()) 1 else 0)
 
     /**
      * The rows that differ from their defaults, by name, as `pinsFiltersApplied`'s `filters` reports them (the iOS SDK's
@@ -117,7 +124,7 @@ internal data class PinFilters(
             if (versions != defaultVersions) add("appVersion")
             if (since != PinsSince.ALL_TIME) add("when")
             if (statusIds.isNotEmpty()) add("status")
-            if (types.isNotEmpty()) add("type")
+            if (typesInEffect.isNotEmpty()) add("type")
         }
 
     /**
@@ -128,7 +135,7 @@ internal data class PinFilters(
     fun matches(pin: PinItem): Boolean {
         if (versions.isNotEmpty() && (pin.version == null || pin.version !in versions)) return false
         if (statusIds.isNotEmpty() && (pin.statusId == null || pin.statusId !in statusIds)) return false
-        if (types.isNotEmpty() && (pin.type == null || pin.type !in types)) return false
+        if (typesInEffect.isNotEmpty() && (pin.type == null || pin.type !in typesInEffect)) return false
         return true
     }
 
@@ -137,7 +144,7 @@ internal data class PinFilters(
     /** The versions for the query, sorted, so the same choices make the same request. */
     val sortedVersions: List<String> get() = versions.sorted()
     val sortedStatusIds: List<String> get() = statusIds.sorted()
-    val sortedTypes: List<FeedbackType> get() = types.sortedBy { it.apiValue }
+    val sortedTypes: List<FeedbackType> get() = typesInEffect.sortedBy { it.apiValue }
 
     /** Keeps only statuses the config still shows. */
     fun keepingStatuses(shown: Collection<String>): PinFilters = copy(statusIds = statusIds.filter { it in shown }.toSet())
@@ -146,9 +153,12 @@ internal data class PinFilters(
         const val MAX_VERSIONS: Int = 20
         const val MAX_STATUSES: Int = 12
 
-        /** Where the sheet starts: All, on the running version. */
+        /** A version the filters take, as the web's: not empty, at most 64 characters, no comma (the query's separator). */
+        fun isValidVersion(v: String): Boolean = v.isNotEmpty() && v.length <= 64 && ',' !in v
+
+        /** Where the sheet starts: All, on the running version (All versions without a valid one). */
         fun initial(runningVersion: String?): PinFilters {
-            val v = runningVersion?.takeIf { it.isNotEmpty() }
+            val v = runningVersion?.takeIf { isValidVersion(it) }
             return PinFilters(versions = v?.let { setOf(it) } ?: emptySet(), runningVersion = v)
         }
 
@@ -329,30 +339,20 @@ internal class GoToScreenState {
     var sent: Int = 0
         private set
 
-    /** Drag to scroll asked for the hint again (until the next send). */
-    private var hintAgain = false
-
     /** Whether the hint shows now. */
-    val hintVisible: Boolean get() = isOpen && (sent == 0 || hintAgain)
+    val hintVisible: Boolean get() = isOpen && sent == 0
 
     /** The state opens: the hint shows again. False when it already was open. */
     fun open(): Boolean {
         if (isOpen) return false
         isOpen = true
         sent = 0
-        hintAgain = false
         return true
-    }
-
-    /** Drag to scroll: the hint shows again (with its scroll wording). */
-    fun showHintAgain() {
-        if (isOpen) hintAgain = true
     }
 
     /** A send succeeded in feedback mode opened from the pin. */
     fun onSent() {
         if (isOpen && sent < Int.MAX_VALUE) sent++
-        hintAgain = false
     }
 
     /** The × ended it (or pintiv was reset, turned off or reconfigured): the count sent while it was open. */
@@ -370,8 +370,11 @@ internal sealed class PinsUiEvent {
     data class Shown(val count: Int) : PinsUiEvent()
     object Opened : PinsUiEvent()
     object Stepped : PinsUiEvent()
-    object Upvoted : PinsUiEvent()
-    object Unupvoted : PinsUiEvent()
+    /** The upvote box on ([Upvoted]) or taken back; [from] is where: `box`, the thread's upvote box. */
+    data class Upvoted(val from: String = FROM_BOX) : PinsUiEvent()
+    data class Unupvoted(val from: String = FROM_BOX) : PinsUiEvent()
+    /** The filters sheet opened from the filter button. */
+    object FiltersOpened : PinsUiEvent()
     object ReplySent : PinsUiEvent()
     data class ScopeChanged(val scope: PinsScope) : PinsUiEvent()
     /** [filters]: the rows that differ from their defaults, by name ([PinFilters.changedFilters]). */
@@ -379,8 +382,8 @@ internal sealed class PinsUiEvent {
     object ScreenshotRemoved : PinsUiEvent()
 
     /**
-     * A reaction the server took ([on]: added), other than 👍 on the feedback (the upvote): [key], the five's fixed key
-     * or any other emoji itself; [target], `feedback`, `reply` or `team_reply`; [from], where it was picked (sent on an
+     * A reaction the server took ([on]: added), 👍 on the feedback included (the upvote box is [Upvoted]): [key], the
+     * five's fixed key or any other emoji itself; [target], `feedback`, `reply` or `team_reply`; [from], where it was picked (sent on an
      * added one only, as iOS does).
      */
     data class Reacted(val key: String, val on: Boolean, val target: String = REACTION_TARGET_FEEDBACK, val from: String? = null) : PinsUiEvent()
@@ -389,12 +392,16 @@ internal sealed class PinsUiEvent {
         /** `target` for a reaction on the feedback itself. */
         const val REACTION_TARGET_FEEDBACK: String = "feedback"
 
+        /** The upvote events' `from` for the thread's upvote box (the spec's value, as on iPhone and the web). */
+        const val FROM_BOX: String = "box"
+
         fun mapped(e: PinsUiEvent): Pair<PintivEvent, PintivEventProperties> = when (e) {
             is Shown -> PintivEvent.PINS_SHOWN to PintivEventProperties(count = e.count.coerceAtLeast(0))
             Opened -> PintivEvent.PIN_OPENED to PintivEventProperties.NONE
             Stepped -> PintivEvent.PINS_STEPPED to PintivEventProperties.NONE
-            Upvoted -> PintivEvent.PIN_UPVOTED to PintivEventProperties.NONE
-            Unupvoted -> PintivEvent.PIN_UNUPVOTED to PintivEventProperties.NONE
+            is Upvoted -> PintivEvent.PIN_UPVOTED to PintivEventProperties(from = e.from)
+            is Unupvoted -> PintivEvent.PIN_UNUPVOTED to PintivEventProperties(from = e.from)
+            FiltersOpened -> PintivEvent.PINS_FILTERS_OPENED to PintivEventProperties.NONE
             ReplySent -> PintivEvent.PIN_REPLY_SENT to PintivEventProperties.NONE
             is ScopeChanged -> PintivEvent.PINS_SCOPE_CHANGED to PintivEventProperties(scope = e.scope.wire)
             is FiltersApplied -> PintivEvent.PINS_FILTERS_APPLIED to PintivEventProperties(count = e.count.coerceAtLeast(0), filters = e.filters)
@@ -405,7 +412,7 @@ internal sealed class PinsUiEvent {
     }
 }
 
-/** The thread's author labels: the comment's `tester` is "A tester", a reply's "Another tester"; unknown is `tester`. */
+/** The thread's author labels: the comment's `tester` is "App user", a reply's "Another app user"; unknown is `tester`. */
 internal enum class ThreadAuthor { TESTER, YOU, TEAM }
 
 internal object AuthorLabels {

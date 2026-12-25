@@ -24,26 +24,47 @@ import android.widget.TextView
  * [MAX_MASKS] masks the walk returns null, and the capture returns no screenshot rather than one that might miss a
  * mask.
  */
-@OptIn(PintivCaptureInternalApi::class)
+@OptIn(PintivCaptureInternalApi::class, PintivWrapperApi::class)
 internal class MaskCollector(
     private val sources: List<PintivViewMaskSource>,
     private val hiding: ScreenshotHiding = ScreenshotHiding.STANDARD,
+    /**
+     * The content hook's answers ([PintivContentHook]): a view that was asked is masked by its answer's masks instead of
+     * the web view and self-drawing rules, and covered whole when its answer can't be used.
+     */
+    private val content: ContentAnswers? = null,
 ) {
     class TooManyException : Exception()
 
     var viewsVisited: Int = 0
         private set
 
-    /** What one walk of a window found: masks in window pixels, and the surfaces the window's copy doesn't hold. */
-    class Scan(val masks: List<PxRect>, val surfaceViews: List<SurfaceView>, val textureViews: List<TextureView>)
+    /**
+     * What one walk of a window found: masks in window pixels ([masks]; the same with what each covers, in [walk]), and
+     * the surfaces the window's copy doesn't hold.
+     */
+    class Scan(val walk: List<WalkMask>, val surfaceViews: List<SurfaceView>, val textureViews: List<TextureView>) {
+        val masks: List<PxRect> get() = walk.map { it.rect }
+    }
+
+    /** A Compose node's identity in a walk: its host view and its semantics id. */
+    private data class SourceKey(val host: View, val id: Long)
+
+    /**
+     * The views with a content provider when the walk started ([PintivContentHook.registeredNow]). One that this capture
+     * didn't ask (registered after its question went out, or while it waited) has no answer here: covered whole, at
+     * every level, as one that didn't answer in time.
+     */
+    private var provided: List<View> = emptyList()
 
     private var surfaceViews = ArrayList<SurfaceView>()
     private var textureViews = ArrayList<TextureView>()
 
     fun collect(root: View): Scan? = try {
-        val out = ArrayList<PxRect>()
+        val out = ArrayList<WalkMask>()
         surfaceViews = ArrayList()
         textureViews = ArrayList()
+        provided = PintivContentHook.registeredNow()
         walk(root, out)
         Scan(out, surfaceViews, textureViews)
     } catch (_: TooManyException) {
@@ -56,7 +77,7 @@ internal class MaskCollector(
 
     class TransitionRunningException : Exception()
 
-    private fun walk(root: View, out: MutableList<PxRect>) {
+    private fun walk(root: View, out: MutableList<WalkMask>) {
         // Each entry: a view, and whether an ancestor that is masked but doesn't clip its children covers it.
         val stack = ArrayDeque<Pair<View, Boolean>>()
         stack.addLast(root to false)
@@ -68,9 +89,24 @@ internal class MaskCollector(
             if (v.visibility != View.VISIBLE && v.animation == null) continue
             // A running LayoutTransition draws views that are leaving, which the walk can't reach: fail closed.
             if (v is ViewGroup && v.layoutTransition?.isRunning == true) throw TransitionRunningException()
-            val masked = insideMasked || isMasked(v, hiding)
+            val asked = content?.wasAsked(v) == true
+            // A view with a provider that this capture didn't ask: no answer, so covered whole whatever the level.
+            val unasked = !asked && provided.isNotEmpty() && provided.any { it === v }
+            val masked = insideMasked || unasked || if (asked) isMaskedByApp(v, hiding) else isMasked(v, hiding)
+            if (!masked && asked) {
+                // A wrapper's view (a Capacitor web view): its answer's masks, or the whole view without a usable one.
+                val answer = content?.usable(v)
+                val boxes = answer?.let { ContentAnswerCheck.maskRects(it, hiding) }
+                if (boxes == null) {
+                    addView(v, out)
+                    if (v is ViewGroup && !v.clipChildren) pushChildren(v, stack, true)
+                    continue
+                }
+                // Each box from the page, with no key: walks match them in order (the same answer, the same order).
+                for (box in boxes) add(WalkMask(rectOf(v, box) ?: continue, null), out)
+            }
             if (masked) {
-                add(rectOf(v), out)
+                addView(v, out)
                 // The box covers everything inside it, unless the view lets its children draw outside its bounds.
                 if (v is ViewGroup && !v.clipChildren) pushChildren(v, stack, true)
                 continue
@@ -80,11 +116,18 @@ internal class MaskCollector(
             if (v is SurfaceView) surfaceViews.add(v) else if (v is TextureView) textureViews.add(v)
             val source = sourceFor(v)
             if (source != null) {
-                val found = ArrayList<PxRect>()
+                val found = ArrayList<WalkMask>()
                 val ok = try {
-                    val sink = PintivViewMaskSource.MaskSink { l, t, r, b ->
-                        if (found.size >= MAX_MASKS) throw TooManyException()
-                        found.add(PxRect(l, t, r, b))
+                    val sink = object : PintivKeyedMaskSink {
+                        override fun add(left: Float, top: Float, right: Float, bottom: Float) {
+                            if (found.size >= MAX_MASKS) throw TooManyException()
+                            found.add(WalkMask(PxRect(left, top, right, bottom), null))
+                        }
+
+                        override fun add(key: Long, left: Float, top: Float, right: Float, bottom: Float) {
+                            if (found.size >= MAX_MASKS) throw TooManyException()
+                            found.add(WalkMask(PxRect(left, top, right, bottom), SourceKey(v, key)))
+                        }
                     }
                     // A source that doesn't follow the level reports all it finds: over-masking, never under.
                     if (source is PintivHidingMaskSource) source.collect(v, sink, hiding) else source.collect(v, sink)
@@ -94,10 +137,11 @@ internal class MaskCollector(
                     false
                 }
                 if (ok) {
-                    found.forEach { add(it.intersect(PxRect(0f, 0f, root.width.toFloat(), root.height.toFloat())), out) }
+                    val window = PxRect(0f, 0f, root.width.toFloat(), root.height.toFloat())
+                    for (m in found) add(WalkMask(m.rect.intersect(window) ?: continue, m.key), out)
                 } else {
                     // Couldn't read inside it: mask all of it.
-                    add(rectOf(v), out)
+                    addView(v, out)
                     continue
                 }
             }
@@ -132,10 +176,15 @@ internal class MaskCollector(
         false
     }
 
-    private fun add(r: PxRect?, out: MutableList<PxRect>) {
-        if (r == null || r.isEmpty) return
+    /** Masks [v]'s box, keyed by the view itself. */
+    private fun addView(v: View, out: MutableList<WalkMask>) {
+        add(WalkMask(rectOf(v) ?: return, v), out)
+    }
+
+    private fun add(m: WalkMask, out: MutableList<WalkMask>) {
+        if (m.rect.isEmpty) return
         if (out.size >= MAX_MASKS) throw TooManyException()
-        out.add(r)
+        out.add(m)
     }
 
     companion object {
@@ -154,6 +203,17 @@ internal class MaskCollector(
             val marked = v.pintivMasked
             if (marked == true && hiding == ScreenshotHiding.STANDARD) return true
             return SensitiveFields.isSensitive(v) || (v is WebView && marked != false) || isSelfDrawingHost(v)
+        }
+
+        /**
+         * [isMasked] for a view the content hook answers for: the app's own mark at [ScreenshotHiding.STANDARD] and
+         * sensitive fields only (its answer replaces the web view and self-drawing rules).
+         */
+        fun isMaskedByApp(v: View, hiding: ScreenshotHiding): Boolean {
+            // At NONE, the password and one-time-code fields every level covers (as isMasked).
+            if (hiding == ScreenshotHiding.NONE) return SensitiveFields.isAlwaysCovered(v)
+            if (v.pintivMasked == true && hiding == ScreenshotHiding.STANDARD) return true
+            return SensitiveFields.isSensitive(v)
         }
 
         /**
@@ -196,6 +256,29 @@ internal class MaskCollector(
             var v: View? = view
             while (v != null) {
                 chain.add(frameOf(v))
+                v = v.parent as? View
+            }
+            return MaskGeometry.rectInWindow(chain)
+        }
+
+        /**
+         * [box] (in [view]'s own pixels from its top-left corner, as its content shows on screen: the view's scroll
+         * doesn't move it) in [view]'s window, through every ancestor's offset, scroll, transform and clip, and clipped
+         * to the view itself. Rounded outwards.
+         */
+        fun rectOf(view: View, box: PxRect): PxRect? {
+            if (box.isEmpty) return null
+            val l = Math.floor(box.left.toDouble()).toInt()
+            val t = Math.floor(box.top.toDouble()).toInt()
+            val r = Math.ceil(box.right.toDouble()).toInt()
+            val b = Math.ceil(box.bottom.toDouble()).toInt()
+            val chain = ArrayList<ViewFrame>()
+            // The box as a child of the view, offset by the view's scroll, which the walk up takes away again.
+            chain.add(ViewFrame(left = l + view.scrollX, top = t + view.scrollY, width = r - l, height = b - t))
+            var v: View? = view
+            while (v != null) {
+                val frame = frameOf(v)
+                chain.add(if (v === view) frame.copy(clipChildren = true) else frame)
                 v = v.parent as? View
             }
             return MaskGeometry.rectInWindow(chain)

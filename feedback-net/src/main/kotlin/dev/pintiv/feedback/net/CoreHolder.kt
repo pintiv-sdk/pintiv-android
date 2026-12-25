@@ -27,6 +27,11 @@ internal class CoreHolder {
         build: (key: String, base: String, slot: StoreSlot) -> NetCore,
         /** Runs before the core in use goes (another key or server, or none): what waits for it is dropped first. */
         beforeSwitch: () -> Unit = {},
+        /**
+         * `configure`'s `PintivBuild.TESTING`: the app says this is a testing build, on any server ([SdkBuild.of]).
+         * Another value with the same key and server keeps the core and changes its build from then on.
+         */
+        testing: Boolean = false,
     ): NetCore? {
         try {
             if (!NetCore.isHeaderToken(projectKey)) {
@@ -39,14 +44,19 @@ internal class CoreHolder {
             val base = BaseUrls.resolve(override, debuggable, host)
             if (base == null) NetLog.d("network off: a debug base URL was set in a release build, or isn't allowed")
             val baseKey = base ?: BaseUrls.OFF
+            val kind = SdkBuild.of(debuggable, baseKey, testing)
             val existing = core
-            if (existing != null && existing.matches(projectKey, baseKey)) return existing
+            if (existing != null && existing.matches(projectKey, baseKey)) return existing.also { it.build = kind }
             // Another project or server: nothing of the old one (session, sign-in, draft, config, the usage events
             // waiting) carries over.
             if (existing != null) beforeSwitch()
             existing?.retire()
             core = null
-            return build(projectKey, baseKey, BaseUrls.slot(baseKey)).also { core = it }
+            return build(projectKey, baseKey, BaseUrls.slot(baseKey)).also {
+                // Before any request: building a core does no I/O.
+                it.build = kind
+                core = it
+            }
         } catch (t: Throwable) {
             NetLog.d("network configure failed: ${t.javaClass.simpleName}")
             return core

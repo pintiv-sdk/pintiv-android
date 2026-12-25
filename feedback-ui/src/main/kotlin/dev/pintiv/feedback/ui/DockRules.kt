@@ -25,29 +25,48 @@ internal object DockRules {
     /** The dock's field shows up to this many lines, then scrolls (Enter adds a line; Send sends). */
     const val FIELD_MAX_LINES: Int = 5
 
-    /** Similar feedback is asked for from this many characters, and shows as one line above the field. */
-    const val SIMILAR_MIN_CHARS: Int = 12
+    /** Similar feedback ("Sounds like…") is asked for from this many words, and shows in a band on top of the sheet. */
+    const val SIMILAR_MIN_WORDS: Int = SimilarWords.MIN
 
     fun holdMillis(accessibilityOn: Boolean): Long = if (accessibilityOn) HOLD_ACCESSIBLE_MILLIS else HOLD_MILLIS
 
     /** Whether the dock shows: once a pin is down (or with no screenshot), while the comment is written. */
     fun dockVisible(stage: Stage): Boolean = stage == Stage.PINNED || stage == Stage.COMPOSING
 
-    /** The chips (Screenshot, Images, Draw, Updates, ⋯) show once there's text, as on the web and iOS. */
-    fun chipsVisible(comment: String, imageCount: Int): Boolean = comment.isNotBlank() || imageCount > 0
+    /**
+     * Whether the comment sheet's × and grabber lift the pin to drop again: in pin mode (a
+     * screenshot), not with a comment that couldn't go (its × keeps it for the next open), nor while drawing.
+     */
+    fun canRedrop(screenshotMode: Boolean, failed: Boolean, drawingFromDock: Boolean): Boolean = screenshotMode && !failed && !drawingFromDock
 
-    /** The similar line: once there's a match, from [SIMILAR_MIN_CHARS] characters. */
-    fun similarLineVisible(comment: String, matches: Int): Boolean = matches > 0 && comment.trim().length >= SIMILAR_MIN_CHARS
+    /**
+     * Whether closing the comment sheet asks "Discard your comment?" first: swiped down (or back) with something in the
+     * comment. × never asks (it keeps the comment).
+     */
+    fun swipeAsksFirst(via: RedropVia, hasContent: Boolean): Boolean = via == RedropVia.SWIPE_DOWN && hasContent
+
+    /**
+     * Whether back in the comment sheet is the sheet swiped down: in pin mode ([screenshotMode]) with the pin down, the
+     * full sheet up ([stage] composing or pinned), and the pin able to lift (not after a failed send, not drawing).
+     */
+    fun backSwipesSheetDown(stage: Stage, screenshotMode: Boolean, hasPin: Boolean, failed: Boolean, drawingFromDock: Boolean): Boolean =
+        (stage == Stage.COMPOSING || stage == Stage.PINNED) && hasPin && canRedrop(screenshotMode, failed, drawingFromDock)
+
+    /**
+     * The marks and hidden areas drawn for this comment: those in [now] beyond the ones it started with ([atStart], kept
+     * from an earlier comment on the same screenshot). Any change counts as one.
+     */
+    fun ownDrawings(now: DrawingOutput, atStart: DrawingOutput): Int =
+        if (now == atStart) 0 else maxOf(1, now.marks.size + now.hides.size - atStart.marks.size - atStart.hides.size)
+
+    /** Whether a draft holds something to keep when its sheet closes: text, an image or a drawing. */
+    fun hasContent(comment: String, images: Int, drawings: Int): Boolean = comment.isNotBlank() || images > 0 || drawings > 0
+
+    /** The similar line: once there's a match, from [SIMILAR_MIN_WORDS] words. */
+    fun similarLineVisible(comment: String, matches: Int): Boolean = matches > 0 && SimilarWords.count(comment) >= SIMILAR_MIN_WORDS
 
     /** A pin-mode Send holds the comment (Undo stays local); text-only sends at once and ends as before. */
     fun holdsOnSend(screenshotMode: Boolean): Boolean = screenshotMode
-
-    /**
-     * The Done bar ("✓ Done · Tap anywhere to comment again"): in pin mode, before the next pin drops, once something
-     * was sent in this session, and not while drawing.
-     */
-    fun doneBarVisible(stage: Stage, screenshotMode: Boolean, sentCount: Int, toolboxOpen: Boolean): Boolean =
-        screenshotMode && stage == Stage.PLACING && sentCount > 0 && !toolboxOpen
 
     /** Send is enabled with a comment that isn't only white space, while nothing is sending and no upvote waits. */
     fun sendEnabled(comment: String, busy: Boolean, upvoting: Boolean): Boolean = comment.isNotBlank() && !busy && !upvoting
@@ -61,7 +80,7 @@ internal object DockRules {
      */
     fun backEndsLikeDone(stage: Stage, sentCount: Int, typed: Boolean): Boolean = stage == Stage.PLACING && sentCount > 0 && !typed
 
-    /** Back in the dock with text typed asks first ("Discard this feedback?"), as × does. */
+    /** Back in the dock with text typed (text only, or the pin waiting to drop again) does what × does: it keeps it. */
     fun backAsksFirst(stage: Stage, typed: Boolean): Boolean = typed && (stage == Stage.COMPOSING || stage == Stage.PINNED)
 
     /** Back in the dock: what collapsed the old sheet cancels instead (the keyboard's back already hid the keyboard). */
@@ -132,13 +151,20 @@ internal enum class ScreenshotChoice { REMOVE, HIDE_PART, KEEP }
  * back. Its [draft] (text, images, drawing) stays in memory only until it has gone out; never logged.
  */
 internal class SentComment(
-    val pin: NormalizedPoint?,
+    /** Where its pin shows on the frozen screen (it moves with its content when the app scrolls in pin mode). */
+    var pin: NormalizedPoint?,
     /** The draft as sent, until it's uploaded (or saved), then dropped. */
     var draft: Draft?,
     /** When Send was tapped (wall clock): its thread's age before the server's copy is known. */
     val sentAtMillis: Long = System.currentTimeMillis(),
 ) {
     var state: HoldState = HoldState.HOLDING
+
+    /** The frozen screen it was sent from ([Session.frame]): it goes back into the dock only on that screen. */
+    var frame: Int = 0
+
+    /** [DraftStore.personGeneration] when it was sent: a failed upload is kept for the next open only while unchanged. */
+    var personGeneration: Int = 0
 
     /** Gone from the screen: undone during its hold, or deleted by the person (see [deleted]). */
     val undone: Boolean get() = state == HoldState.UNDONE || deleted
@@ -188,4 +214,13 @@ internal class SentComment(
 
     /** The session it was sent from (its UI); weak, so a closed session is never kept alive by its uploads. */
     var owner: java.lang.ref.WeakReference<Session>? = null
+}
+
+/** How the comment sheet was closed with its pin lifted to drop again: `pinRedropped`'s `via`. */
+internal enum class RedropVia(val wire: String) {
+    /** The sheet's ×. */
+    CLOSE_BUTTON("close_button"),
+
+    /** Its grabber, dragged down or tapped. */
+    SWIPE_DOWN("swipe_down"),
 }

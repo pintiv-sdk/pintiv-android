@@ -12,10 +12,10 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
- * The dropped pin (the design's "Feedback pin"): two layers, each casting the design's shadow. Underneath, a white
- * backing: the teardrop filled white with a white edge [PinLook.EDGE] outside it. On top, the pin in [primary] with its
- * speech bubble cut out, so the bubble shows the white backing, not the screen, on any background. Its tip marks the
- * spot. 27 × 32 dp at scale 1 ([sizeDp] scales all of it). The floating button's mark and the logo keep their
+ * The dropped pin (the design's "Feedback pin"): two layers, each casting the design's shadow. Underneath, a backing
+ * in the pin's edge color ([BrandColors.pinEdge]: white, or dark ink on a light [primary]): the teardrop filled with it,
+ * with an edge [PinLook.EDGE] outside it. On top, the pin in [primary] with its speech bubble cut out, so the bubble
+ * shows the backing, not the screen, on any background. Its tip marks the spot. 27 × 32 dp at scale 1 ([sizeDp] scales all of it). The floating button's mark and the logo keep their
  * see-through bubble: they don't draw through this.
  */
 internal class PinDrawing(context: Context, primary: Int, sizeDp: Float = 32f) {
@@ -27,7 +27,7 @@ internal class PinDrawing(context: Context, primary: Int, sizeDp: Float = 32f) {
     private val outer = Path()
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = primary; style = Paint.Style.FILL }
     private val backing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFFFFFFF.toInt()
+        color = BrandColors.pinEdge(primary)
         // The stroke's outer half is the edge; its inner half and the fill are the backing.
         style = Paint.Style.FILL_AND_STROKE
         strokeWidth = PinLook.edgeStrokePx(unit)
@@ -117,7 +117,7 @@ internal class PinShadow private constructor(private val mask: Bitmap, private v
 
 /** The dropped pin's measures from the design's "Feedback pin", in design units (dp on the 32 dp pin), and their math. Pure, for JVM tests. */
 internal object PinLook {
-    /** The white edge outside the pin (the design's 2 px outside stroke). */
+    /** The edge outside the pin, in its edge color (the design's 2 px outside stroke). */
     const val EDGE: Float = 2f
     /** The shadow's color, #040838, drawn at [SHADOW_ALPHA] (30 %). */
     const val SHADOW_COLOR: Int = 0xFF040838.toInt()
@@ -186,7 +186,7 @@ internal object PinGlyph {
         SvgPath.append(this, BUBBLE)
     }
 
-    /** The teardrop alone, for the white edge and the shadow. A new path each call. */
+    /** The teardrop alone, for the edge and the shadow. A new path each call. */
     fun outerPath(): Path = Path().apply { SvgPath.append(this, OUTER) }
 }
 

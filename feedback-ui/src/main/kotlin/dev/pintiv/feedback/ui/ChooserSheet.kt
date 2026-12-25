@@ -475,7 +475,7 @@ internal class ChooserRoot(
     context: Context,
     private val palette: ChooserPalette,
     private val onDismiss: () -> Unit,
-    /** The sheet's hairline border ("Is this fixed for you?" in dark: VF2-1d's); 0, none. */
+    /** The sheet's hairline border ("Is this fixed for you?" in dark: the approved dark design's); 0, none. */
     sheetBorder: Int = 0,
 ) : FrameLayout(context) {
     /** Whether a tap outside or a swipe down closes the sheet now (always, for the chooser). */

@@ -339,6 +339,10 @@ internal object UsageAnalytics {
         // `pinsFiltersApplied`: which filters differ, each as true or false (never a value).
         p.filters?.let { filters -> for (name in FILTER_NAMES) c[name] = name in filters }
         c["answer"] = p.answer
+        c["axis"] = p.axis
+        // `commentSheetClosed`'s `kept` and `pinModeOn`, `discardPromptAnswered`'s `answer`: for the usage counts only
+        // (never the app's listeners).
+        c.putAll(p.usageOnly)
         if (flowEntry != null && openedAt != null) {
             c["entry"] = flowEntry
             c["msSinceOpen"] = (now - openedAt).coerceAtLeast(0)

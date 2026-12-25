@@ -4,17 +4,14 @@ package dev.pintiv.feedback.ui
 // and on App Review's review pins), toggled from a chip, the five under ☺ (or a long press), or the full emoji picker
 // behind their +. One set of rules for both: a tap shows at once, the server's answer sets the counts, a refusal puts
 // back what was there for that emoji alone, one request at a time per message and emoji, at most 20 different emoji.
+// 👍 is one of them on every message, a pin's feedback included: the feedback's upvote is its own box
+// (PinThreadCard), never a reaction.
 
 /**
  * Each message's reactions, by its key (a review pin's "" or a reply's ID; pin mode's [FEEDBACK] or a reply's ID), and
  * the reactions waiting for the server. Main thread; pure apart from [send].
  */
 internal class MessageReactions(
-    /**
-     * The message whose 👍 is the upvote (pin mode's [FEEDBACK]; null on review pins, where 👍 is ordinary): there 👍
-     * is never refused and doesn't count toward the 20 different emoji (the API's rule, and iOS's).
-     */
-    private val upvoteOn: String? = null,
     /**
      * The route: (message key, emoji, on, where it was picked, done with the message's reactions now, or null when the
      * server refused it).
@@ -76,7 +73,7 @@ internal class MessageReactions(
         if (isFlying(key, emoji)) return false
         val before = lists[key].orEmpty()
         val on = before.none { ReviewReactions.same(it.emoji, emoji) && it.mine }
-        if (on && Limits.refused(before, emoji, upvote = key == upvoteOn)) return false
+        if (on && Limits.refused(before, emoji)) return false
         // The form the message has (❤ or ❤️), so a chip takes back what the server keeps.
         val sent = before.firstOrNull { ReviewReactions.same(it.emoji, emoji) }?.emoji ?: emoji
         val flight = "$key\u0000$sent"
@@ -114,16 +111,8 @@ internal class MessageReactions(
 
     /** The 20 different emoji a message takes. Pure. */
     object Limits {
-        /**
-         * Whether adding [emoji] to [list] would be a 21st different emoji. With [upvote] (the feedback in pin mode), 👍
-         * is never refused and isn't counted.
-         */
-        fun refused(list: List<ReviewReactionUi>, emoji: String, upvote: Boolean): Boolean {
-            if (!upvote) return ReviewReactions.overLimit(list, emoji)
-            val thumbs = ReactionRules.EMOJI.getValue(ReactionRules.UPVOTE)
-            if (ReviewReactions.same(emoji, thumbs)) return false
-            return ReviewReactions.overLimit(list.filterNot { ReviewReactions.same(it.emoji, thumbs) }, emoji)
-        }
+        /** Whether adding [emoji] to [list] would be a 21st different emoji; 👍 counts like any other. */
+        fun refused(list: List<ReviewReactionUi>, emoji: String): Boolean = ReviewReactions.overLimit(list, emoji)
     }
 
     /**
@@ -166,6 +155,14 @@ internal class MessageReactions(
         const val FROM_LONG_PRESS: String = "long_press"
 
         /**
+         * The old key a reaction on pin mode's message [key] goes by (`.../reactions/{key}`), or null for the emoji
+         * route: the feedback's 👀 ❤️ 🎉 😂 keep their keys; 👍 (an ordinary reaction, never the
+         * upvote), any other emoji and every reply's go by the emoji itself.
+         */
+        fun keyRoute(key: String, emoji: String): String? =
+            if (key == FEEDBACK) ReviewReactions.keyOf(emoji)?.takeIf { it != ReactionRules.THUMBS_UP } else null
+
+        /**
          * The emoji route's answer when it was called with one of the five's keys on the feedback: the server lists the
          * five only, so the other emoji the feedback has stay as they were (in their order); the five follow the answer.
          */
@@ -180,18 +177,6 @@ internal class MessageReactions(
             }
             for (r in five) if (out.none { ReviewReactions.same(it.emoji, r.emoji) }) out.add(r)
             return out.filter { it.count > 0 || it.mine }
-        }
-
-        /** [list] with 👍 as the feedback's upvotes now (gone when nobody upvoted it). */
-        fun withUpvotes(list: List<ReviewReactionUi>, upvotes: Int, upvoted: Boolean): List<ReviewReactionUi> {
-            val thumbs = ReactionRules.EMOJI.getValue(ReactionRules.UPVOTE)
-            val r = ReviewReactionUi(thumbs, upvotes.coerceAtLeast(if (upvoted) 1 else 0), upvoted)
-            val i = list.indexOfFirst { ReviewReactions.same(it.emoji, thumbs) }
-            return when {
-                r.count == 0 && !r.mine -> list.filterNot { ReviewReactions.same(it.emoji, thumbs) }
-                i < 0 -> listOf(r) + list
-                else -> list.mapIndexed { j, x -> if (j == i) r else x }
-            }
         }
     }
 }

@@ -65,7 +65,8 @@ internal fun TextView.reviewText(sp: Float, color: Int, medium: Boolean = false,
 }
 
 /**
- * A review pin: a 30 dp circle in the accent, a 2 dp white ring, its author's initials (11 sp, semibold, white)
+ * A review pin: a 30 dp circle in the accent, a 2 dp ring and its author's initials (11 sp, semibold) in the pin's edge
+ * color (white, or dark ink on a light accent),
  * and the design's soft shadow, in a 48 dp touch target. TalkBack reads "Review pin by Alex K., Team: …".
  */
 @SuppressLint("ViewConstructor")
@@ -73,11 +74,13 @@ internal class TeamPinView(context: Context, private val theme: PintivTheme, val
     val targetPx: Int = dp(48)
     private val radius = dpF(15f)
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = theme.primary }
-    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpF(2f); color = Color.WHITE }
+    // The pin visibility rule: the ring and the initials in the pin's edge color (white, or dark ink on a light accent).
+    private val edge = BrandColors.pinEdge(theme.primary)
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpF(2f); color = edge }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        color = BrandingEnvironment.onFill(theme.primary, Color.WHITE)
+        color = edge
         // Scales with the font size, within the circle.
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11f, resources.displayMetrics).coerceAtMost(dpF(14f))
     }

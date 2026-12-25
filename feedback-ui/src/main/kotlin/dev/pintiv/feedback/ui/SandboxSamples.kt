@@ -354,6 +354,9 @@ internal class SamplePinView(context: Context, private val theme: PintivTheme, v
     private val tagGap = dpF(4f)
     private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    // The pin visibility rule's colors, worked out once (the theme doesn't change while the view lives).
+    private val look = PinMarkerLook(theme.primary)
+    private val plainText = if (look.dark) theme.primary else BrandingEnvironment.onWhite(theme.primary)
     /** Room at the start for the disc's soft shadow (the view starts this far before the disc). */
     private val padL = dpF(8f)
 
@@ -431,12 +434,14 @@ internal class SamplePinView(context: Context, private val theme: PintivTheme, v
             val cy = height / 2f
             val cx = padL + discR
             canvas.drawCircle(cx, cy + dpF(4f), discR, shadow)
-            disc.color = if (isOpen) theme.primary else Color.WHITE
+            // The pin visibility rule, as the pins in pin mode: white on the pin is its edge color (dark ink on a light
+            // pin color); a closed one's white disc is the ink then, with the color itself as its ring and number.
+            disc.color = if (isOpen) theme.primary else look.plainFill
             canvas.drawCircle(cx, cy, discR, disc)
-            ring.color = if (isOpen) Color.WHITE else theme.primary
+            ring.color = if (isOpen) look.edge else theme.primary
             ring.strokeWidth = if (isOpen) dpF(1.8f) else dpF(1.4f)
             canvas.drawCircle(cx, cy, discR - ring.strokeWidth / 2f, ring)
-            number.color = if (isOpen) BrandingEnvironment.onFill(theme.primary, theme.onPrimary) else BrandingEnvironment.onWhite(theme.primary)
+            number.color = if (isOpen) look.edge else plainText
             val fm = number.fontMetrics
             canvas.drawText(sample.number.toString(), cx, cy - (fm.ascent + fm.descent) / 2f, number)
             val left = padL + discR * 2 + tagGap
@@ -921,6 +926,9 @@ internal class SandboxSamplesLayer(
     val label: TextView = samplesLabel(context)
     private val callout: TextView = samplesCallout(context, sheetTheme)
     private var card: SampleCardView? = null
+
+    /** A sample's card is open: a fresh config waits for it to close. */
+    val isBusy: Boolean get() = card != null
 
     /** The open card's sample (1 to 3), or 0 for the person's own feedback; -1 with none open. */
     var openCard: Int = -1

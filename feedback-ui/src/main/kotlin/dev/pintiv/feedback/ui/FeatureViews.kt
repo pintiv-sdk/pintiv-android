@@ -238,8 +238,8 @@ internal class PoweredByFooter(
 }
 
 /**
- * Similar feedback's timing: from [MIN_CHARS] characters and after a [DEBOUNCE_MILLIS] pause, one request for
- * the text as it is then; a later answer for older text is dropped. Failures stay quiet (no list). The text is never
+ * Similar feedback's timing: from [MIN_WORDS] words ([SimilarWords.count]) and after a [DEBOUNCE_MILLIS] pause, one
+ * request for the text as it is then; a later answer for older text is dropped, and the same text isn't asked again. Failures stay quiet (no list). The text is never
  * logged or kept beyond the request. Main thread.
  */
 internal class SimilarController(
@@ -256,13 +256,19 @@ internal class SimilarController(
     var items: List<SimilarEntry> = emptyList()
         private set
 
+    /** The comment as last asked about (trimmed); an answer for any other is dropped. */
+    private var current: String? = null
+
     fun onTextChanged(text: String) {
         if (closed) return
+        // The same text again (Undo brought the comment back): what shows stays, nothing more is asked.
+        if (text.trim() == current) return
         generation++
         pending?.let { scheduler.cancel(it) }
         pending = null
         val trimmed = text.trim()
-        if (trimmed.codePointCount(0, trimmed.length) < MIN_CHARS) {
+        current = trimmed
+        if (!SimilarWords.enough(trimmed)) {
             show(emptyList())
             return
         }
@@ -302,7 +308,8 @@ internal class SimilarController(
     }
 
     companion object {
-        const val MIN_CHARS: Int = 12
+        /** Never asked with fewer words than this. */
+        const val MIN_WORDS: Int = SimilarWords.MIN
         const val DEBOUNCE_MILLIS: Long = 400
         const val MAX_ITEMS: Int = 3
     }
@@ -407,22 +414,4 @@ internal class SimilarSection(context: Context, private val theme: PintivTheme, 
     fun unlock() {
         busy = false
     }
-}
-
-/** The rules of drag to scroll and of upvoting a similar item. Pure, for the JVM tests. */
-internal object GestureRules {
-    /**
-     * Drag to scroll: only in pin mode before a pin drops, with the drawing tools closed and nothing drawn (leaving
-     * would drop the drawings), and no thread or filters open.
-     */
-    fun dragLeavesToScroll(stage: Stage, hasPin: Boolean, toolboxOpen: Boolean, hasMarks: Boolean, panelOpen: Boolean): Boolean =
-        stage == Stage.PLACING && !hasPin && !toolboxOpen && !hasMarks && !panelOpen
-
-    /** A similar item may be upvoted from the comment sheet only, with no send or other upvote under way. */
-    fun canUpvote(stage: Stage, send: SendState, upvoting: Boolean): Boolean =
-        stage == Stage.COMPOSING && !upvoting && send != SendState.SENDING && send != SendState.STILL_SENDING && send != SendState.SENT
-
-    /** An upvote's answer closes the flow only if it's still on the comment sheet with no send under way or done. */
-    fun upvoteAnswerCloses(ok: Boolean, stage: Stage, send: SendState): Boolean =
-        ok && stage == Stage.COMPOSING && send != SendState.SENDING && send != SendState.STILL_SENDING && send != SendState.SENT
 }

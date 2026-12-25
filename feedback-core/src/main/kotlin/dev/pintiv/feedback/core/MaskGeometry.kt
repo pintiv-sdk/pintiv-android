@@ -31,6 +31,12 @@ internal data class PxRect(val left: Float, val top: Float, val right: Float, va
     }
 }
 
+/**
+ * One mask a walk of a window found: its box in window pixels, and what it covers ([key]: the view itself, or a Compose
+ * node's host view and id; null when its source gives no identity).
+ */
+internal class WalkMask(val rect: PxRect, val key: Any?)
+
 /** Debug only: an integer rectangle in output pixels: [left, right) × [top, bottom). */
 @PintivDebugApi
 public data class MaskRect(val left: Int, val top: Int, val right: Int, val bottom: Int)
@@ -207,16 +213,32 @@ internal object MaskGeometry {
     }
 
     /**
-     * Merges the masks of the two walks of one window (before and after the copy), which list the same views in the
-     * same order when nothing changed. The copy may hold any frame in between, so each mask becomes the box that
-     * spans both of its positions. A different number of masks means the screen changed: null, and the capture
-     * fails closed.
+     * Whether two walks of one window found the same masks in the same places: the screen held still between them.
+     * Masks are matched by what they cover ([WalkMask.key]: the view, or the Compose node), whatever order each walk
+     * found them in; masks with no key (a source that gives none) in order. A capture is trusted only when its walks
+     * before and after the copy are the same: while anything moves, the copy may hold an older frame than either walk
+     * (a list that flung), so no box drawn from the walks is sure to cover it.
      */
-    fun mergeWalks(first: List<PxRect>, second: List<PxRect>): List<PxRect>? {
-        if (first.size != second.size) return null
-        return first.zip(second) { a, b ->
-            PxRect(min(a.left, b.left), min(a.top, b.top), max(a.right, b.right), max(a.bottom, b.bottom))
+    fun sameWalks(first: List<WalkMask>, second: List<WalkMask>): Boolean {
+        if (first.size != second.size) return false
+        if (first.filter { it.key == null }.map { it.rect } != second.filter { it.key == null }.map { it.rect }) return false
+        val before = byKey(first)
+        val after = byKey(second)
+        if (before.size != after.size) return false
+        for ((key, a) in before) {
+            val b = after[key] ?: return false
+            if (a.map { it.rect } != b.map { it.rect }) return false
         }
+        return true
+    }
+
+    private fun byKey(masks: List<WalkMask>): LinkedHashMap<Any, ArrayList<WalkMask>> {
+        val map = LinkedHashMap<Any, ArrayList<WalkMask>>()
+        for (m in masks) {
+            val k = m.key ?: continue
+            map.getOrPut(k) { ArrayList(1) }.add(m)
+        }
+        return map
     }
 
     /**

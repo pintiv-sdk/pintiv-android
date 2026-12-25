@@ -6,7 +6,7 @@
     <item name="pintiv_action_move_left" type="id" />
     <item name="pintiv_action_move_right" type="id" />
     <item name="pintiv_action_remove_pin" type="id" />
-    <item name="pintiv_action_scroll_first" type="id" />
+    <item name="pintiv_action_nudge_pin" type="id" />
     <item name="pintiv_tag_label" type="id" />
     <item name="pintiv_action_lower" type="id" />
     <item name="pintiv_action_expand" type="id" />

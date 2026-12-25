@@ -210,8 +210,8 @@ internal class TourBubbleView(
     secondLine: String?,
     buttonText: String,
     buttonHint: String,
-    private val bubbleColor: Int,
-    onBubbleColor: Int,
+    private var bubbleColor: Int,
+    private var onBubbleColor: Int,
     private val onButton: () -> Unit,
 ) : LinearLayout(context) {
     private val density = context.resources.displayMetrics.density
@@ -219,6 +219,22 @@ internal class TourBubbleView(
     private val path = Path()
     private val box = RectF()
     private val pointerH = TourBubbleSpec.POINTER_HEIGHT_DP * density
+
+    /** A fresh config's colors, crossfaded (none with the phone's animations off). Main thread. */
+    fun restyle(bubble: Int, onBubble: Int) {
+        val fromBubble = bubbleColor
+        val fromText = onBubbleColor
+        val fromButton = button.currentTextColor
+        val toButton = TourBubbleSpec.buttonColor(bubble, BrandingEnvironment.accent(BrandingEnvironment.isNight(context)))
+        bubbleColor = bubble
+        onBubbleColor = onBubble
+        LiveConfig.crossfadeColor(context, fromBubble, bubble) { c ->
+            paint.color = c
+            invalidate()
+        }
+        LiveConfig.crossfadeColor(context, fromText, onBubble) { c -> textView.setTextColor(c) }
+        LiveConfig.crossfadeColor(context, fromButton, toButton) { c -> button.setTextColor(c) }
+    }
 
     var pointer: TourPointer = TourPointer.NONE
         set(value) {
@@ -415,7 +431,7 @@ internal class TourBubbleView(
 
 /**
  * The anchored tip's scrim: black at 45 % over the app, with a cut-out (the anchored view, lit) and its 2 dp
- * pintiv-blue outline. In a window that takes no touches: every touch reaches the app.
+ * pintiv-blue (or accent) outline, with a 1 dp line in the accent's edge color inside it. In a window that takes no touches: every touch reaches the app.
  */
 @SuppressLint("ViewConstructor")
 internal class TourScrimView(context: Context) : View(context) {
@@ -424,6 +440,15 @@ internal class TourScrimView(context: Context) : View(context) {
         style = Paint.Style.STROKE
         color = BrandingEnvironment.pinFill(BrandingEnvironment.isNight(context), PintivTheme.DEFAULT_PRIMARY)
         strokeWidth = context.resources.displayMetrics.density * OUTLINE_DP
+    }
+    /**
+     * The pin visibility rule's line along the outline's inner side, in the accent's edge color (white, or dark ink on a
+     * light accent): the accent and its opposite side by side, so the outline shows on any element.
+     */
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = BrandColors.pinEdge(outline.color)
+        strokeWidth = context.resources.displayMetrics.density * EDGE_DP
     }
     private val path = Path()
     private val origin = IntArray(2)
@@ -462,12 +487,18 @@ internal class TourScrimView(context: Context) : View(context) {
             val o = TourLayout.outlineRect(Box(cut.left, cut.top, cut.right, cut.bottom), w, h, outline.strokeWidth)
             val r = (s.cornerRadius).coerceAtLeast(0f)
             canvas.drawRoundRect(o.left, o.top, o.right, o.bottom, r, r, outline)
+            val i = (outline.strokeWidth + edge.strokeWidth) / 2f
+            if (o.right - o.left > 2 * i && o.bottom - o.top > 2 * i) {
+                val ri = (r - i).coerceAtLeast(0f)
+                canvas.drawRoundRect(o.left + i, o.top + i, o.right - i, o.bottom - i, ri, ri, edge)
+            }
         }
     }
 
     companion object {
         const val OPACITY: Float = 0.45f
         const val OUTLINE_DP: Float = 2f
+        const val EDGE_DP: Float = 1f
     }
 }
 
@@ -839,6 +870,12 @@ internal class TourWindowPresenter(
             // The window went away meanwhile ("not attached to window manager") stays quiet.
             if (t !is IllegalArgumentException) failed("tour retarget", t)
         }
+    }
+
+    override fun restyle() {
+        val b = bubble ?: return
+        val palette = ChooserPalette.of(themeProvider(), ChooserPalette.isNight(b.context))
+        b.restyle(palette.hint, palette.onHint)
     }
 
     override fun hide() {

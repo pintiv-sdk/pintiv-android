@@ -46,8 +46,19 @@ internal class PinsLayer(
     private val runningVersion: () -> String?,
     private val emit: (PintivEvent, PintivEventProperties) -> Unit,
     private val clock: () -> Long = { System.currentTimeMillis() },
+    /**
+     * On a dialog or bottom sheet with no name of its own: the screen's key under it, where every sheet's pins went
+     * before sheets had keys of their own. Its pins show on the sheet only where their view is found on it by its
+     * identifier ([SheetPinRules]). Null: none.
+     */
+    private val sharedScreen: String? = null,
+    /** The screen under the sheet on show (its own window's views), for [SheetPinRules]; read on the main thread. */
+    private val anchorsUnderSheet: () -> dev.pintiv.feedback.core.AnchorSnapshot? = { null },
 ) {
     private val context: Context = root.context
+
+    /** The IDs of the pins shown that came under [sharedScreen]. */
+    private var sharedIds: Set<String> = emptySet()
     private var filters: PinFilters = PinFilters.initial(null)
     private var pins: List<PinItem> = emptyList()
     private var versionsSeen: List<String> = emptyList()
@@ -67,10 +78,20 @@ internal class PinsLayer(
     /** The first few threads on screen, fetched when pin mode opens, so they open with their replies at once. */
     private val prefetch = ThreadPrefetch(clock)
     private var filtersSheet: PinFiltersSheet? = null
-    private var shownCounted = false
+
+    /** `pinsShown` was counted (a rebuilt overlay's layer carries it over, so it's counted once a pin mode). */
+    var shownCounted = false
+
+    /** A thread, its menu or delete question, or the filters sheet is open: a fresh config waits for it to close. */
+    val isBusy: Boolean get() = thread != null || filtersSheet != null || menu != null || deleteDialog != null
     private var request = 0
     private var active = true
     private var visible = true
+    /**
+     * Whether the markers show: with [visible] (placing), and also while someone writes a comment (others' pins stay in
+     * sight then, taking no taps; the filter, the stepper and the edge markers wait).
+     */
+    private var markersShown = true
 
     /** This screen's pins aren't known yet: the first answer (or failure) hasn't come. Sample feedback waits for it. */
     var isLoading: Boolean = true
@@ -117,28 +138,86 @@ internal class PinsLayer(
             val running = runningVersion()
             filters = kept?.copy(runningVersion = running)?.keepingStatuses(setup.statuses.map { it.id }) ?: PinFilters.initial(running)
             filterButton.setCount(filters.badgeCount)
-            load()
+            val carried = adopted
+            adopted = null
+            if (carried != null && carried.filters == filters) {
+                // A rebuild for a fresh config: the pins the old layer showed, drawn at once in the new colors, where
+                // they were after the scrolls of this pin mode.
+                isLoading = false
+                versionsSeen = carried.versions
+                shownFor = carried.filters
+                shiftOf.putAll(carried.shifts)
+                showPins(carried.pins)
+                contentChanged()
+            } else {
+                load()
+            }
         }
     }
 
-    /** The overlay's stage changed: pins and their controls show only while placing (before your own pin). */
-    fun setVisible(show: Boolean) {
+    /** The old layer's pins, carried over by a rebuilt overlay: their filters, the pins, the versions seen and their shifts. */
+    private class Carried(
+        val filters: PinFilters,
+        val pins: List<PinItem>,
+        val versions: List<String>,
+        val shifts: Map<String, Pair<Double, Double>>,
+    )
+
+    private var adopted: Carried? = null
+
+    /** The filters the pins shown now answered (null before the first answer, or after a failed one only). */
+    private var shownFor: PinFilters? = null
+
+    /**
+     * A rebuilt overlay (a fresh config) takes the old layer's pins, so they show at once in the new colors instead of
+     * going until a new fetch answers (or for good, offline). Nothing carried when the old layer's pins don't answer its
+     * filters now (none yet, a fetch for new filters still under way, or a failed one): this one fetches them. Before
+     * [start] runs (it's posted).
+     */
+    fun adopt(old: PinsLayer) {
+        if (old.isLoading || !old.active || old.shownFor != old.filters) return
+        adopted = Carried(old.filters, old.pins, old.versionsSeen, HashMap(old.shiftOf))
+    }
+
+    /**
+     * Whether the pins' markers take taps. Off while the comment's pin waits to drop again (after the comment sheet's ×): the
+     * pins stay in sight, a tap on one goes through to the frozen screen and drops the comment's pin there.
+     */
+    fun setMarkersTouchable(on: Boolean) {
+        if (markersTouchable == on) return
+        markersTouchable = on
+        markers.forEach { applyTouchable(it) }
+    }
+
+    private var markersTouchable = true
+
+    private fun applyTouchable(m: View) {
+        m.isClickable = markersTouchable
+        m.importantForAccessibility = if (markersTouchable) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    /**
+     * The overlay's stage changed: the pins and their controls show while placing ([show]); with [markers] alone, the
+     * markers stay in sight (while a comment is written) and the stepper waits. The filter button shows with [filter]:
+     * while placing, and while a comment is written too (Filters opens over the waiting pin, which stays).
+     */
+    fun setVisible(show: Boolean, markers: Boolean = show, filter: Boolean = show) {
         if (!active) return
         visible = show
-        val v = if (show) View.VISIBLE else View.GONE
-        markers.forEach { it.visibility = v }
-        filterButton.visibility = v
-        stepper.visibility = if (show && pins.isNotEmpty()) View.VISIBLE else View.GONE
-        if (!show) {
-            closeThread()
-            closeFilters(apply = false)
-        }
+        markersShown = show || markers
+        this.markers.forEach { it.visibility = if (markersShown) View.VISIBLE else View.GONE }
+        filterButton.visibility = if (show || filter) View.VISIBLE else View.GONE
+        stepper.visibility = if (show && pins.isNotEmpty() && filtersSheet == null) View.VISIBLE else View.GONE
+        if (!show) closeThread()
+        if (!show && !filter) closeFilters(apply = false)
         reposition()
     }
 
     /** Everything goes (pin mode closes, or `feature_off`). */
     fun release() {
         active = false
+        // Closing or rebuilding the overlay never brings the comment's keyboard back.
+        keyboardBeforeFilters = false
         request++
         prefetch.clear()
         countRunnable?.let { root.removeCallbacks(it) }
@@ -161,20 +240,45 @@ internal class PinsLayer(
 
     private fun load() {
         val id = ++request
-        val req = PinsRequest.of(screen, filters, clock())
+        val asked = filters
+        val req = PinsRequest.of(screen, asked, clock())
+        // On an unnamed sheet, the screen's key too: both answers are shown together (a failed one of the screen's
+        // key: none of its pins).
+        val shared = sharedScreen
+        var own: PinsAnswer<PinsPage>? = null
+        var old: PinsAnswer<PinsPage>? = if (shared == null) PinsAnswer.Failed(PinsFailure.FAILED) else null
+        val both = {
+            val o = own
+            val s = old
+            if (o != null && s != null && active && id == request) onPins(o, asked, ((s as? PinsAnswer.Ok)?.value?.pins).orEmpty())
+        }
         try {
-            setup.client.pins(req) { answer -> safely("pins answer shown") { if (active && id == request) onPins(answer) } }
+            setup.client.pins(req) { answer -> safely("pins answer shown") { if (active && id == request) { own = answer; both() } } }
         } catch (t: Throwable) {
             UiLog.d("pins failed: ${t.javaClass.simpleName}")
         }
+        if (shared != null) {
+            try {
+                setup.client.pins(PinsRequest.of(shared, asked, clock())) { answer ->
+                    safely("shared pins answer shown") { if (active && id == request) { old = answer; both() } }
+                }
+            } catch (t: Throwable) {
+                UiLog.d("shared pins failed: ${t.javaClass.simpleName}")
+                old = PinsAnswer.Failed(PinsFailure.FAILED)
+                both()
+            }
+        }
     }
 
-    private fun onPins(answer: PinsAnswer<PinsPage>) {
+    private fun onPins(answer: PinsAnswer<PinsPage>, asked: PinFilters, shared: List<PinItem> = emptyList()) {
         isLoading = false
         when (answer) {
             is PinsAnswer.Ok -> {
+                shownFor = asked
                 versionsSeen = answer.value.versions
-                showPins(answer.value.pins)
+                val (all, ids) = SheetPinRules.merge(answer.value.pins, shared, MAX_PINS)
+                sharedIds = ids
+                showPins(all)
             }
             is PinsAnswer.Failed -> if (answer.failure == PinsFailure.FEATURE_OFF) featureOff() else UiLog.d("pins: ${answer.failure}")
         }
@@ -200,20 +304,24 @@ internal class PinsLayer(
             (keepThread && thread != null && openId != null && list.take(MAX_PINS).any { it.id == openId })
         if (!keep) closeThread()
         markers.forEach { root.removeView(it) }
-        pins = list.take(MAX_PINS).sortedBy { it.number }
+        pins = onlyHere(list.take(MAX_PINS)).sortedBy { it.number }
         markers = pins.mapIndexed { i, p ->
             PinMarkerView(context, screenTheme, p, setup.statuses).also { m ->
                 m.setOnClickListener { safely("pin marker tap") { openThread(i) } }
                 m.onOpenAction = { safely("pin marker open action") { openThread(i) } }
-                m.visibility = if (visible) View.VISIBLE else View.GONE
+                applyTouchable(m)
+                m.halo = p.id == haloId
+                m.visibility = if (markersShown) View.VISIBLE else View.GONE
                 // Under the strip and the stepper, over the screenshot.
                 root.addView(m, root.indexOfChild(shot) + 1 + i, FrameLayout.LayoutParams(m.targetPx, m.targetPx, Gravity.TOP or Gravity.LEFT))
             }
         }
         selected = if (keep) pins.indexOfFirst { it.id == openId } else -1
         stepper.visibility = if (visible && pins.isNotEmpty()) View.VISIBLE else View.GONE
-        stepper.set(selected, pins.size)
+        // Pins that followed their content in an earlier scroll keep where it took them (others' are gone).
+        shiftOf.keys.retainAll(pins.map { it.id }.toSet())
         resolvePlacements()
+        showStepper()
         reposition()
         if (!shownCounted) {
             shownCounted = true
@@ -222,6 +330,39 @@ internal class PinsLayer(
             fetchAhead()
         }
         if (!isLoading) contentChanged()
+    }
+
+    /**
+     * On a dialog or bottom sheet (the frozen screen's view tree is the sheet's), only the pins that belong on it
+     * ([SheetPinRules]): the others are never drawn, behind an edge marker or counted. Elsewhere, all of them.
+     */
+    private fun onlyHere(list: List<PinItem>): List<PinItem> {
+        val snapshot = root.anchorSnapshot()
+        if (snapshot == null || !snapshot.isSheet || list.isEmpty()) return list
+        return try {
+            val lookup = snapshot.lookup()
+            val shared = sharedIds
+            val under = if (list.any { it.id in shared }) anchorsUnderSheet()?.lookup() else null
+            list.filter { SheetPinRules.isHere(it, it.id in shared, lookup, snapshot::isIdentified, under) }
+        } catch (t: Throwable) {
+            UiLog.d("sheet pins failed: ${t.javaClass.simpleName}")
+            list
+        }
+    }
+
+    /** The pin shown with a halo (feedback just upvoted instead of a comment), or null. */
+    private var haloId: String? = null
+
+    /** Shows a halo on the pin of feedback [id] (when it's on this screen); null takes it away. */
+    fun highlightPin(id: String?) {
+        haloId = id
+        for (m in markers) m.halo = id != null && m.pin.id == id
+    }
+
+    /** Feedback [id]'s upvotes changed from elsewhere (Upvote instead, or its Undo): its thread opens with them. */
+    fun noteUpvotes(id: String, upvotes: Int, upvoted: Boolean) {
+        if (pins.none { it.id == id }) return
+        pins = pins.map { if (it.id == id) it.copy(upvotes = upvotes.coerceAtLeast(0), upvoted = upvoted) else it }
     }
 
     /** Fetches the threads of the first [InstantPins.PREFETCH_COUNT] pins on screen (quietly; a failure keeps nothing). */
@@ -240,6 +381,8 @@ internal class PinsLayer(
     /** The pins and the controls follow the screenshot (zoom, pan, the sheet's shift, a size change). */
     fun reposition() {
         if (!active) return
+        // Filters follows the window's insets (a rotation, the navigation bar), never the keyboard's.
+        filtersSheet?.setInsets(FilterSheetInsets.of(root.safeInsets, root.stableBottomInset()))
         // App Review's tip steps aside while this layer's thread or filters are open (before the stepper reads its top).
         root.reviewLayer?.updateAsk()
         // A size change (rotation, a resize) places the pins again from the view tree.
@@ -254,16 +397,26 @@ internal class PinsLayer(
                 m.visibility = View.GONE
                 continue
             }
-            m.visibility = if (visible) View.VISIBLE else View.GONE
+            m.visibility = if (markersShown) View.VISIBLE else View.GONE
             m.translationX = at.first - m.targetPx / 2f
             m.translationY = at.second - m.targetPx / 2f
             m.isSelectedPin = i == selected
-            if (visible) obstacles.add(m.visualBox(at.first, at.second))
+            if (markersShown) obstacles.add(m.visualBox(at.first, at.second))
         }
         root.stripObstacles = obstacles
         placeStepper(obstacles)
         placeEdges(obstacles)
         thread?.let { placeThread(it) }
+        // "Your comment is kept" follows the stepper and the marker below (also once they hide).
+        root.stepperPlaced()
+    }
+
+    /** The top (in the overlay) of the lowest of the stepper and the "below" marker showing at the bottom, or null. */
+    fun bottomControlsTop(): Float? {
+        val tops = ArrayList<Float>(2)
+        if (stepper.visibility == View.VISIBLE && stepper.measuredHeight > 0) tops.add(stepper.translationY)
+        if (edgeBelow.visibility == View.VISIBLE && edgeBelow.measuredHeight > 0) tops.add(edgeBelow.translationY)
+        return tops.minOrNull()
     }
 
     /**
@@ -275,9 +428,246 @@ internal class PinsLayer(
         val list = pins
         placedFor = root.width to root.height
         val lookup = if (list.none { it.anchor != null }) null else root.anchorSnapshot()?.lookup()
-        placements = list.map { dev.pintiv.feedback.core.AnchorPlacement.place(it.x, it.y, it.anchor, lookup) }
+        placements = list.map { place(it, lookup) }
+        counted()
+    }
+
+    /**
+     * Pin [p]'s place by its anchor (when the view tree has it), else by its x and y, moved by as much as the content
+     * under it moved in the scrolls of this pin mode: off the top or the bottom, an edge marker.
+     */
+    private fun place(p: PinItem, lookup: dev.pintiv.feedback.core.AnchorLookup?): PinPlacement {
+        val sh = shiftOf[p.id]
+        val x = p.x + (sh?.first ?: 0.0)
+        val y = p.y + (sh?.second ?: 0.0)
+        val placed = dev.pintiv.feedback.core.AnchorPlacement.place(x, y, p.anchor, lookup)
+        return if (placed is PinPlacement.OnScreen && placed.step == 4) followed(x, y) else placed
+    }
+
+    /** A pin placed by its x and y ([x], [y], 0 to 1, maybe past the screen's edges). */
+    private fun followed(x: Double, y: Double): PinPlacement = when {
+        !x.isFinite() || !y.isFinite() -> PinPlacement.OnScreen(0.5, 0.5, 4)
+        y < 0.0 -> PinPlacement.Above(4)
+        y > 1.0 -> PinPlacement.Below(4)
+        else -> PinPlacement.OnScreen(x, y, 4)
+    }
+
+    /** The edge markers' counts and the pins' screen order, for the placements now. */
+    private fun counted() {
         lastAbove = placements.count { it is PinPlacement.Above }
         lastBelow = placements.count { it is PinPlacement.Below }
+        slots = pins.mapIndexed { i, p ->
+            when (val pl = placements.getOrNull(i)) {
+                is PinPlacement.Above -> PinScrollRules.Slot(p.number, -1, y = offScreenKey(p))
+                is PinPlacement.Below -> PinScrollRules.Slot(p.number, 1, y = offScreenKey(p))
+                is PinPlacement.OnScreen -> PinScrollRules.Slot(p.number, 0, pl.x, pl.y)
+                null -> PinScrollRules.Slot(p.number, 0, p.x, p.y)
+            }
+        }
+        order = PinScrollRules.screenOrder(slots)
+        showStepper()
+    }
+
+    /**
+     * Where an off-screen pin is, for the order: its list row's position when its anchor names one (`row[12]`), else its
+     * y (with how far its content scrolled).
+     */
+    private fun offScreenKey(p: PinItem): Double {
+        val target = p.anchor?.target
+        if (target != null) {
+            val m = ROW_INDEX.find(target)
+            m?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it.toDouble() }
+        }
+        return p.y + (shiftOf[p.id]?.second ?: 0.0)
+    }
+
+    /** The pins in screen order (top to bottom; indexes of [pins]), and each one's place for it. */
+    private var order: IntArray = IntArray(0)
+    private var slots: List<PinScrollRules.Slot> = emptyList()
+
+    /**
+     * The stepper's "n of N": the open pin's place in screen order; at rest, the topmost pin on screen's ("1 of 5"),
+     * and "–" only when no pin is on screen.
+     */
+    private fun showStepper() {
+        stepper.set(stepperPlace(), pins.size)
+    }
+
+    /** The place in screen order the stepper shows and steps from (see [showStepper]), or -1. */
+    private fun stepperPlace(): Int =
+        if (selected >= 0) order.indexOf(selected) else PinScrollRules.restPlace(order, slots)
+
+    /** Debug API and tests: the pins' numbers in screen order (the stepper's order). */
+    val screenOrderNumbers: List<Int> get() = order.toList().mapNotNull { pins.getOrNull(it)?.number }
+
+    // ---- The app scrolling under pin mode ----
+
+    /** How far each pin placed by its x and y has moved with its content in this pin mode's scrolls (0 to 1). */
+    private val shiftOf = HashMap<String, Pair<Double, Double>>()
+
+    /** The pins followed by the view under them while the app scrolls (placed by x and y): where each started. */
+    private var tracks: Array<Track?> = emptyArray()
+    private var liveW = 0
+    private var liveH = 0
+
+    private class Track(val x: Double, val y: Double, val view: ViewPoint) {
+        /** It was followed at least once (its view or scroll containers said where it is). */
+        var moved = false
+    }
+
+    /** The app began to scroll: each pin on screen placed by its x and y is followed by the view under it. */
+    fun beginLive(decor: View?, appOffsetX: Float, appOffsetY: Float) {
+        if (!active) return
+        // The stepper's own scroll keeps its "n of N" (its thread closed already).
+        if (thread != null) closeThread()
+        if (filtersSheet != null) closeFilters(apply = false)
+        // Once per frozen screen (pintiv's own scroll starts again for each of its strokes).
+        if (live) return
+        live = true
+        shiftBefore = HashMap(shiftOf)
+        liveW = decor?.width ?: 0
+        liveH = decor?.height ?: 0
+        val w = liveW.toDouble()
+        val h = liveH.toDouble()
+        tracks = Array(pins.size) { i ->
+            val p = pins[i]
+            val pl = placements.getOrNull(i)
+            val at = pointOf(i)
+            when {
+                decor == null || w <= 0 || h <= 0 -> null
+                // On screen by its x and y: the view under it.
+                pl is PinPlacement.OnScreen && pl.step == 4 && at != null ->
+                    ViewPoint.at(decor, at.first - appOffsetX, at.second - appOffsetY)?.let { Track(pl.x, pl.y, it) }
+                // Off screen by its x and y: the scrolling views at the middle of the screen bring it back.
+                (pl is PinPlacement.Above && pl.step == 4) || (pl is PinPlacement.Below && pl.step == 4) -> {
+                    val sh = shiftOf[p.id]
+                    ViewPoint.scrollersAt(decor, decor.width / 2f, decor.height / 2f)
+                        ?.let { Track(p.x + (sh?.first ?: 0.0), p.y + (sh?.second ?: 0.0), it) }
+                }
+                else -> null
+            }
+        }
+    }
+
+    /**
+     * Pin [i]'s place by its anchor in the live view tree. The tree is walked once per frame; when a walk takes longer
+     * than [LIVE_WALK_MICROS], the anchored pins keep their places for a frame or more in between.
+     */
+    private fun placeLive(i: Int, p: PinItem, lookup: dev.pintiv.feedback.core.AnchorLookup?): PinPlacement =
+        if (p.anchor != null && lookup == null) placements.getOrNull(i) ?: place(p, null) else place(p, lookup)
+
+    /** Frames left before the next walk of the live view tree, when walks are slow. */
+    private var anchoredLive: Int? = null
+
+    /** The app's frames followed in this scroll (a catch-up runs only when none came after a skipped walk). */
+    private var liveFrames = 0L
+    private var catchUp: Runnable? = null
+
+    /** After a frame that skipped its walk: a moment later, with no frame since, a walk places the pins where they are. */
+    private fun scheduleCatchUp(activity: android.app.Activity?, decor: View?) {
+        catchUp?.let { root.removeCallbacks(it) }
+        val seen = liveFrames + 1
+        val activityRef = java.lang.ref.WeakReference(activity)
+        val decorRef = java.lang.ref.WeakReference(decor)
+        val r = Runnable {
+            safely("pins catch up") {
+                if (!active || !live || liveFrames != seen) return@safely
+                anchoredLive = 0
+                liveFrame(activityRef.get(), decorRef.get())
+            }
+        }
+        catchUp = r
+        root.postDelayed(r, CATCH_UP_MILLIS)
+    }
+
+    /** The app has been live since the last frozen screen. */
+    private var live = false
+
+    /** The pins' shifts before this scroll: put back when the screen can't be frozen again. */
+    private var shiftBefore: Map<String, Pair<Double, Double>> = emptyMap()
+
+    /**
+     * A frame of the app while it scrolls: every pin is placed again from the live view tree (its anchor), or by the
+     * view under it; the edge markers count again. Returns a signature of the placements (it changes as they move).
+     */
+    fun liveFrame(activity: android.app.Activity?, decor: View?): Long {
+        if (!active || pins.isEmpty()) return 0
+        val wait = anchoredLive ?: 0
+        val lookup = if (activity != null && pins.any { it.anchor != null } && wait <= 0) {
+            // The sheet's windows are looked up only when pin mode is on a sheet (not on every frame of a screen's).
+            val onSheet = root.anchorSnapshot()?.isSheet == true
+            val l = dev.pintiv.feedback.core.AnchorCapture.snapshot(activity, sheets = onSheet)?.lookup()
+            // A slow walk (a very large view tree) runs every few frames instead of every one.
+            anchoredLive = (dev.pintiv.feedback.core.AnchorCapture.lastSnapshotMicros / LIVE_WALK_MICROS).toInt().coerceIn(0, 3)
+            l
+        } else {
+            anchoredLive = wait - 1
+            // If the app draws no frame after this one (the finger stopped), the anchored pins catch up anyway.
+            scheduleCatchUp(activity, decor)
+            null
+        }
+        liveFrames++
+        liveW = decor?.width ?: liveW
+        liveH = decor?.height ?: liveH
+        val w = liveW.toDouble()
+        val h = liveH.toDouble()
+        placements = pins.mapIndexed { i, p ->
+            val t = tracks.getOrNull(i)
+            when {
+                t == null || w <= 0 || h <= 0 -> placeLive(i, p, lookup)
+                t.view.update() -> {
+                    t.moved = true
+                    followed(t.x + t.view.dx / w, t.y + t.view.dy / h)
+                }
+                // Nothing left to follow it by: where it was.
+                else -> placements.getOrNull(i) ?: place(p, lookup)
+            }
+        }
+        counted()
+        reposition()
+        // The pin the stepper scrolls to came on screen: its scroll ends after this stroke (it's centered next).
+        val goal = goingTo
+        if (goal != null) {
+            val i = pins.indexOfFirst { it.id == goal }
+            val at = if (i >= 0) pointOf(i) else null
+            val (top, bottom) = root.scrollBand()
+            if (at != null && at.second in top..bottom) root.stopOwnScroll()
+        }
+        var sig = 17L
+        for (pl in placements) {
+            sig = sig * 31 + when (pl) {
+                is PinPlacement.OnScreen -> (pl.x * 10_000).toLong() * 7 + (pl.y * 10_000).toLong()
+                is PinPlacement.Above -> 1
+                is PinPlacement.Below -> 2
+            }
+        }
+        return sig
+    }
+
+    /** The screen froze again: the pins followed keep where they went, and all are placed for the new screenshot. */
+    fun endLive(ok: Boolean = true) {
+        if (!active) return
+        live = false
+        if (!ok) {
+            // The last screenshot shows again: the pins go back where they were on it.
+            shiftOf.clear()
+            shiftOf.putAll(shiftBefore)
+        } else {
+            val w = liveW.toDouble()
+            val h = liveH.toDouble()
+            for ((i, t) in tracks.withIndex()) {
+                val p = pins.getOrNull(i) ?: continue
+                if (t == null || !t.moved || w <= 0 || h <= 0) continue
+                // From its own x and y to where it is now.
+                shiftOf[p.id] = (t.x + t.view.dx / w - p.x) to (t.y + t.view.dy / h - p.y)
+            }
+        }
+        tracks = emptyArray()
+        anchoredLive = null
+        catchUp?.let { root.removeCallbacks(it) }
+        catchUp = null
+        resolvePlacements()
+        reposition()
     }
 
     /** Debug API and tests: the pins counted in each edge marker. */
@@ -334,12 +724,14 @@ internal class PinsLayer(
         }
     }
 
-    /** A tap on an edge marker opens the first pin it counts (in number order), its thread at the marker. */
+    /** A tap on an edge marker brings the nearest pin that way to the middle of the screen, and opens it. */
     private fun openEdge(above: Boolean) {
-        val i = placements.indexOfFirst { if (above) it is PinPlacement.Above else it is PinPlacement.Below }
+        // Not while the app scrolls: once the screen froze again, the marker counts what's there.
+        if (root.isScrolling) return
+        val i = PinScrollRules.nearest(order, slots, above)
         if (i < 0) return
         Haptics.tick(if (above) edgeAbove else edgeBelow)
-        openThread(i)
+        goTo(i, counted = true)
     }
 
     /** Where an open thread points: the pin, or the edge marker that holds it. */
@@ -389,10 +781,93 @@ internal class PinsLayer(
 
     private fun step(forward: Boolean) {
         if (pins.isEmpty()) return
-        val next = PinStepper.next(selected, pins.size, forward)
+        // While the person scrolls the app, the stepper waits; during its own scroll, a tap goes on to the next pin.
+        val retarget = root.isScrolling
+        if (retarget && goingTo == null) return
+        // In screen order, top to bottom.
+        val at = PinStepper.next(stepperPlace(), pins.size, forward)
+        val next = order.getOrNull(at) ?: return
         emit(PintivEvent.PINS_STEPPED, PintivEventProperties.NONE)
         Haptics.tick(if (forward) stepper.next else stepper.previous)
-        openThread(next, counted = false)
+        if (retarget) {
+            // The scroll under way stops after its stroke, then goes to this pin instead.
+            selected = next
+            showStepper()
+            goNext = pins[next].id
+            root.stopOwnScroll()
+            return
+        }
+        goTo(next, counted = false)
+    }
+
+    /** A stepper tap during its own scroll: the pin (by ID) it goes to once that scroll settled. */
+    private var goNext: String? = null
+
+    /**
+     * Brings pin [index] near the middle of the screen (as near as the content lets it), scrolling the app smoothly
+     * (at once with Remove animations), then opens its thread. A pin off screen comes nearer each time, a few times at
+     * most; one that can't come (another screen's part, a view that went) opens at its edge marker.
+     */
+    /** The pin the stepper (or a marker) is scrolling to, by ID, while it scrolls. */
+    private var goingTo: String? = null
+
+    /** Which way the last scroll toward an off-screen pin went (-1 up, 1 down), and how far (it halves on a turn). */
+    private var farWay = 0
+    private var farScale = 1f
+
+    private fun goTo(index: Int, counted: Boolean, attempt: Int = 0, lastDistance: Float? = null) {
+        if (!active) return
+        goingTo = null
+        val pin = pins.getOrNull(index) ?: return
+        if (attempt == 0) {
+            farWay = 0
+            farScale = 1f
+        }
+        closeThread()
+        selected = index
+        showStepper()
+        reposition()
+        val (top, bottom) = root.scrollBand()
+        val at = pointOf(index)
+        val far = (bottom - top) * PinScrollRules.STROKE_SHARE * FAR_STROKES
+        val distance: Float? = when {
+            attempt >= MAX_GO_ATTEMPTS -> null
+            at != null -> when {
+                PinScrollRules.isCentered(at.second, top, bottom) -> null
+                // The content went as far as it goes: the last scroll brought it no nearer.
+                lastDistance != null && Math.abs(PinScrollRules.toMiddle(at.second, top, bottom)) >= Math.abs(lastDistance) - root.dpF(8f) -> null
+                else -> PinScrollRules.toMiddle(at.second, top, bottom)
+            }
+            placements.getOrNull(index) is PinPlacement.Above -> farToward(1, far)
+            placements.getOrNull(index) is PinPlacement.Below -> farToward(-1, far)
+            else -> null
+        }
+        // Off screen, each scroll's distance is the same: only the pin coming on screen ends it (or the attempts).
+        val progress = if (at != null) distance else null
+        val moving = distance != null && root.scrollAppBy(at?.first ?: root.width / 2f, distance) {
+            if (!active) return@scrollAppBy
+            // A stepper tap meanwhile: on to its pin, from the start.
+            val again = goNext
+            goNext = null
+            if (again != null) {
+                val j = pins.indexOfFirst { it.id == again }
+                if (j >= 0) {
+                    goTo(j, counted = false)
+                    return@scrollAppBy
+                }
+            }
+            // The pins may have changed meanwhile: the same pin, by its ID.
+            val i = pins.indexOfFirst { it.id == pin.id }
+            if (i >= 0) goTo(i, counted, attempt + 1, progress) else selected = -1
+        }
+        if (moving) goingTo = pin.id else openThread(index, counted)
+    }
+
+    /** The distance toward an off-screen pin [way] (content down: 1, up: -1): it halves each time the way turns. */
+    private fun farToward(way: Int, far: Float): Float {
+        if (farWay != 0 && farWay != way) farScale = (farScale / 2f).coerceAtLeast(0.15f)
+        farWay = way
+        return way * far * farScale
     }
 
     private fun openThread(index: Int, counted: Boolean = true) {
@@ -400,7 +875,7 @@ internal class PinsLayer(
         onThreadOpening?.invoke()
         closeThread()
         selected = index
-        stepper.set(index, pins.size)
+        showStepper()
         // pinOpened counts a pin opened from pin mode, not a step; threadOpened counts every thread shown (as the web
         // and iOS count it).
         if (counted) emit(PintivEvent.PIN_OPENED, PintivEventProperties.NONE)
@@ -441,6 +916,8 @@ internal class PinsLayer(
             // A reaction always hears back (its chip waits for it): refused, put back, when a sent pin never lands.
             react = { key, emoji, on, from, done -> withId(pin, sent, { done(null) }) { p -> react(p, key, emoji, on, from, done, self) } },
             openPicker = { key -> openPicker(pin, key) },
+            // The upvote box always hears back too (it waits for it): refused, put back, when a sent pin never lands.
+            upvote = { on, done -> withId(pin, sent, { done(null) }) { p -> upvote(p, on, done) } },
             image = { url, done ->
                 val local = InstantPins.localImageIndex(url)
                 if (local != null) {
@@ -450,6 +927,8 @@ internal class PinsLayer(
                 }
             },
             more = { anchor, replyId -> openMenu(pin, anchor, replyId) },
+            // Save in the comment's editor: on the server's ID (a sent pin's once it lands; refused when it never does).
+            save = { text -> withId(pin, sent, { mine()?.editRefused(PinsFailure.FAILED) }) { p -> saveEdit(p, text, self) } },
         ))
         self = card
         thread = card
@@ -572,12 +1051,17 @@ internal class PinsLayer(
         val card = thread ?: return
         thread = null
         openSent = null
+        // The pin keeps the feedback's reactions as the thread left them, so it opens with them next time.
+        if (card.isLoaded) {
+            val given = card.given(MessageReactions.FEEDBACK)
+            pins = pins.map { if (it.id == card.pinId) it.copy(reactions = given) else it }
+        }
         card.hideKeyboard()
         root.removeView(card)
         root.setTapHintSuppressed(filtersSheet != null)
         if (selected >= 0) {
             selected = -1
-            stepper.set(-1, pins.size)
+            showStepper()
             reposition()
         }
     }
@@ -598,9 +1082,10 @@ internal class PinsLayer(
     /**
      * A reaction on the pin's feedback ([key] [MessageReactions.FEEDBACK]) or one of its replies, added ([on]) or taken
      * back: the card shows it at once, [done] gets the message's reactions the server answered (null: refused, put back).
-     * The routes stay as they were: 👍 on the feedback is the upvote (`.../upvote`, counted as `pinUpvoted` alone, never
-     * as a reaction); the five on the feedback go by their old keys; any other emoji, and every reply's, by the emoji
-     * itself. Counted only once the server took it: the five's keys, any other emoji itself, with `target` and `from`.
+     * 👍 is an ordinary reaction on the feedback too, never the upvote (the card's upvote box,
+     * [upvote]): it goes by the emoji itself, as any other emoji and every reply's do; the other four of the five on the
+     * feedback go by their old keys. Counted only once the server took it, as `reactionAdded` / `reactionRemoved`: the
+     * five's keys (👍 `thumbs_up`), any other emoji itself, with `target` and `from`.
      */
     private fun react(
         pin: PinItem, key: String, emoji: String, on: Boolean, from: String?, done: (List<ReviewReactionUi>?) -> Unit,
@@ -610,32 +1095,17 @@ internal class PinsLayer(
         val card = owner ?: return done(null)
         val replyId = key.takeIf { it != MessageReactions.FEEDBACK }
         val target = if (replyId == null) PinsUiEvent.REACTION_TARGET_FEEDBACK else ReviewReactions.target(card.replyAuthor(replyId) ?: ThreadAuthor.TESTER)
-        val five = if (replyId == null) ReviewReactions.keyOf(emoji) else null
+        // 👍 by the emoji route: its answer lists every emoji on the feedback (the key route's, the five only).
+        val five = MessageReactions.keyRoute(key, emoji)
         fun failed(f: PinsFailure) {
             done(null)
             when (f) {
                 PinsFailure.NOT_FOUND -> removePin(pin.id)
                 PinsFailure.FEATURE_OFF -> featureOff()
-                PinsFailure.FAILED -> Unit
+                PinsFailure.FAILED, PinsFailure.EDIT_CLOSED -> Unit
             }
-        }
-        fun upvotes(upvotes: Int, upvoted: Boolean) {
-            pins = pins.map { if (it.id == pin.id) it.copy(upvotes = upvotes, upvoted = upvoted) else it }
         }
         when {
-            five == ReactionRules.UPVOTE -> setup.client.upvote(pin.id, on) { answer ->
-                safely("pin upvote answer") {
-                    if (!active) return@safely done(null)
-                    when (answer) {
-                        is PinsAnswer.Ok -> {
-                            emit(if (on) PintivEvent.PIN_UPVOTED else PintivEvent.PIN_UNUPVOTED, PintivEventProperties.NONE)
-                            upvotes(answer.value.upvotes, answer.value.upvoted)
-                            done(MessageReactions.withUpvotes(card.given(key), answer.value.upvotes, answer.value.upvoted))
-                        }
-                        is PinsAnswer.Failed -> failed(answer.failure)
-                    }
-                }
-            }
             five != null -> setup.client.react(pin.id, five, on) { answer ->
                 safely("thread reaction answer") {
                     if (!active) return@safely done(null)
@@ -644,10 +1114,10 @@ internal class PinsLayer(
                             val (event, properties) = PinsUiEvent.mapped(PinsUiEvent.Reacted(five, on, target, from))
                             emit(event, properties)
                             val v = answer.value
-                            upvotes(v.upvotes, v.upvoted)
-                            // The five's route answers with the five only: the other emoji stay as they were.
+                            // A reaction never changes the upvotes: its answer's copy of them (perhaps older than an
+                            // upvote answered since) is left alone. The five's route answers with the five only: the other emoji stay as they were.
                             val answered = v.emoji.ifEmpty { ReactionRules.emojiOf(v.reactions) }
-                            done(MessageReactions.withUpvotes(MessageReactions.mergedFive(card.given(key), answered), v.upvotes, v.upvoted))
+                            done(MessageReactions.mergedFive(card.given(key), answered))
                         }
                         is PinsAnswer.Failed -> failed(answer.failure)
                     }
@@ -660,15 +1130,39 @@ internal class PinsLayer(
                         is PinsAnswer.Ok -> {
                             val (event, properties) = PinsUiEvent.mapped(PinsUiEvent.Reacted(ReviewReactions.eventEmoji(emoji), on, target, from))
                             emit(event, properties)
-                            val v = answer.value
-                            if (replyId == null) {
-                                upvotes(v.upvotes, v.upvoted)
-                                done(MessageReactions.withUpvotes(v.emoji, v.upvotes, v.upvoted))
-                            } else {
-                                done(v.emoji)
-                            }
+                            done(answer.value.emoji)
                         }
                         is PinsAnswer.Failed -> failed(answer.failure)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The feedback's upvote box, on ([on]) or taken back: the only route that upvotes
+     * (`.../upvote`), counted as `pinUpvoted` / `pinUnupvoted` once the server took it, never as a reaction. [done] gets
+     * the upvotes now (null: refused, put back).
+     */
+    private fun upvote(pin: PinItem, on: Boolean, done: (UpvoteState?) -> Unit) {
+        setup.client.upvote(pin.id, on) { answer ->
+            safely("pin upvote answer") {
+                if (!active) return@safely done(null)
+                when (answer) {
+                    is PinsAnswer.Ok -> {
+                        // The box hears first: it never stays waiting, whatever comes after.
+                        done(answer.value)
+                        pins = pins.map { if (it.id == pin.id) it.copy(upvotes = answer.value.upvotes, upvoted = answer.value.upvoted) else it }
+                        val (event, properties) = PinsUiEvent.mapped(if (on) PinsUiEvent.Upvoted() else PinsUiEvent.Unupvoted())
+                        emit(event, properties)
+                    }
+                    is PinsAnswer.Failed -> {
+                        done(null)
+                        when (answer.failure) {
+                            PinsFailure.NOT_FOUND -> removePin(pin.id)
+                            PinsFailure.FEATURE_OFF -> featureOff()
+                            PinsFailure.FAILED, PinsFailure.EDIT_CLOSED -> Unit
+                        }
                     }
                 }
             }
@@ -708,7 +1202,7 @@ internal class PinsLayer(
                     is PinsAnswer.Failed -> when (answer.failure) {
                         PinsFailure.NOT_FOUND -> removePin(pin.id)
                         PinsFailure.FEATURE_OFF -> featureOff()
-                        PinsFailure.FAILED -> if (thread === card) done(null)
+                        PinsFailure.FAILED, PinsFailure.EDIT_CLOSED -> if (thread === card) done(null)
                     }
                 }
             }
@@ -731,16 +1225,22 @@ internal class PinsLayer(
     /** The comment sent in this pin mode archived last (from its marker's thread), while its Undo can bring it back. */
     private var archivedSent: SentComment? = null
 
-    /** The ⋮ on [pin]'s feedback (reply ID null) or on one of your replies: the menu under it. */
+    /**
+     * The ⋮ on [pin]'s feedback (reply ID null) or on one of your replies: the menu under it. On the feedback, Edit
+     * while it can still be edited, and Archive only while the project's My feedback is on (its Archived list is the
+     * only way to bring it back).
+     */
     private fun openMenu(pin: PinItem, anchor: View, replyId: String?) {
         if (!active || menu != null || deleteDialog != null || ownBusy) return
-        val items = OwnActions.items(mine = true, reply = replyId != null)
         val card = thread ?: return
+        if (card.isEditing) return
+        val items = OwnActions.items(mine = true, reply = replyId != null, editable = replyId == null && card.canEdit, archive = myFeedbackOn())
         card.showActionFailed(null)
         replyId?.let { card.showReplyDeleteFailed(it, false) }
         val m = OwnMenuView(context, sheetTheme, items, onPick = { item ->
             closeMenu()
             when (item) {
+                OwnActions.Item.EDIT -> card.takeIf { thread === it }?.startEdit()
                 OwnActions.Item.ARCHIVE -> archive(pin)
                 OwnActions.Item.DELETE -> askDelete(pin, replyId)
             }
@@ -750,6 +1250,36 @@ internal class PinsLayer(
         hideBehind()
         root.addView(m, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         m.post { safely("thread own menu place") { if (menu === m) { m.placeUnder(anchor, root.dp(8)); m.focusFirst() } } }
+    }
+
+    /** Whether the project's My feedback is on for this person (Archive's only way back); off when it can't be read. */
+    private fun myFeedbackOn(): Boolean = try {
+        OwnActions.archiveAllowed(FeaturesEnvironment.setup())
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * Save in [card]'s editor: `PATCH` the comment. Done, the comment shows the server's text and `commentEdited` is
+     * counted (never the text); refused because the team has replied since, the text stays with that line and Edit
+     * leaves the menu; any other failure keeps the text and says "Couldn't save. Try again.".
+     */
+    private fun saveEdit(pin: PinItem, text: String, card: PinThreadCard?) {
+        setup.client.editFeedback(pin.id, text) { answer ->
+            safely("pin edit answer") {
+                // Counted once the server took it, even when pin mode closed meanwhile.
+                if (answer is PinsAnswer.Ok) emit(PintivEvent.COMMENT_EDITED, PintivEventProperties.NONE)
+                if (!active || card == null || thread !== card) return@safely
+                when (answer) {
+                    is PinsAnswer.Ok -> {
+                        val preview = OwnActions.preview(answer.value)
+                        pins = pins.map { if (it.id == pin.id) it.copy(preview = preview) else it }
+                        card.editSaved(answer.value)
+                    }
+                    is PinsAnswer.Failed -> card.editRefused(answer.failure)
+                }
+            }
+        }
     }
 
     private fun closeMenu() {
@@ -1047,10 +1577,10 @@ internal class PinsLayer(
                         if (replyId == null) {
                             card.showActionFailed(archive = false)
                         } else {
-                            card.showReplyDeleteFailed(replyId, true)
+                            card.showReplyDeleteFailed(replyId, true, OwnActions.replyDeleteFailureLine(answer.failure))
                             // Closed for good (the team acted since: 409 edit_closed; or it's gone): its ⋮ goes, so the
                             // line isn't an invitation to retry what will be refused again.
-                            if (answer.failure == PinsFailure.NOT_FOUND) card.closeReply(replyId)
+                            if (OwnActions.replyDeleteClosed(answer.failure)) card.closeReply(replyId)
                         }
                     }
                 }
@@ -1070,6 +1600,13 @@ internal class PinsLayer(
             closeMenu()
             return true
         }
+        // The comment's editor: back is Cancel.
+        if (thread?.cancelEdit() == true) return true
+        // Filters open (also over a comment being written): back closes it as a tap outside does, nothing applied.
+        if (filtersSheet != null) {
+            closeFilters(apply = false)
+            return true
+        }
         return false
     }
 
@@ -1081,13 +1618,19 @@ internal class PinsLayer(
         closeThread()
         // A Sample feedback card (a screen with no pins) closes too: the sheet takes the screen.
         root.samplesLayer?.closeCard()
+        PinsUiEvent.mapped(PinsUiEvent.FiltersOpened).let { (event, properties) -> emit(event, properties) }
         val sheet = PinFiltersSheet(context, sheetTheme, filters, versionsSeen, setup.statuses, object : PinFiltersSheet.Listener {
             override fun onChanged(draft: PinFilters, done: (Int?) -> Unit) = count(draft, done)
             override fun onApply(draft: PinFilters) = closeFilters(apply = true, draft = draft)
             override fun onDismiss() = closeFilters(apply = false)
         })
         filtersSheet = sheet
-        sheet.setInsets(root.safeInsets)
+        // Over a comment being written: the keyboard goes down; the pin, the sheet and the text stay under Filters, and
+        // the keyboard comes back with Filters closed if it was up.
+        keyboardBeforeFilters = root.isCommentKeyboardUp()
+        root.hideKeyboard()
+        // Filters has no text field: it never keeps room for a keyboard (one going down as it opens included).
+        sheet.setInsets(FilterSheetInsets.of(root.safeInsets, root.stableBottomInset()))
         // Over everything in pin mode: the pins, the stepper and the hint stay under its scrim.
         sheet.translationZ = sheet.dpF(24f)
         stepper.visibility = View.GONE
@@ -1099,6 +1642,12 @@ internal class PinsLayer(
     }
 
     private var countRequest = 0
+
+    /** Whether the comment's keyboard was up when Filters opened (it comes back when Filters closes). */
+    private var keyboardBeforeFilters = false
+
+    /** Filters is open over a comment whose keyboard was up (a rebuild keeps the keyboard for it). */
+    val keyboardWaitsForFilters: Boolean get() = filtersSheet != null && keyboardBeforeFilters
 
     /** "Show N pins": the count for the sheet's choices (the server filters scope and time; the rest here). */
     private fun count(draft: PinFilters, done: (Int?) -> Unit) {
@@ -1134,6 +1683,9 @@ internal class PinsLayer(
         filtersSheet = null
         sheet.hideKeyboard()
         root.removeView(sheet)
+        // The comment being written gets its keyboard back, as it was before Filters opened.
+        if (keyboardBeforeFilters) root.restoreCommentKeyboard()
+        keyboardBeforeFilters = false
         stepper.visibility = if (visible && pins.isNotEmpty()) View.VISIBLE else View.GONE
         root.setTapHintSuppressed(thread != null)
         // The edge markers come back.
@@ -1149,6 +1701,7 @@ internal class PinsLayer(
         val cached = lastDraftPage
         if (cached != null && cached.first == draft) {
             request++
+            shownFor = draft
             versionsSeen = cached.second.versions
             showPinsQuietly(cached.second.pins)
         } else {
@@ -1161,6 +1714,9 @@ internal class PinsLayer(
     val pinCount: Int get() = pins.size
     val isThreadOpen: Boolean get() = thread != null
     val isFiltersOpen: Boolean get() = filtersSheet != null
+
+    /** The room Filters keeps under its content (px), or -1 when it's closed. */
+    val filtersBottomRoom: Int get() = filtersSheet?.bottomRoom ?: -1
     val isReplyFailed: Boolean get() = thread?.isReplyFailed == true
     val isMenuOpen: Boolean get() = menu != null
     val isDeleteAsking: Boolean get() = deleteDialog != null
@@ -1173,6 +1729,10 @@ internal class PinsLayer(
 
     /** The open thread's comment as shown, or null. */
     val threadCommentText: String? get() = thread?.commentText
+    val threadIsEditing: Boolean get() = thread?.isEditing == true
+    val threadEditText: String? get() = thread?.takeIf { it.isEditing }?.editText
+    val threadEditFailureText: String? get() = thread?.editFailureText
+    fun typeEdit(text: String): Boolean = thread?.typeEdit(text) ?: false
 
     /** Whether the open thread is a comment sent in this pin mode (its marker's). */
     val isSentThreadOpen: Boolean get() = thread != null && openSent != null
@@ -1197,8 +1757,12 @@ internal class PinsLayer(
             }
             name.startsWith("filters") -> filtersSheet?.control(name.removePrefix("filters"))
             name.startsWith("thread") -> thread?.control(name.removePrefix("thread"))
+            name == "menuEdit" -> menu?.row(OwnActions.Item.EDIT)
             name == "menuArchive" -> menu?.row(OwnActions.Item.ARCHIVE)
             name == "menuDelete" -> menu?.row(OwnActions.Item.DELETE)
+            name == "editField" -> thread?.control("EditField")
+            name == "editSave" -> thread?.control("EditSave")
+            name == "editCancel" -> thread?.control("EditCancel")
             name == "deleteCancel" -> deleteDialog?.cancel
             name == "deleteConfirm" -> deleteDialog?.delete
             name == "snackbarUndo" -> snackbar?.undo
@@ -1227,6 +1791,21 @@ internal class PinsLayer(
 
     companion object {
         const val MAX_PINS: Int = 50
+
+        /** The first (outermost) adapter position in an anchor's path (`…/row[12]/…`). */
+        private val ROW_INDEX = Regex("\\[([0-9]+)]")
+
+        /** A pin off screen is scrolled toward this many strokes at a time (it stops once the pin shows). */
+        const val FAR_STROKES: Float = 8f
+
+        /** How long after a frame that skipped its walk the pins catch up when no other frame came (ms). */
+        const val CATCH_UP_MILLIS: Long = 48
+
+        /** The longest a walk of the live view tree may take before it runs every other frame or less (µs). */
+        const val LIVE_WALK_MICROS: Long = 4_000
+
+        /** The most scrolls toward one pin before its thread opens wherever it is. */
+        const val MAX_GO_ATTEMPTS: Int = 8
         const val COUNT_DEBOUNCE_MILLIS: Long = 300
     }
 }
@@ -1250,7 +1829,15 @@ internal class PinMarkerView(
         textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f, resources.displayMetrics).coerceAtMost(dpF(15f))
     }
     var onOpenAction: (() -> Unit)? = null
-    private val mark = MarkAvatarDrawable.you(context, theme, 24f)
+    /** Your pin's disc: the pin color. */
+    private val mineFill = SheetTheme.pinColor(theme)
+    /** The pin visibility rule for your disc's own color (its "Y" and ring are the edge of the color they're drawn on). */
+    private val mineLook = PinMarkerLook(mineFill)
+    // The pin visibility rule's colors, worked out once (the theme doesn't change while the view lives).
+    private val look = PinMarkerLook(theme.primary)
+    private val plainText = if (look.dark) theme.primary else BrandingEnvironment.onWhite(theme.primary)
+    /** The 1 dp line in the edge color just outside your open pin's selection ring. */
+    private val selectedEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dpF(1f); color = look.edge }
 
     var isSelectedPin: Boolean = false
         set(value) {
@@ -1259,6 +1846,16 @@ internal class PinMarkerView(
                 invalidate()
             }
         }
+
+    /** A soft disc around the pin, 40 dp across in the pin color at 14%: feedback just upvoted instead of a comment. */
+    var halo: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = withAlpha(theme.primary, 0.14f) }
 
     init {
         isClickable = true
@@ -1287,21 +1884,36 @@ internal class PinMarkerView(
         safely("pin marker draw") {
             val c = width / 2f
             val cy = height / 2f
+            if (halo) canvas.drawCircle(c, cy, dpF(20f), haloPaint)
+            // The pin visibility rule: what would be white on the pin is its edge color (dark ink on a light pin color).
             if (isSelectedPin) {
                 fill.color = theme.primary
-                text.color = theme.onPrimary
+                text.color = look.edge
+                ring.color = look.edge
             } else {
-                fill.color = Color.WHITE
-                // A Branding accent as the number on white: made readable (4.5:1); pintiv's blue as it is.
-                text.color = BrandingEnvironment.onWhite(theme.primary)
+                // White with the pin color's ring; on a light pin color, the rule turned around: an ink disc, so the
+                // ring and the number (the color itself) stand out on it.
+                fill.color = look.plainFill
+                text.color = plainText
+                ring.color = theme.primary
             }
-            ring.color = theme.primary
             if (pin.mine) {
-                // Yours: pintiv's mark, white on brand blue (the design's rule); selected, a brand ring around it.
-                val r = radius.toInt()
-                mark.setBounds((c - r).toInt(), (cy - r).toInt(), (c + r).toInt(), (cy + r).toInt())
-                mark.draw(canvas)
-                if (isSelectedPin) canvas.drawCircle(c, cy, radius + ring.strokeWidth, ring)
+                // Yours: "Y" in the edge color on a disc of the pin color, ringed in the edge color (as on iPhone and
+                // the approved frames); selected, a ring in the pin color around that, with a line in the edge color
+                // outside it so it shows on any screen.
+                fill.color = mineFill
+                canvas.drawCircle(c, cy, radius, fill)
+                ring.color = mineLook.edge
+                canvas.drawCircle(c, cy, radius - ring.strokeWidth / 2f, ring)
+                text.color = mineLook.edge
+                canvas.drawText(YOUR_PIN_MARK, c, cy - (text.descent() + text.ascent()) / 2f, text)
+                if (isSelectedPin) {
+                    ring.color = mineFill
+                    canvas.drawCircle(c, cy, radius + ring.strokeWidth, ring)
+                    selectedEdge.color = mineLook.edge
+                    canvas.drawCircle(c, cy, radius + ring.strokeWidth * 1.5f + selectedEdge.strokeWidth / 2f, selectedEdge)
+                    selectedEdge.color = look.edge
+                }
                 return@safely
             }
             canvas.drawCircle(c, cy, radius, fill)
@@ -1314,6 +1926,11 @@ internal class PinMarkerView(
     override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) = safely("pin marker a11y") {
         super.onInitializeAccessibilityNodeInfo(info)
         info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, context.getString(R.string.pintiv_pin_open_action)))
+    }
+
+    companion object {
+        /** What your own pins show instead of their number. */
+        const val YOUR_PIN_MARK = "Y"
     }
 }
 
@@ -1433,7 +2050,7 @@ private fun View.accessibilityPaneTitleCompat(title: String) {
 internal val OverlayRootView.safeInsets: SafeInsets get() = currentSafe
 
 /**
- * An edge marker: a pintiv-blue pill, "↑ n above" or "↓ n below", for pins whose target is off
+ * An edge marker: a pill in the pin color with an edge ring, "↑ n above" or "↓ n below", for pins whose target is off
  * screen. A tap opens the nearest one's thread at the marker. TalkBack reads it as a button with its count.
  */
 @SuppressLint("ViewConstructor")
@@ -1441,8 +2058,14 @@ internal class EdgeMarkerView(context: Context, theme: PintivTheme, private val 
     private var count = 0
 
     init {
-        style(Type.LABEL_LARGE, theme.onPrimary)
-        background = rounded(theme.primary, dpF(18f))
+        // The pin visibility rule: its text and a 2 dp ring in the pin's edge color (dark ink on a light pin color).
+        val edge = BrandColors.pinEdge(theme.primary)
+        style(Type.LABEL_LARGE, edge)
+        background = GradientDrawable().apply {
+            cornerRadius = dpF(18f)
+            setColor(theme.primary)
+            setStroke(dp(2), edge)
+        }
         setPadding(dp(14), dp(8), dp(14), dp(8))
         minHeight = dp(36)
         gravity = Gravity.CENTER
@@ -1463,5 +2086,17 @@ internal class EdgeMarkerView(context: Context, theme: PintivTheme, private val 
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = android.widget.Button::class.java.name
         info.addAction(AccessibilityNodeInfo.AccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, context.getString(R.string.pintiv_edge_open)))
+    }
+}
+
+/** The insets the Filters sheet keeps clear of: the window's bars and cutouts, never a keyboard (it has no field). */
+internal object FilterSheetInsets {
+    /**
+     * [safe] without the keyboard: its own inset dropped (API 30+), and before API 30, where the keyboard is part of the
+     * bottom inset, the bottom capped at [stableBottom] (the navigation bar, or the cutout's when taller).
+     */
+    fun of(safe: SafeInsets, stableBottom: Int? = null): SafeInsets {
+        val bottom = if (stableBottom != null && stableBottom >= 0 && safe.bottom > stableBottom) stableBottom else safe.bottom
+        return if (safe.ime == 0 && bottom == safe.bottom) safe else safe.copy(bottom = bottom, ime = 0)
     }
 }

@@ -261,7 +261,7 @@ internal class FixAskDialog(
             isFocusable = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
-        // VF2-1's slot: 48 × 64 dp, 8 dp corners, a hairline border; hidden when there's no thumbnail to show.
+        // The thumbnail slot: 48 × 64 dp, 8 dp corners, a hairline border; hidden when there's no thumbnail to show.
         val slot = FrameLayout(ctx).apply {
             background = rounded(colors.slotFill, ctx.dpF(8f), colors.slotBorder, ctx.dp(1))
             outlineProvider = object : ViewOutlineProvider() {
@@ -317,7 +317,8 @@ internal class FixAskDialog(
         val line = FixAskRules.reportLine(
             millis?.let { ctx.getString(R.string.pintiv_fix_ask_sent_on, MyFeedbackDates.day(it, System.currentTimeMillis())) },
             ask.reportedVersion.value,
-            ask.screenName.value,
+            // A dialog or sheet with no name of its own reads as the sheet on its screen ("a sheet on Home").
+            ask.screenName.value?.let { key -> SheetScreens.label(key) { base -> ctx.getString(R.string.pintiv_draft_offer_sheet, base) } },
         )
         if (line == null) {
             sentOn.visibility = View.GONE
@@ -608,11 +609,11 @@ internal class FixAskColors(
 
 /**
  * The colors of "Is this fixed for you?" (the ask, the reply and the thanks). Light: the sheet's, as before. Dark, when
- * the app kept pintiv's default colors: VF2-1d's values (the dark frames the owner approved), with Branding's dark
+ * the app kept pintiv's default colors: the values of the dark frames the owner approved, with Branding's dark
  * accent when there is one. An app that set its own [PintivTheme] keeps it in both modes.
  */
 internal object FixAskTheme {
-    /** VF2-1d's values: the card, the quote, the text, the secondary text, the outlined button's border. */
+    /** The dark design's values: the card, the quote, the text, the secondary text, the outlined button's border. */
     const val DARK_SURFACE: Int = 0xFF1E1F26.toInt()
     const val DARK_CARD: Int = 0xFF2A2B34.toInt()
     const val DARK_ON_SURFACE: Int = 0xFFF2F3F8.toInt()
@@ -623,10 +624,10 @@ internal object FixAskTheme {
     const val DARK_OUTLINE: Int = 0x47FFFFFF
     const val DARK_SLOT_BORDER: Int = 0x1FFFFFFF
 
-    /** VF2-1's thumbnail border (light). */
+    /** The ask's thumbnail border (light). */
     const val LIGHT_SLOT_BORDER: Int = 0xFFE3E5EE.toInt()
 
-    /** The dark roles: VF2-1d's, and the sheet's dark ones for roles the frame doesn't draw. */
+    /** The dark roles: the approved dark design's, and the sheet's dark ones for roles the frame doesn't draw. */
     val DARK: PintivTheme = PintivTheme(
         primary = PintivTheme.DEFAULT_PRIMARY,
         onPrimary = 0xFFFFFFFF.toInt(),
