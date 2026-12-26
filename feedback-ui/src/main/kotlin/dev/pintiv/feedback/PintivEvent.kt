@@ -24,7 +24,12 @@ public enum class PintivEvent(
     /** The server accepted a submission (a 2xx). */
     SUBMITTED("submitted"),
 
-    /** A submission failed for good (after its automatic retries, or at once on an error a retry can't fix). */
+    /**
+     * A submission failed for good (after its automatic retries, or at once on an error a retry can't fix). Property:
+     * `reason`, `identityToken` when the server refused the identity token (expired or not valid): call
+     * `Pintiv.identify` with a new token. The feedback is then kept on the device (`reportSavedOffline`) when it can
+     * be, and sends once the new token, for the same person, is given.
+     */
     SUBMIT_FAILED("submitFailed"),
 
     /** A submission is being tried again automatically (counted once per retry). */
@@ -438,7 +443,8 @@ public class PintivEventProperties internal constructor(
     /**
      * `savedReportExpired`: why it was deleted unsent (`age`, `limit`, `signOut`, `hostChange`, `refused`, `unreadable`
      * or `userChanged`). `buildReviewCaptureSkipped`: why a screen wasn't saved (`lowData`, `excludedScreen`,
-     * `captureFailed`, `screenChanged`, `limit` or `refused`).
+     * `captureFailed`, `screenChanged`, `limit` or `refused`). `submitFailed`: `identityToken` when the identity token
+     * was refused (expired or not valid); otherwise null.
      */
     public val reason: String? = null,
     /** `commentSent`: the comment's length as a bucket (`1-19`, `20-49`, `50-99`, `100-199`, `200+`), never the text. */

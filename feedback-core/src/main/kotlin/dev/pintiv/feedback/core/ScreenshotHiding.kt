@@ -65,6 +65,18 @@ public interface PintivKeyedMaskSink : PintivViewMaskSource.MaskSink {
 }
 
 /**
+ * A mask sink that also takes masks in the source's view's own pixels (from its top-left corner), for pintiv's Compose
+ * source: the capture places them through the view tree, as it places views, so they follow the view's ancestors'
+ * scroll, transforms and clips, and the window's pan, exactly as views do. A source should prefer [addInView] when
+ * the sink is one.
+ */
+@PintivCaptureInternalApi
+public interface PintivLocalMaskSink : PintivKeyedMaskSink {
+    /** One mask, in the view's own pixels, of the content [key] names. */
+    public fun addInView(key: Long, left: Float, top: Float, right: Float, bottom: Float)
+}
+
+/**
  * Whether these autofill hints name a password, a one-time code, or a payment card's number, security code or expiry
  * date ([SensitiveFields.HINTS], compared without case; at most 16 hints of 64 characters are read). For pintiv's
  * Compose masks, which read a field's content type as hints.
@@ -142,10 +154,25 @@ internal object SensitiveFields {
         var n = 0
         for (h in hints) {
             if (++n > MAX_HINTS) break
-            if (h != null && h.length <= 64 && h.lowercase(java.util.Locale.ROOT) in known) return true
+            if (h != null && h.length <= 64 && normalized(h.lowercase(java.util.Locale.ROOT)) in known) return true
         }
         return false
     }
+
+    /**
+     * A hint as it's compared: AndroidX's per-box one-time-code hints (`smsOTPCode1` to `smsOTPCode8`, one per digit's
+     * box: `HintConstants.generateSmsOtpHintForCharacterPosition`) count as `smsOTPCode`.
+     */
+    internal fun normalized(lowercase: String): String =
+        if (lowercase.startsWith(SMS_OTP) && lowercase.length > SMS_OTP.length && lowercase.length <= SMS_OTP.length + 2 &&
+            lowercase.substring(SMS_OTP.length).all { it in '0'..'9' }
+        ) {
+            SMS_OTP
+        } else {
+            lowercase
+        }
+
+    private const val SMS_OTP = "smsotpcode"
 
     @TargetApi(26)
     private object Api26 {

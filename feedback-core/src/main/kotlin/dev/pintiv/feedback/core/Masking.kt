@@ -9,7 +9,8 @@ import android.view.View
  * Marks a view as private (`true`): pintiv paints a solid box over it, and over everything inside it, in every
  * capture.
  *
- * `false` opts a web view out of the default whole-web-view mask; it unmasks nothing else (password fields
+ * `false` opts a web view out of the default whole-web-view mask, and lets a `SurfaceView`'s content be copied (it
+ * stays black otherwise: Android doesn't say whether a surface is secure); it unmasks nothing else (password fields
  * and views marked `true` stay masked). `null` (the default) leaves the decision to pintiv.
  *
  * From Java: `PintivMasking.setPintivMasked(view, true)`.

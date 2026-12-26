@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import dev.pintiv.feedback.PintivEvent
 import dev.pintiv.feedback.PintivEventProperties
+import dev.pintiv.feedback.net.NetEvent
 import dev.pintiv.feedback.net.OutboxEvent
 import dev.pintiv.feedback.net.PintivInternalApi
 import dev.pintiv.feedback.net.PintivNetwork
@@ -91,6 +92,17 @@ internal object OutboxEvents {
         // deleted on the server: counted as any delete, once the server took it.
         OutboxEvent.WithdrawnUnsent -> listOf(PintivEvent.COMMENT_UNDONE to PintivEventProperties.NONE)
         OutboxEvent.WithdrawnDeleted -> listOf(PintivEvent.COMMENT_DELETED to PintivEventProperties.NONE)
+    }
+}
+
+/** Why a submission failed, as `submitFailed`'s `reason` (fixed values, never the token, its `sub` or the comment). */
+internal object SubmitFailure {
+    /** The identity token was refused (expired or not valid): the app should call `identify` with a new one. */
+    const val IDENTITY_TOKEN: String = "identityToken"
+
+    fun properties(e: NetEvent): PintivEventProperties = when (e) {
+        NetEvent.SUBMIT_FAILED_IDENTITY -> PintivEventProperties(reason = IDENTITY_TOKEN)
+        else -> PintivEventProperties.NONE
     }
 }
 
@@ -341,10 +353,14 @@ internal object OfflineOutbox {
         object SavedLater : Pill()
         class Sent(val count: Int) : Pill()
 
+        /** A comment refused after feedback closed: it couldn't go, and it's kept for the next open. */
+        object Kept : Pill()
+
         override fun toString(): String = when (this) {
             is Sent -> "Sent($count)"
             SavedLater -> "SavedLater"
             Saved -> "Saved"
+            Kept -> "Kept"
         }
     }
 
@@ -369,6 +385,15 @@ internal object OfflineOutbox {
     /** Feedback is opening. */
     fun feedbackOpened() = start()
 
+    /**
+     * `Pintiv.identify` gave a token: what waits for this person is sent (the network layer lets a report refused for
+     * an expired token go at once). Only once the launch gate has let saved reports be looked for ([start]): an
+     * identify at launch never looks at the folder before the gate does.
+     */
+    fun identityGiven() {
+        if (started) flushIfWaiting()
+    }
+
     /** How many times the folder was listed to send what waits (the debug API: none at launch). */
     @Volatile
     var folderLooks: Int = 0
@@ -385,6 +410,15 @@ internal object OfflineOutbox {
             OutboxEvent.Changed -> bump()
             OutboxEvent.WithdrawnUnsent, OutboxEvent.WithdrawnDeleted -> Unit
         }
+    }
+
+    /**
+     * A comment sent just before feedback closed was refused, and it's kept for the next open: the Kept pill over the
+     * app, so the person doesn't leave believing it went. As the Sent pill: only with the app in front, and not while
+     * the app holds pintiv's own prompts (`Pintiv.holdsPrompts`).
+     */
+    fun reportKeptAfterClose() {
+        if (isAppInFront() && !isHeld()) safely("kept pill") { showPill(Pill.Kept) }
     }
 
     /** A send was saved and its sheet closed: the Saved pill ([later]: saved while online, the server busy). */

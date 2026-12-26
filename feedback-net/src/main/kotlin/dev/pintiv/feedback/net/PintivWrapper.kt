@@ -6,7 +6,7 @@ package dev.pintiv.feedback.net
  * (`Pintiv.identifyWrapper`, a wrapper-only API); null in a native app, whose requests stay exactly as they were.
  *
  * With a wrapper, every request names it first in the `User-Agent`, then this SDK (`pintiv-kmp/0.1.0
- * pintiv-android/0.6.0`), and the install report's requests (the config, the events and the stuck-signal batches) say the same in
+ * pintiv-android/0.6.1`), and the install report's requests (the config, the events and the stuck-signal batches) say the same in
  * headers: `X-Pintiv-Platform` the wrapper's key, `X-Pintiv-Sdk-Version` its version, `X-Pintiv-Native-Sdk-Version`
  * this SDK's and `X-Pintiv-Os` `android`. A submission's `meta.platform` stays `android` (the OS it ran on) and its
  * `meta.sdkVersion` is the wrapper's version, as the spec's `SubmissionMeta` says.
@@ -18,7 +18,7 @@ public class PintivWrapper private constructor(
     /** The wrapper's own version (`0.1.0`). */
     public val version: String,
 ) {
-    /** `pintiv-kmp/0.1.0 pintiv-android/0.6.0`. */
+    /** `pintiv-kmp/0.1.0 pintiv-android/0.6.1`. */
     public fun userAgent(nativeVersion: String = ApiClient.SDK_VERSION): String =
         "${PRODUCTS[platform] ?: "pintiv"}/$version $NATIVE_PRODUCT/$nativeVersion"
 

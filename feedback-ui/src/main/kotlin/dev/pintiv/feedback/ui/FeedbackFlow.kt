@@ -80,6 +80,38 @@ internal object FeedbackFlow {
     }
 
     /**
+     * The app turned pintiv off (`isEnabled` false, a consent withdrawn): an open flow closes at once and nothing of it
+     * is sent. A comment being written is kept on the device, as × keeps it (offered back once pintiv is on again).
+     * Comments already sent but still held for Undo or queued are kept in the saved reports for the person who wrote
+     * them ([ticket]: the network's, taken now), which aren't sent while pintiv is off. Main thread.
+     */
+    fun onConsentWithdrawn(ticket: Int) {
+        keepHeldForSender(ticket)
+        dropHeld()
+        val s = session ?: return
+        val d = s.draft
+        val done = s.stage == Stage.SUCCESS || s.send?.state == SendState.SENT || s.send?.state == SendState.SAVED || s.personChanged
+        if (d != null && d.comment.isNotBlank() && !done) {
+            val upvoting = s.upvoteInstead?.takeIf { it.upvotingId != null }
+            if (upvoting != null) {
+                // The band's Upvote was on its way (refused now, pintiv being off): as × does, the comment is kept unless
+                // the upvote took its place, and only while nothing dropped kept drafts meanwhile.
+                val generation = drafts.generation
+                upvoting.onAnsweredAfterClose = { upvoted ->
+                    if (!upvoted && drafts.generation == generation && !drafts.holdsDraft && d.scope == scope) drafts.keep(d)
+                }
+            } else {
+                safely("keep draft") { drafts.keep(d) }
+            }
+        }
+        try {
+            s.dialog?.dismiss()
+        } catch (_: Throwable) {
+        }
+        close(s, immediate = true)
+    }
+
+    /**
      * The fail-safe's shutdown (an error of pintiv's own): an open flow closes at once (a comment held behind the Sent
      * toast still uploads, as at any close). Main thread.
      */
@@ -1668,14 +1700,16 @@ internal object FeedbackFlow {
         } else {
             // Never for the next person: sent before another one was identified (or nobody any more), it isn't kept.
             if (sent.personGeneration == drafts.personGeneration) drafts.keep(d)
-            s?.let {
-                if (!it.closed && session === it) {
-                    showNote(it, R.string.pintiv_toast_kept)
-                    // Kept for the next open, not sent: its pin and its thread go from this screen.
-                    it.sent.remove(sent)
-                    root(it)?.pinsLayer?.closeSentThread(sent)
-                    root(it)?.refreshSentMarkers()
-                }
+            if (s != null && !s.closed && session === s) {
+                showNote(s, R.string.pintiv_toast_kept)
+                // Kept for the next open, not sent: its pin and its thread go from this screen.
+                s.sent.remove(sent)
+                root(s)?.pinsLayer?.closeSentThread(sent)
+                root(s)?.refreshSentMarkers()
+            } else if (sent.personGeneration == drafts.personGeneration) {
+                // Kept, and feedback already closed (Done sends the last comment just before closing): the same words in a
+                // pill over the app, so the person doesn't leave believing it went.
+                OfflineOutbox.reportKeptAfterClose()
             }
         }
         sent.draft = null

@@ -1065,6 +1065,17 @@ internal class Outbox(
     fun isFlushing(id: String): Boolean = synchronized(lock) { flushingId == id }
 
     /**
+     * Whether the report [id] was saved for an identified person (a token with a `sub`), so it only ever goes with a
+     * token of that same person. False when it's anonymous, its token had no `sub`, or it's gone. Never throws.
+     */
+    fun isForPerson(id: String): Boolean = try {
+        val who = synchronized(lock) { store.item(id)?.who }
+        who != null && who != ANON && who != UNKNOWN
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
      * Sends this project's saved reports, oldest first, one at a time, each with its own key, while [user] (read again
      * before each) is the one who made it. Stops on no network, `429` (that report backs off), the project off or an
      * unreadable file; goes past a 5xx, 408 or 401 (that report backs off). The back-off is kept in the report's file,
@@ -1078,13 +1089,18 @@ internal class Outbox(
         disabled: () -> Boolean = { false },
         /** True once this flush's events are the user's or project's before (a reset or switch came after it began). */
         stale: () -> Boolean = { false },
+        /**
+         * The app gave a new identity token since the last flush: the reports of the person identified now go at once,
+         * even while they back off (one refused for an expired token waits for exactly this).
+         */
+        tokenRenewed: Boolean = false,
     ): Int {
         if (!flushing.compareAndSet(false, true)) return -1
         stopRequested = false
         var sent = 0
         flushStale.set(stale)
         try {
-            sent = flushLocked(user, deliverer, disabled)
+            sent = flushLocked(user, deliverer, disabled, tokenRenewed)
         } catch (t: Throwable) {
             NetLog.d("outbox: flush failed (${t.javaClass.simpleName})")
         } finally {
@@ -1096,7 +1112,7 @@ internal class Outbox(
         return sent
     }
 
-    private fun flushLocked(userNow: () -> OutboxUser?, deliverer: OutboxDeliverer, disabled: () -> Boolean): Int {
+    private fun flushLocked(userNow: () -> OutboxUser?, deliverer: OutboxDeliverer, disabled: () -> Boolean, tokenRenewed: Boolean): Int {
         val started = epoch.get()
         val first = userNow()
         expireOld(first)
@@ -1130,7 +1146,9 @@ internal class Outbox(
                     withdrawnGone = store.remove(id)
                     return@synchronized null
                 }
-                if (isWaiting(it)) return@synchronized null
+                // A new token for the person who made it: their report goes now (an anonymous one keeps its wait). Only
+                // that same person's token is ever sent with it ([maySend]).
+                if (isWaiting(it) && !(tokenRenewed && it.who != ANON)) return@synchronized null
                 if (!maySend(it, user, k)) return@synchronized null
                 flushingId = id
                 it

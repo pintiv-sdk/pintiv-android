@@ -759,6 +759,9 @@ internal object Tour {
         cancelCheck()
     }
 
+    /** The app turned pintiv off (`isEnabled` false): the tip on show goes now, and none is checked for meanwhile. */
+    fun turnedOff(): Unit = guard("tour off") { hideWhereToFind() }
+
     /** Feedback closed: a due tip may show again later. */
     fun feedbackDidClose(): Unit = guard("tour close") {
         checksThisActivation = 0

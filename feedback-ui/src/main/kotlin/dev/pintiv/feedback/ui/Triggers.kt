@@ -82,7 +82,49 @@ internal object Triggers {
 
     private val callbacks = HashMap<Activity, Any>()
 
+    /** The activities started now (weakly): the callback is registered on them once the prompt is known to be on. */
+    private val started = java.util.WeakHashMap<Activity, Unit>()
+
+    /**
+     * Whether Android's screenshot detection may be registered: pintiv on and allowed, and the screenshot prompt on in
+     * the config in memory, or, until this launch's config, in the last one (kept on the device). Never on a guess:
+     * registering makes Android tell the user the app detected their screenshot.
+     */
+    fun screenCapturePromptOn(): Boolean {
+        val h = host ?: return false
+        if (!h.allowed()) return false
+        return if (FeaturesEnvironment.hasConfig()) {
+            FeaturesEnvironment.isOn(Feature.SCREENSHOT_PROMPT)
+        } else {
+            ScreenshotPromptRules.registerWithoutConfig(LastSettings.kept?.screenshotPrompt)
+        }
+    }
+
+    /** An activity started: the screenshot callback is registered on it when the prompt is known to be on. */
     fun onActivityStarted(activity: Activity) {
+        started[activity] = Unit
+        if (screenCapturePromptOn()) register(activity)
+    }
+
+    /** The config, the kept settings or pintiv's switches changed: the callbacks follow, on every started activity. */
+    fun refreshScreenCaptureCallbacks() {
+        if (screenCapturePromptOn()) {
+            for (a in started.keys.toList()) if (!a.isFinishing && !a.isDestroyed) register(a)
+        } else {
+            for (a in callbacks.keys.toList()) unregister(a)
+        }
+    }
+
+    private fun unregister(activity: Activity) {
+        val cb = callbacks.remove(activity) ?: return
+        if (Build.VERSION.SDK_INT < 34) return
+        try {
+            activity.unregisterScreenCaptureCallback(cb as Activity.ScreenCaptureCallback)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun register(activity: Activity) {
         if (Build.VERSION.SDK_INT < 34 || host == null) return
         if (callbacks.containsKey(activity)) return
         try {
@@ -99,12 +141,9 @@ internal object Triggers {
     }
 
     fun onActivityStopped(activity: Activity) {
-        val cb = callbacks.remove(activity) ?: return
-        if (Build.VERSION.SDK_INT < 34) return
-        try {
-            activity.unregisterScreenCaptureCallback(cb as Activity.ScreenCaptureCallback)
-        } catch (_: Throwable) {
-        }
+        started.remove(activity)
+        if (!callbacks.containsKey(activity)) return
+        unregister(activity)
         if (banner?.activity?.get() === activity) removeBanner(dismissed = true)
     }
 
@@ -120,6 +159,8 @@ internal object Triggers {
      */
     fun onScreenCaptured(activity: Activity) {
         val h = host ?: return
+        // No longer allowed (turned off since it was registered): unregistered, so Android stops saying it detects.
+        if (!screenCapturePromptOn()) return refreshScreenCaptureCallbacks()
         if (banner != null || PromptHold.held || !canTrigger(activity)) return
         // Weakly: the answer may wait for a config fetch while the activity goes.
         val ref = WeakReference(activity)
@@ -351,6 +392,8 @@ internal object Triggers {
         appContext = activity.applicationContext
         loadShakeMemory()
         refreshShake()
+        // The project turned off meanwhile (a `403`), or pintiv's own error: Android's screenshot detection goes.
+        refreshScreenCaptureCallbacks()
     }
 
     // An earlier launch's config said shake is off for this install: no listener before this launch's config.
@@ -439,7 +482,7 @@ internal object Triggers {
         val configOn = hasConfig && FeaturesEnvironment.isOn(Feature.SHAKE)
         if (hasConfig && FeaturesEnvironment.override == null) rememberShake(!configOn)
         val on = activity != null && h != null && h.allowed() &&
-            (if (hasConfig) configOn else ShakeRules.listenWithoutConfig(shakeOffRemembered))
+            (if (hasConfig) configOn else ShakeRules.listenWithoutConfig(shakeOffRemembered, LastSettings.kept?.shake))
         if (on && activity != null) startShake(activity) else stopShake()
     }
 
@@ -497,6 +540,9 @@ internal object Triggers {
         shakeOffRemembered = null
         shakeMemoryLoading = false
         loadShakeMemory()
+        // The old project's "on" never registers Android's screenshot detection for the new one.
+        refreshScreenCaptureCallbacks()
+        refreshShake()
     }
 }
 
@@ -515,9 +561,18 @@ internal object ShakeOpenCount {
     }
 }
 
-/** Whether to listen for a shake before this launch's config: only once an earlier one is known not to say off. */
+/**
+ * Whether to listen for a shake before this launch's config: only when the last config is known to have said on
+ * ([keptOn], kept on the device), and an earlier launch's memory doesn't say off. Unknown is off: the accelerometer
+ * never runs for a feature the project may not have turned on.
+ */
 internal object ShakeRules {
-    fun listenWithoutConfig(rememberedOff: Boolean?): Boolean = rememberedOff == false
+    fun listenWithoutConfig(rememberedOff: Boolean?, keptOn: Boolean?): Boolean = keptOn == true && rememberedOff != true
+}
+
+/** Whether to register Android's screenshot detection before this launch's config: only when the last said on. */
+internal object ScreenshotPromptRules {
+    fun registerWithoutConfig(keptOn: Boolean?): Boolean = keptOn == true
 }
 
 /**

@@ -474,15 +474,16 @@ internal class ReviewThreadCard(
     /** A reaction given: "👀 1" (13 sp), 24 dp tall with 11 dp corners; yours outlined in the accent on its container. */
     private fun chip(key: String, r: ReviewReactionUi): View = TextView(context).apply {
         val count = r.count.coerceAtLeast(0)
-        reviewText(13f, if (r.mine) reviewAccentText(theme) else theme.onSurface, medium = true)
+        val look = ReactionChipLook(theme, r.mine)
+        reviewText(13f, look.count, medium = true)
         text = context.getString(R.string.pintiv_reaction_chip, r.emoji, count)
         gravity = Gravity.CENTER
         setPadding(dp(8), 0, dp(8), 0)
         minHeight = dp(24)
         val shape = if (r.mine) {
-            rounded(theme.primaryContainer, dpF(11f), theme.primary, Math.round(dpF(1.5f)))
+            rounded(look.fill, dpF(11f), look.edge, Math.round(dpF(1.5f)))
         } else {
-            rounded(theme.surfaceContainer, dpF(11f))
+            rounded(look.fill, dpF(11f))
         }
         background = ripple(shape, rounded(Color.BLACK, dpF(11f)), SheetTheme.ripple(theme))
         val toggles = model.canReact

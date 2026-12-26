@@ -285,4 +285,18 @@ internal object NetLog {
         } catch (_: Throwable) {
         }
     }
+
+    /** A warning about how the app uses pintiv (debug builds only, as [d]). */
+    fun w(message: String) {
+        if (!debuggable) return
+        try {
+            warnings?.invoke(message)
+            Log.w("pintiv", message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Tests: receives each warning [w] logs. */
+    @Volatile
+    var warnings: ((String) -> Unit)? = null
 }

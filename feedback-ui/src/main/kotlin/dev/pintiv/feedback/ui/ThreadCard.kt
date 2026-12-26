@@ -1327,15 +1327,12 @@ internal class PinThreadCard(
     private fun chip(key: String, r: ReviewReactionUi): TextView = TextView(context).apply {
         val count = r.count.coerceAtLeast(0)
         text = context.getString(R.string.pintiv_reaction_chip, r.emoji, count)
-        style(Type.LABEL_LARGE, if (r.mine) theme.primary else theme.onSurface)
+        val look = ReactionChipLook(theme, r.mine)
+        style(Type.LABEL_LARGE, look.count)
         gravity = Gravity.CENTER
         minHeight = dp(48)
         val inset = dp(8)
-        val shape = if (r.mine) {
-            rounded(theme.primaryContainer, dpF(16f), theme.primary, dp(2))
-        } else {
-            rounded(theme.surfaceContainer, dpF(16f), theme.outlineVariant, dp(1))
-        }
+        val shape = rounded(look.fill, dpF(16f), look.edge, if (r.mine) dp(2) else dp(1))
         background = ripple(InsetDrawable(shape, 0, inset, 0, inset), InsetDrawable(rounded(Color.BLACK, dpF(16f)), 0, inset, 0, inset), SheetTheme.ripple(theme))
         // After the background (an inset drawable's padding would replace it).
         setPadding(dp(12), 0, dp(12), 0)

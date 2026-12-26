@@ -30,13 +30,13 @@ Then add pintiv to your app module:
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation("com.pintiv:pintiv:0.6.0")
+    implementation("com.pintiv:pintiv:0.6.1")
     // Jetpack Compose apps, also:
-    implementation("com.pintiv:pintiv-compose:0.6.0")
+    implementation("com.pintiv:pintiv-compose:0.6.1")
 }
 ```
 
-Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.6.0'`.
+Or in Groovy (`app/build.gradle`): `implementation 'com.pintiv:pintiv:0.6.1'`.
 
 Your app's `minSdk` must be 24 or more.
 
@@ -135,6 +135,11 @@ The third parameter, `apiHost`, picks the server. It's an enum, so no other serv
 | `PRODUCTION` (the default) | `https://api.pintiv.com` | The builds people install from Google Play |
 | `STAGING` | `https://staging.api.pintiv.com` | Internal builds (testers, internal tracks) |
 
+> **A release build on `STAGING` is not a tester build by itself.** Only a debuggable app, or
+> `build = PintivBuild.TESTING`, makes one (App Review's screen capture, features set to testers). A store
+> release left on `STAGING` by mistake counts as a Google Play build. Mark the release builds you give
+> testers with `build = PintivBuild.TESTING`.
+
 Each server has its own projects and keys: pass the key of a project on the server you pick. One way
 to pick per build type is a `BuildConfig` field:
 
@@ -179,7 +184,7 @@ feedback show as "Play testing" in the Inbox (counted under tester builds), mark
 
 | `PintivBuild` | Debuggable app | Release build on `STAGING` | Release build on `PRODUCTION` |
 | --- | --- | --- | --- |
-| `AUTOMATIC` (the default) | Debug | Play testing | Google Play |
+| `AUTOMATIC` (the default) | Debug | Google Play | Google Play |
 | `TESTING` | Debug | Play testing | Play testing |
 
 Set it from a build type or flavor, for example a `beta` flavor you upload to Play's internal or
@@ -363,13 +368,21 @@ or Compose test tags with `pintiv-compose`, for the best results.
 
 ```kotlin
 Pintiv.isFloatingButtonEnabled = true   // pintiv's draggable button on every screen; off by default
-Pintiv.isEnabled = false                // feedback() does nothing and the button hides; true by default
+Pintiv.isEnabled = false                // pintiv stops: nothing more is sent, open feedback closes; true by default
 Pintiv.holdsPrompts = true              // pintiv shows nothing on its own (see "Choose when pintiv may ask")
 Pintiv.setTheme(PintivTheme(primary = 0xFF006A60.toInt())) // pintiv's colors, from the next open
 ```
 
 From Java: `Pintiv.setFloatingButtonEnabled(true)` and `Pintiv.setEnabled(false)`. The floating
 button hides on excluded screens, while feedback is open and when the project turns feedback off.
+
+`isEnabled = false` is the way to withdraw consent, and it takes effect at once: from that moment the
+SDK makes no request at all (no comment, reply, reaction, upvote, edit, similar-feedback text, error
+report or usage count; the network layer refuses each one before it's made). Feedback that is open
+closes, and so do a tip, the screenshot prompt and the chooser. A comment being written is kept on the
+device (offered back as "Continue your comment?" once pintiv is on again), and comments already sent
+but still held for Undo are saved on the device for their sender. Nothing saved is sent while it's
+false. `feedback()` and `open()` do nothing until it's true again.
 The feedback UI uses its own colors and never reads your app's theme; every `PintivTheme` color has
 a default.
 
@@ -407,9 +420,9 @@ Each project turns these on in pintiv's dashboard (App settings › Feedback too
 feedback prompt and shake are in Buttons & triggers), for everyone, for testers
 only, or not at all, with no app update. New projects start with drawing, My feedback and the
 screenshot feedback prompt on, and similar feedback, pins and shake off. Testers are a debug build of the
-app, a build configured with `PintivApiHost.STAGING` or `PintivBuild.TESTING`, or a user whose identity token says
+app, a build configured with `PintivBuild.TESTING`, or a user whose identity token says
 `"tester": true`. Until the settings are read, a feature is off; the screenshot feedback prompt and shake
-read them when they fire.
+listen only once settings read on this device (in this launch, or kept from the last one) have them on.
 
 | Setting | What it turns on |
 | --- | --- |
@@ -418,7 +431,7 @@ read them when they fire.
 | Pins | Everyone's pins in pin mode, their threads, upvotes, reactions, replies and filters. |
 | My feedback | "My feedback" in the chooser: the person's own feedback, its status, the team's replies (a badge for new ones) and "Fixed in" a version. |
 | Screenshot feedback prompt | Android 14 and later: after a system screenshot, a banner offers to send feedback for 6 seconds, with pintiv's own masked capture. The screenshot file is never read. |
-| Shake | Shaking the device opens feedback, while an activity is resumed (no permission needed). Before this launch has read the settings, pintiv listens unless an earlier launch's settings said off. |
+| Shake | Shaking the device opens feedback, while an activity is resumed (no permission needed). Before this launch has read the settings, pintiv listens only when the settings kept from an earlier launch said on (never on a device that hasn't read them). |
 
 The project's settings can also turn off the intro tour and "Powered by pintiv" (a line under the
 chooser, the comment field and My feedback).
@@ -456,7 +469,9 @@ Masked without any code:
 - password, one-time code and card fields: any view whose autofill hints (Android 8 and later) name
   a password, a one-time code, or a card's number, security code or expiry date
   (`View.AUTOFILL_HINT_PASSWORD`, `AUTOFILL_HINT_CREDIT_CARD_NUMBER`, AndroidX's
-  `HintConstants.AUTOFILL_HINT_SMS_OTP` and the like);
+  `HintConstants.AUTOFILL_HINT_SMS_OTP` and the like, and AndroidX's per-box hints for a code with one box per
+  digit, `smsOTPCode1` to `smsOTPCode8`). Android 7 has no autofill hints: there, mark a card or
+  one-time-code field with `pintivMasked = true` (a password field is always covered, by its input type);
 - every `WebView`, whole;
 - Compose password fields (`TextField` with `PasswordVisualTransformation`, `SecureTextField`, or a
   field with a password, one-time code or card content type), with `pintiv-compose`. Without it,
@@ -495,9 +510,24 @@ Card(modifier = Modifier.fillMaxWidth().pintivMask()) {
 ```
 
 `pintivMask(masked = false)` adds no mask, for a mask that is conditional; it unmasks nothing.
-A password field whose "show password" toggle reveals the text stays masked only if it declares a
-password content type; otherwise mark it with `pintivMask()`. `SurfaceView` and `TextureView`
-content (video, maps, GL) is copied separately: mark it private if it can show the user's data.
+`pintivMask()` works in any order with other modifiers, `clearAndSetSemantics` included, and covers
+what the element and its children draw outside its bounds (with `clearAndSetSemantics` on the same
+element, only its own bounds). A password field whose "show password" toggle reveals the text stays
+masked only if it declares a password content type; otherwise mark it with `pintivMask()`. A content
+type pintiv can't read is masked. `clearAndSetSemantics` on a password, one-time-code or card field
+removes what pintiv detects it by: add `pintivMask()` to it.
+
+A child that draws outside a masked view (a parent that doesn't clip its children, as a peeking
+carousel does) gets a box of its own. `SurfaceView` content (video, maps, camera, GL) stays black:
+Android doesn't let an app see whether a surface is secure (`SurfaceView.setSecure`), so pintiv never
+copies one on its own; opt one in with `surfaceView.pintivMasked = false` if it never shows the
+user's data. `TextureView` content is copied: mark it private if it can show the user's data.
+
+While the screen moves (a list still scrolling, the keyboard still sliding the screen up), pintiv
+waits; if it doesn't settle in time there is no screenshot, never one with a mask in a guessed place.
+Private content a View animation moves is covered over the whole area it can draw in. A view a
+Transition fades out after its removal isn't seen (Android draws it from an overlay apps can't read). A pop-up window that can't be drawn (on Android 8, a dialog
+showing an image only the GPU can draw) is covered whole, and the rest of the screen is kept.
 
 ### Screenshot privacy
 
@@ -545,10 +575,18 @@ override fun onCreate(savedInstanceState: Bundle?) {
 }
 ```
 
-Names match activity class names or names given with `Pintiv.setScreen`. Each call to
+Names match activity class names or names given with `Pintiv.setScreen`. A name belongs to the
+activity it was given for (from `onCreate`, the one about to resume), and stays that activity's: when
+another activity comes in front and goes (a payment screen, an ad, pintiv's own photo picker), the
+screen is named, and excluded, again as before. pintiv's own activities never take a name. Each call to
 `excludeScreens` replaces the previous list; the project's settings on the server can exclude more
 screens, and both lists apply. In a single-activity app, call `setScreen` when the destination
 changes. The screen name is sent with the feedback as its screen ID.
+
+The project's settings from the server (its off switch, the screens it excludes and its Screenshot
+privacy) are kept on the device from the last time they were read, and apply from the app's first
+moment, before this launch's settings arrive. On a device that has never read them (the first launch,
+offline), only your app's own `excludeScreens` list applies: exclude sensitive screens in code too.
 
 ## Identify the user, and reset
 
@@ -561,11 +599,24 @@ Pintiv.identify(token)
 The token is a JWT signed with one of the project's identity secrets, living an hour at most. Make it
 on your backend, never in the app. The SDK keeps it in memory only; `null` forgets it.
 
+**Renew the token before it expires.** pintiv doesn't read the token's expiry: call `identify` again
+with a new token before the old one runs out (for example when you refresh your own session, or when the
+app comes back to the foreground). A new token for the same person (the same `sub`) closes nothing: an
+open "Is this fixed for you?" sheet keeps its typed reply. Feedback sent with an expired token isn't
+lost: the server's `401` sends `submitFailed` with `reason: identityToken`, the feedback is kept on the
+device for the person who wrote it, and it sends as soon as `identify` gives a new token for that same
+person (never with anyone else's).
+
+**`sub` is text.** The token's `sub` must be a JSON string of 1 to 255 characters: write a numeric user
+ID as text (`"sub": "12345"`, `sub: String(user.id)` in Node). pintiv's server refuses a token whose
+`sub` is a number, empty or missing, so its feedback can't be sent as that person; a debug build logs a
+warning from `identify` when the token has no text `sub`.
+
 **Getting the identity secret.** In pintiv, open App settings › Privacy › User identification
 and choose Generate identity secret (owners and admins). pintiv makes the secret (`pis_…`) and shows it
 once: copy it to your server (for example as `PINTIV_IDENTITY_SECRET`), never into the app.
 A token signed with it must carry `aud` set to your App ID, shown beside the secret (with
-`jsonwebtoken` in Node: `jwt.sign({ sub: user.id, name: user.name, email: user.email },
+`jsonwebtoken` in Node: `jwt.sign({ sub: String(user.id), name: user.name, email: user.email },
 process.env.PINTIV_IDENTITY_SECRET, { algorithm: "HS256", expiresIn: "1h", audience: "<App ID>" })`,
 which sets `iat` and `exp` itself); without it the token is refused. To rotate, choose
 Generate a new secret: tokens signed with either secret work until you remove the old one, so switch
@@ -710,7 +761,7 @@ All the SDK's own requests go over HTTPS to the server picked with `apiHost`, wi
 HTTP cache. Each carries the project key, the installation's random install ID, a `User-Agent` of
 `pintiv-android/<version>` (instead of the platform's, which names the device; inside one of pintiv's
 cross-platform packages, that package's name and version come first) and an `X-Pintiv-Build` header:
-`debug` (a debuggable app), `internal` (`STAGING`, or `PintivBuild.TESTING`) or `store`. Two exceptions: the error reports
+`debug` (a debuggable app), `internal` (`PintivBuild.TESTING`) or `store`. Two exceptions: the error reports
 (below) carry only the project key and a fixed `User-Agent` of `pintiv-android/<version>`, even
 inside a cross-platform package (no install ID, no `X-Pintiv-Build`), and
 the thumbnail of "Is this fixed for you?" (below) carries none of these: only the `User-Agent`.
@@ -721,7 +772,9 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   `isEnabled` is true, at most once a day in the background, once the app has been in the foreground
   for 3 seconds (never at launch itself), to learn whether "Where users may get stuck" is on (see
   below); when the floating button first shows in a launch, and on every return to the foreground once
-  feedback was opened or with the floating button on. While the app is in the foreground, one request
+  feedback was opened or with the floating button on; and on a return to the foreground when the device
+  keeps settings from an earlier launch and none were read yet in this one (so a project turned back on,
+  or a trigger turned on, in the dashboard reaches the app). While the app is in the foreground, one request
   is held open to the server's change signal (`GET /v1/sdk/config/changes`, with the project key and
   install ID and the headers every request carries, never the identity token or the sign-in session),
   cancelled when the app goes to the background. They send the platform (`android`), the SDK version, the app's package name, its version
@@ -800,8 +853,8 @@ the thumbnail of "Is this fixed for you?" (below) carries none of these: only th
   10 answers and 10 MB, deleted after 7 days, after 20 tries the server asked to wait for, and by
   `reset()`) and sent later, only as the person who answered. The ask
   and its thumbnail stay in memory only.
-- **App Review**, only in tester builds (a debuggable build, one on the `STAGING` server, or one
-  configured with `PintivBuild.TESTING`; never any other release build on the production server), only once feedback was asked to open in that
+- **App Review**, only in tester builds (a debuggable build, or one configured with
+  `PintivBuild.TESTING`; never any other release build, on either server), only once feedback was asked to open in that
   launch, and only while the app's App Review setting in pintiv's web app is on: for each screen
   people open, once per build, its key (the `setScreen` name, else the activity's class name and the
   fragment on show; never text read from the screen) and the build (platform, version name, version
@@ -915,9 +968,15 @@ server). Nothing is sent at `configure`, and nothing at all while `isEnabled` is
   `FLAG_SECURE` screen's key, but never sends an image of it.)
 - For Where users may get stuck: screenshots, recordings, text, tap positions and user IDs.
 - The system screenshot the screenshot feedback prompt follows: pintiv learns only that one was taken.
+  On Android 14 and later, while the prompt is listening, Android itself tells the person that your
+  app detected their screenshot ("<your app> detected this screenshot"). pintiv listens only when the
+  project's settings, as the device last read them, have the screenshot prompt on: never on a device
+  that hasn't read them yet, never while `isEnabled` is false, and it stops when the setting is turned
+  off. To never listen, remove the permission (below).
 - Files, photos, contacts, location, the clipboard, the advertising ID or `ANDROID_ID`: the SDK
   uses none of these APIs. The only images it reads are the ones the person picks for a comment in
-  the system Photo Picker. Shake reads the accelerometer, on the device only.
+  the system Photo Picker. Shake reads the accelerometer, on the device only, and only while the
+  project's settings, as the device last read them, have shake on (never before they were read).
 - Anything in `onEvent` beyond the event's kind and its counts. pintiv has no tracking or
   advertising code.
 - Anything to the ideas board: its link opens in a Custom Tab exactly as set in the dashboard.
@@ -1003,7 +1062,9 @@ server). Nothing is sent at `configure`, and nothing at all while `isEnabled` is
   the activity's saved state, so they survive the app being stopped in the background).
 
 The SDK's manifest adds the `INTERNET` permission, `DETECT_SCREEN_CAPTURE` (a normal permission,
-granted at install, for the screenshot feedback prompt) and `ACCESS_NETWORK_STATE` (a normal permission,
+granted at install, for the screenshot feedback prompt: an app that doesn't want Android's "detected
+this screenshot" message at all may remove it with `tools:node="remove"`, and the prompt then never
+shows) and `ACCESS_NETWORK_STATE` (a normal permission,
 granted at install, for the offline note above Send and for saved feedback sending itself when
 the network comes back). It also declares the activity that holds the Photo Picker
 (`dev.pintiv.feedback.ui.PintivImagePickerActivity`: not exported, translucent, never shown). There

@@ -148,9 +148,9 @@ public object PintivNetwork {
             store = KeystoreStore(app, slot),
             device = deviceInfo(app),
             appId = appId(app),
-            // Debug when the app is debuggable (a debug base URL included), internal on staging, else store; the holder
-            // sets it again for configure's testing flag before any request.
-            build = SdkBuild.of(NetLog.debuggable, base),
+            // Debug when the app is debuggable (a debug base URL included), else store; the holder sets it again for
+            // configure's testing flag before any request.
+            build = SdkBuild.of(NetLog.debuggable),
             configBounds = configBounds,
             // The timeout on the main thread's timer: it only takes a lock and posts the waiters.
             configTimer = { delay, task -> AndroidMainThread.postDelayed(delay, task) },
@@ -207,7 +207,8 @@ public object PintivNetwork {
                     if (c == null || c.baseUrl == BaseUrls.OFF) null else DiagnosticsReporter.Target(c.projectKey, c.baseUrl, UrlConnectionTransport)
                 },
                 scheduler = NetExecutor,
-                allowed = { diagnosticsOn },
+                // Not while the app has turned pintiv off (the transport refuses too).
+                allowed = { diagnosticsOn && !HostConsent.isWithdrawn },
             ).also {
                 it.setEnabled(diagnosticsOn)
                 diagnosticsReporter = it
@@ -456,7 +457,7 @@ public object PintivNetwork {
     // --- Feedback experience ---
 
     /**
-     * Whether this caller is a tester, as the server decides it: a debug or internal (staging) build, or an identity
+     * Whether this caller is a tester, as the server decides it: a debug or internal (testing) build, or an identity
      * token ([identify]) whose payload has `tester: true` (read unverified). False before [configure].
      */
     /**
@@ -859,13 +860,28 @@ public object PintivNetwork {
 
     @JvmStatic
     public fun identify(token: String?) {
-        val before = core?.identityToken()
-        core?.identify(token) ?: NetLog.d("identify ignored: call Pintiv.configure first")
+        identifyPerson(token)
+    }
+
+    /**
+     * As [identify], and returns whether the person changed (another `sub`, someone where there was nobody, or the
+     * reverse): false for a renewed token of the same person. True when pintiv isn't configured (nothing to compare).
+     */
+    @JvmStatic
+    public fun identifyPerson(token: String?): Boolean {
+        val c = core
+        if (c == null) {
+            NetLog.d("identify ignored: call Pintiv.configure first")
+            return true
+        }
+        val before = c.identityToken()
+        val changed = c.identify(token)
         // Someone else, or nobody any more: the comment kept on the device for the person before is never offered on.
         try {
-            PintivKeptDraft.identityChanged(before, core?.identityToken())
+            PintivKeptDraft.identityChanged(before, c.identityToken())
         } catch (_: Throwable) {
         }
+        return changed
     }
 
     @JvmStatic
@@ -900,6 +916,17 @@ public object PintivNetwork {
             resetState.changed()
         } catch (_: Throwable) {
         }
+    }
+
+    /**
+     * The person now, kept for [keepForSender] (the app turning pintiv off keeps the comments held for Undo for whoever
+     * wrote them, whoever is identified after). -1 with no network core.
+     */
+    @JvmStatic
+    public fun senderSnapshot(): Int = try {
+        core?.senderSnapshot() ?: -1
+    } catch (_: Throwable) {
+        -1
     }
 
     /** Taken before `reset()` runs: whom [keepForSender] keeps a comment for. -1 with no network core. */
@@ -1342,7 +1369,7 @@ public object PintivNetwork {
     // --- App Review (tester builds save each screen once per build) ---
 
     /**
-     * The build App Review saves under: a tester build (debuggable, or on pintiv's staging server) whose version and
+     * The build App Review saves under: a tester build (debuggable, or configured as a testing build) whose version and
      * build number were read at the first config fetch and fit the spec. Null otherwise (a Google Play install with the
      * production server included), before [configure] and before the first config fetch.
      */

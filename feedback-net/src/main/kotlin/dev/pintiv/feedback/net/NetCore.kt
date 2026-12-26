@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class NetCore(
     val projectKey: String,
     val baseUrl: String,
-    private val transport: HttpTransport,
+    transport: HttpTransport,
     private val scheduler: Scheduler,
     private val main: MainThread,
     private val clock: Clock,
@@ -49,6 +49,12 @@ internal class NetCore(
     /** App Review's requests: their own serial lane (the app: [ReviewExecutor]), never the config's and sends' threads. */
     private val reviewScheduler: Scheduler = scheduler,
 ) {
+    /**
+     * Every request this core makes goes through here: while the app has turned pintiv off (`isEnabled` false), each is
+     * refused before it's made ([HostConsent]), as a request with no connection (a report stays saved on the device).
+     */
+    private val transport: HttpTransport = ConsentGatedTransport(transport)
+
     val api = ApiClient(baseUrl, build)
 
     /**
@@ -121,7 +127,17 @@ internal class NetCore(
     @Volatile
     private var context: Map<String, String> = emptyMap()
 
-    fun identify(token: String?) {
+    /**
+     * A new token since the last flush: the next flush sends the reports of the person identified now at once, even
+     * while they back off (one the server refused for an expired token waits for this).
+     */
+    private val tokenRenewed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Sets the identity token. Returns whether the person changed: another `sub`, or someone where there was nobody (or
+     * the reverse). A renewed token for the same person returns false.
+     */
+    fun identify(token: String?): Boolean {
         if (token != null) resetState?.changed()
         val before = identityToken
         identityToken = token?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_IDENTITY_TOKEN && isHeaderToken(it) }
@@ -131,6 +147,15 @@ internal class NetCore(
         if (before != null && (now == null || !samePerson(before, now))) forgetAppUpdates()
         // A new person: the next open asks for the config with their token, even within the minimum gap.
         if (now != null && (before == null || !samePerson(before, now))) configBounds.skipGapOnce()
+        if (now != null && now != before) tokenRenewed.set(true)
+        // The server reads `sub` as text only: a number, an empty one or none gets every request with this token refused.
+        if (now != null && IdentityClaims.subject(now) == null) {
+            NetLog.w(
+                "identify: the token has no text `sub` (missing, empty or a number): pintiv's server refuses it, and " +
+                    "feedback can't be kept for this person. Make `sub` a JSON string (a numeric ID as \"123\").",
+            )
+        }
+        return if (before == null || now == null) before != now else !samePerson(before, now)
     }
 
     /** Whether two identity tokens are the same person: the same `sub`, or (without one) the same token. */
@@ -209,6 +234,8 @@ internal class NetCore(
                 synchronized(senderLock) {
                     store.replaceInstallId(fresh)
                     before.replaced = true
+                    // A person taken by [senderSnapshot] before this reset: their ID isn't the store's any more either.
+                    for (p in snapshots.values) p.replaced = true
                 }
                 // The other hosts' sessions and IDs go too (locally): nothing kept for this user survives a reset.
                 store.forgetOtherHosts()
@@ -249,10 +276,30 @@ internal class NetCore(
     /** The reset epoch now: what [keepForSender] is told, taken before `reset()` runs. */
     fun senderTicket(): Int = resetEpoch.get()
 
+    /** The persons taken by [senderSnapshot], by their ticket (the last few only). */
+    private val snapshots = java.util.concurrent.ConcurrentHashMap<Int, Sender>()
+    private val nextSnapshot = AtomicInteger(SNAPSHOT_TICKETS)
+
+    /**
+     * The person as they are now (install ID, identity token, sign-in, context), kept under a ticket of its own for
+     * [keepForSender]: the app turning pintiv off keeps the comments held for Undo for whoever wrote them, even when
+     * the app identifies someone else right after, before the comments are written to the outbox. Memory only (the
+     * install ID when it's in memory, else read later until a reset replaces it). Any thread; never throws.
+     */
+    fun senderSnapshot(): Int = try {
+        val ticket = nextSnapshot.getAndIncrement()
+        val id = synchronized(installIdLock) { installId }
+        snapshots[ticket] = Sender(id, identityToken, context, if (sessionLoaded) session else null)
+        snapshots.keys.filter { it <= ticket - MAX_SENDERS }.forEach { snapshots.remove(it) }
+        ticket
+    } catch (_: Throwable) {
+        resetEpoch.get()
+    }
+
     /** Worker only: the outbox's user for the person of reset epoch [ticket] (now, when no reset came since), or null. */
     private fun outboxUserOf(ticket: Int): Pair<OutboxUser, Map<String, String>>? {
         if (ticket == resetEpoch.get()) return outboxUser() to context
-        val p = senders[ticket] ?: return null
+        val p = senders[ticket] ?: snapshots[ticket] ?: return null
         // Not in memory at the reset: the store still has it until the reset's replace, which reads it first.
         val id = p.installId ?: synchronized(senderLock) {
             p.installId ?: if (p.replaced) null else store.installId().also { p.installId = it }
@@ -1154,7 +1201,7 @@ internal class NetCore(
     private fun savedOffline(key: String, error: PintivError, save: SaveOffline?): Boolean {
         val o = outbox ?: return false
         val staged = save?.stagedId
-        if (save == null || !isOffline(error)) {
+        if (save == null || !(isOffline(error) || keptForNewToken(error, staged))) {
             staged?.let { o.settle(it, keep = false, startedEpoch = save.epoch) }
             return false
         }
@@ -1185,6 +1232,20 @@ internal class NetCore(
         return saved
     }
 
+    /** Whether the server refused the identity token the send carried (expired or not valid): `401 invalid_identity_token`. */
+    private fun identityRefused(error: PintivError): Boolean = error.httpStatus == 401 && error.code == IDENTITY_REFUSED_CODE
+
+    /**
+     * Worker: whether a send whose identity token was refused is kept for its sender, to go once the app gives a new
+     * token for the same person ([identify] then lets the outbox send it at once). Only one saved for an identified
+     * person ([staged], else the token of now has a `sub`): it can never go as anyone else, nor anonymously.
+     */
+    private fun keptForNewToken(error: PintivError, staged: String?): Boolean {
+        if (!identityRefused(error)) return false
+        val o = outbox ?: return false
+        return if (staged != null) o.isForPerson(staged) else IdentityClaims.subject(identityToken) != null
+    }
+
     /** Whether a failed send counts as "no connection": no answer, `408`, `429` or `5xx` (after the retries). */
     private fun isOffline(error: PintivError): Boolean {
         val status = error.httpStatus ?: return error.kind == PintivError.Kind.NETWORK
@@ -1197,7 +1258,7 @@ internal class NetCore(
         if (error != null && save != null && resetEpoch.get() != save.resetEpoch) {
             // Kept only when it may still arrive (no connection, the server busy) or the reset stopped it (its draft
             // gone); a refusal is final, and its staged copy goes.
-            val keep = isOffline(error) || error.kind == PintivError.Kind.EXPIRED
+            val keep = isOffline(error) || error.kind == PintivError.Kind.EXPIRED || keptForNewToken(error, save.stagedId)
             save.stagedId?.let { id -> outbox?.settle(id, keep = keep, startedEpoch = save.epoch, quiet = true) }
             save.stagedId = null
         }
@@ -1206,6 +1267,9 @@ internal class NetCore(
             // connection; 408, 429 or 5xx: the server was busy) tells the composer which words fit.
             drafts.endSend(key, error, null)
             discardDraft()
+            // Kept because the identity token was refused: the app hears why (submitFailed, reason identityToken), so
+            // it can give a new token.
+            if (identityRefused(error)) emit(NetEvent.SUBMIT_FAILED_IDENTITY, key)
             cb?.let { deliver(it, PintivResult.Failure(PintivError(PintivError.Kind.SAVED_OFFLINE, httpStatus = error.httpStatus))) }
             sendEpochs.remove(key)
             return
@@ -1230,7 +1294,7 @@ internal class NetCore(
             // A send the person deleted on its way that found no connection or a busy server didn't fail: it was
             // withdrawn (never kept, never sent again). Only a refusal still counts as a failed submit.
             val withdrawnQuietly = save != null && isOffline(error) && outbox?.isWithdrawn(key) == true
-            if (!withdrawnQuietly) emit(NetEvent.SUBMIT_FAILED, key)
+            if (!withdrawnQuietly) emit(if (identityRefused(error)) NetEvent.SUBMIT_FAILED_IDENTITY else NetEvent.SUBMIT_FAILED, key)
             cb?.let { deliver(it, PintivResult.Failure(error)) }
         }
         sendEpochs.remove(key)
@@ -1387,7 +1451,10 @@ internal class NetCore(
             }
             // The flush's events are stale once a reset() or another key or host came after it began.
             val epoch = resetEpoch.get()
-            val n = o.flush({ outboxUser() }, outboxDeliverer(epoch), { isRemotelyDisabled }, { retired || resetEpoch.get() != epoch })
+            val renewed = tokenRenewed.getAndSet(false)
+            val n = o.flush({ outboxUser() }, outboxDeliverer(epoch), { isRemotelyDisabled || HostConsent.isWithdrawn }, { retired || resetEpoch.get() != epoch }, renewed)
+            // Another flush was running: the next one still sends at once for the new token.
+            if (n < 0 && renewed) tokenRenewed.set(true)
             cb?.let { deliver(it, PintivResult.Success(n)) }
         }
     }
@@ -1764,7 +1831,7 @@ internal class NetCore(
         ownGates: Set<String> = emptySet(),
         request: (Credentials) -> HttpRequest?,
     ) {
-        if (isRemotelyDisabled) return failLocally(route, cb, PintivError.Kind.DISABLED)
+        if (isRemotelyDisabled || HostConsent.isWithdrawn) return failLocally(route, cb, PintivError.Kind.DISABLED)
         if (sends) resetState?.changed()
         scheduler.execute {
             val result: PintivResult<T> = try {
@@ -1839,7 +1906,7 @@ internal class NetCore(
      * now. True when the server counted it (or had already).
      */
     fun sendFixAskShown(askId: String): Boolean {
-        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled) return false
+        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled || HostConsent.isWithdrawn) return false
         return try {
             val req = api.fixAskShown(credentials(withSession = true, withIdentity = true), askId, fixAskAppVersion()) ?: return false
             val r = transport.execute(req)
@@ -1861,7 +1928,7 @@ internal class NetCore(
      * null. Logs the status only, never the link.
      */
     fun fetchFixAskThumbnail(askId: String, url: String): ByteArray? {
-        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled) return null
+        if (baseUrl == BaseUrls.OFF || retired || isRemotelyDisabled || HostConsent.isWithdrawn) return null
         return try {
             val req = api.fixAskThumbnail(askId, url)
             if (req == null) {
@@ -1890,6 +1957,8 @@ internal class NetCore(
     fun sendFixAnswer(askId: String, answer: FixAnswer, text: String?, jpeg: ByteArray?): FixSendOutcome {
         if (baseUrl == BaseUrls.OFF || retired) return FixSendOutcome.DROP
         if (isRemotelyDisabled) return FixSendOutcome.DROP
+        // The app turned pintiv off: the answer waits on the device (sent only once it's on again).
+        if (HostConsent.isWithdrawn) return FixSendOutcome.OFFLINE
         return try {
             val c = credentials(withSession = true, withIdentity = true)
             val req = api.fixAskAnswer(c, askId, answer, text, jpeg, fixAskAppVersion()) ?: return FixSendOutcome.DROP
@@ -1951,6 +2020,9 @@ internal class NetCore(
 
         /** A withdrawn report that landed: its delete is tried this many times, then left to the next flush. */
         const val WITHDRAWN_DELETE_TRIES: Int = 3
+
+        /** The API's `401` code for an identity token that is expired or not valid. */
+        const val IDENTITY_REFUSED_CODE: String = "invalid_identity_token"
         const val CONFIG_TTL_MILLIS: Long = 10 * 60 * 1000
 
         /**
@@ -1972,6 +2044,9 @@ internal class NetCore(
 
         /** How many resets back the person before is remembered (for a send or a held comment a reset reached). */
         private const val MAX_SENDERS = 8
+
+        /** [senderSnapshot]'s first ticket: far above any reset epoch, so the two never meet. */
+        private const val SNAPSHOT_TICKETS = 1_000_000_000
 
         /** Visible ASCII only: what an HTTP header value may hold without the platform refusing it. */
         fun isHeaderToken(s: String): Boolean = s.all { it.code in 0x21..0x7E }

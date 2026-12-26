@@ -75,8 +75,9 @@ internal object NetworkSender : FeedbackSender {
                 return
             }
             // A screen the project's config excludes (it may have arrived after the capture) goes text-only, decided
-            // here so the network draft (and its key) matches what is sent.
-            val excluded = submission.screenId != null && submission.screenId in PintivNetwork.config?.excludedScreenIds.orEmpty()
+            // here so the network draft (and its key) matches what is sent. Until this launch's config, the list kept
+            // from the last one decides.
+            val excluded = submission.screenId?.let { LastSettings.projectExcludes(it, PintivNetwork.config?.excludedScreenIds) } == true
             val shot = if (excluded) null else submission.screenshotJpeg?.let { jpeg -> screenshot(jpeg, submission) }
             val live = PintivNetwork.draft
             if (live == null || key != draftFor || live.hasScreenshot != (shot != null)) {

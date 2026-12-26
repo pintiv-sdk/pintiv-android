@@ -951,7 +951,8 @@ internal class FixAskCardState(val ask: SdkFixAsk, var report: FixAskReport?) {
     var thumbnailFailed: Boolean = false
     var replying: Boolean = false
     var text: String = ""
-    var attach: Boolean = true
+    // "Attach this screen" starts off: the person never sees the image before it goes, so they tick it themselves.
+    var attach: Boolean = false
 }
 
 /** The main thread's Handler, made on first use; never throws. */

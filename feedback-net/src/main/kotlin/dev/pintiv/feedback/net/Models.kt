@@ -126,6 +126,12 @@ public enum class NetEvent {
     SIGN_IN_STARTED,
     SIGN_IN_COMPLETED,
     SIGN_IN_FAILED,
+
+    /**
+     * A submission's identity token was refused (expired or not valid, `401`). The report is kept on the device when it
+     * can be, and sends once the app gives a new token for the same person. Counted as a failed submit.
+     */
+    SUBMIT_FAILED_IDENTITY,
 }
 
 /** The sign-in methods `GET /v1/sdk/config` may offer. */

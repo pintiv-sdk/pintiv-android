@@ -19,9 +19,12 @@ internal object ScreenshotHidingEnvironment {
     @Volatile
     var override: (() -> String?)? = null
 
-    /** The level now: `standard`, `secure_fields_only` or `none`. */
+    /**
+     * The level now: `standard`, `secure_fields_only` or `none`; until this launch's config is in memory, the last
+     * config's (kept on the device), else `standard`.
+     */
     fun level(): String = try {
-        ScreenshotHidingValue.parse(override?.invoke() ?: PintivNetwork.config?.screenshotHiding)
+        ScreenshotHidingValue.parse(override?.invoke() ?: PintivNetwork.config?.screenshotHiding ?: LastSettings.kept?.hiding)
     } catch (t: Throwable) {
         UiLog.d("screenshot hiding level unreadable: ${t.javaClass.simpleName}")
         ScreenshotHidingValue.STANDARD

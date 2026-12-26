@@ -11,11 +11,17 @@ import android.annotation.TargetApi
 internal class CapturedWindow(
     val root: View,
     val params: WindowManager.LayoutParams,
+    /** The window's own frame on screen: where its surface is, whatever its pan. */
     val screenX: Int,
     val screenY: Int,
     val width: Int,
     val height: Int,
     val isActivityWindow: Boolean,
+    /**
+     * How far Android moved this window's drawn content up inside its surface ([WindowPan]: the keyboard's pan), in
+     * pixels; 0 when it isn't panned, null when it can't be known for certain (no screenshot then).
+     */
+    val pan: WindowPan.Pan? = WindowPan.NONE,
 ) {
     /** Read from the root's current layout params, so a FLAG_SECURE set after the window was found still counts. */
     val isSecure: Boolean
@@ -64,7 +70,9 @@ internal object WindowFinder {
             if (root.pintivExcludedFromCapture) continue
             if (displayId != null && root.display?.displayId != displayId) continue
             root.getLocationOnScreen(loc)
-            candidates.add(CapturedWindow(root, lp, loc[0], loc[1], root.width, root.height, root === decor))
+            // getLocationOnScreen takes the pan away from the root too; the window's frame doesn't move.
+            val pan = WindowPan.of(root)
+            candidates.add(CapturedWindow(root, lp, loc[0], loc[1] + (pan?.low ?: 0), root.width, root.height, root === decor, pan))
         }
         val entries = candidates.mapIndexed { i, w ->
             WindowOrder.Entry(key = i, type = w.params.type, parentToken = w.params.token, ownToken = w.root.windowToken)

@@ -131,6 +131,7 @@ internal class PillWindow private constructor(
             OfflineOutbox.Pill.Saved -> context.getString(R.string.pintiv_saved_offline)
             OfflineOutbox.Pill.SavedLater -> context.getString(R.string.pintiv_saved_later)
             is OfflineOutbox.Pill.Sent -> context.resources.getQuantityString(R.plurals.pintiv_saved_reports_sent, pill.count, pill.count)
+            OfflineOutbox.Pill.Kept -> context.getString(R.string.pintiv_toast_kept)
         }
 
         fun view(context: Context, base: PintivTheme, pill: OfflineOutbox.Pill): View {
@@ -151,6 +152,7 @@ internal class PillWindow private constructor(
                     when (pill) {
                         OfflineOutbox.Pill.Saved -> IconDrawable(context, Icon.CLOUD_OFF, 20f, theme.inverseOnSurface)
                         OfflineOutbox.Pill.SavedLater -> IconDrawable(context, Icon.CHECK, 20f, theme.inverseOnSurface)
+                        OfflineOutbox.Pill.Kept -> IconDrawable(context, Icon.ERROR, 20f, theme.inverseOnSurface)
                         is OfflineOutbox.Pill.Sent -> {
                             // A white check on a green disc.
                             val disc = GradientDrawable().apply {

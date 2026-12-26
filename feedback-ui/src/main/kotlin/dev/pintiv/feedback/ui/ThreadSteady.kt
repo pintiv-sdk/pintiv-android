@@ -76,12 +76,7 @@ internal class UpvoteLook(theme: PintivTheme, upvoted: Boolean) {
     }
 
     /** The box's outline (its width is [outlineDp]). */
-    val outline: Int = when {
-        !upvoted -> theme.outlineVariant
-        dark -> BrandColors.readable(theme.primary or (0xFF shl 24), listOf(surface), 3.0)
-        // Outlined in the accent; a light accent that barely shows on the card, in the dark ink (the same rule).
-        else -> BrandColors.fillEdge(theme.primary, surface) ?: theme.primary
-    }
+    val outline: Int = if (upvoted) accentOutline(theme) else theme.outlineVariant
 
     val outlineDp: Float = 1.5f
 
@@ -92,4 +87,37 @@ internal class UpvoteLook(theme: PintivTheme, upvoted: Boolean) {
     }
 
     val count: Int = if (upvoted) chevron else BrandColors.readable(theme.onSurface, listOf(fill), 4.5)
+
+    companion object {
+        /**
+         * The outline of what's on in the accent (the upvoted box, your own reaction): 3:1 or better against the card.
+         * On a dark card, the accent moved toward white as little as needed; on a light one, the accent, or the dark
+         * ink when a light accent barely shows on the card ([BrandColors.fillEdge]). Always opaque. Pure.
+         */
+        fun accentOutline(theme: PintivTheme): Int {
+            val surface = theme.surface or (0xFF shl 24)
+            return if (BrandColors.luminance(surface) < 0.18) {
+                BrandColors.readable(theme.primary or (0xFF shl 24), listOf(surface), 3.0)
+            } else {
+                BrandColors.fillEdge(theme.primary, surface) ?: (theme.primary or (0xFF shl 24))
+            }
+        }
+    }
+}
+
+/**
+ * A reaction chip's colors under a message, readable in every theme and accent. Yours: the accent's tonal container,
+ * its count in the container's ink (the accent made readable on it: 4.5:1 or better, as iOS's), outlined as the
+ * upvoted box is ([UpvoteLook.accentOutline]: 3:1 or better against the card). Another's: the card's container color
+ * and the text ink, with a thin neutral outline where the chip has one. Pure.
+ */
+internal class ReactionChipLook(theme: PintivTheme, mine: Boolean) {
+    /** Opaque, as the contrast is measured (an app's own translucent color would let the card show through). */
+    val fill: Int = (if (mine) theme.primaryContainer else theme.surfaceContainer) or (0xFF shl 24)
+
+    /** The emoji's count (and the chip's text). */
+    val count: Int = if (mine) BrandColors.readable(theme.onPrimaryContainer or (0xFF shl 24), listOf(fill), 4.5) else theme.onSurface
+
+    /** The chip's outline: the accent's, shown on the card, for yours; the neutral one for another's. */
+    val edge: Int = if (mine) UpvoteLook.accentOutline(theme) else theme.outlineVariant
 }

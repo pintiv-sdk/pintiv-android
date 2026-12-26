@@ -772,7 +772,8 @@ internal object StuckSignals {
         val h = host ?: return null
         val name = h.screenName(activity)
         if (name in h.appExcludedScreens() || name in projectExcluded) return null
-        if (PintivNetwork.config?.excludedScreenIds?.contains(name) == true) return null
+        // The project's list: the config in memory's, else (until this launch's arrives) the one kept from the last.
+        if (LastSettings.projectExcludes(name, PintivNetwork.config?.excludedScreenIds)) return null
         return name.takeIf { StuckSignalRules.isValidScreen(it) }
     }
 

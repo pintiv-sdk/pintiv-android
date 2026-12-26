@@ -44,7 +44,7 @@ internal class CoreHolder {
             val base = BaseUrls.resolve(override, debuggable, host)
             if (base == null) NetLog.d("network off: a debug base URL was set in a release build, or isn't allowed")
             val baseKey = base ?: BaseUrls.OFF
-            val kind = SdkBuild.of(debuggable, baseKey, testing)
+            val kind = SdkBuild.of(debuggable, testing)
             val existing = core
             if (existing != null && existing.matches(projectKey, baseKey)) return existing.also { it.build = kind }
             // Another project or server: nothing of the old one (session, sign-in, draft, config, the usage events

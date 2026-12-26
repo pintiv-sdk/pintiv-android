@@ -96,8 +96,8 @@ internal interface BuildReviewEnv {
  * to the next screen, so the team can click through the build in pintiv's web app. The same rules as the iOS SDK's:
  *
  * - **Only when allowed**: the config says `reviewBuild.capture` (the app's setting, its plan, and a tester build the
- *   server checks again on every request), the build is a tester build (debuggable, or on pintiv's staging server;
- *   never a Google Play install), `isEnabled`, and feedback was asked to open in this launch (nothing at app launch).
+ *   server checks again on every request), the build is a tester build (debuggable, or configured as a testing
+ *   build; never a Google Play install, nor a release on pintiv's staging server), `isEnabled`, and feedback was asked to open in this launch (nothing at app launch).
  * - **Cheap and quiet**: a screen is captured once it has been on show [SETTLE_MILLIS] with no finger on it, at most one
  *   capture every [MIN_CAPTURE_GAP_MILLIS], one screen in flight; the server is asked first and the image is sent only
  *   when the build has none (`image_needed`). Each screen is asked about once per launch per build.

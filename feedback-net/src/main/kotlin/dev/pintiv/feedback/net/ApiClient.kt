@@ -446,7 +446,7 @@ internal class ApiClient(
         "X-Install-Id" to c.installId,
         // On every request (the server reads it as the platform and version when the config's own headers are
         // missing). This replaces the platform's default User-Agent, which names the device. Under a wrapper it names
-        // the wrapper first (`pintiv-kmp/0.1.0 pintiv-android/0.6.0`).
+        // the wrapper first (`pintiv-kmp/0.1.0 pintiv-android/0.6.1`).
         "User-Agent" to userAgent(wrapper()),
         // What kind of build is calling (debug, internal or store): the server's tester check, on every request.
         HEADER_BUILD to build.wireName,
@@ -468,7 +468,7 @@ internal class ApiClient(
          * The SDK's version, sent as `meta.sdkVersion`, in the User-Agent and as the config's `X-Pintiv-Sdk-Version`.
          * Matches `pintiv.version` in gradle.properties: the version every module is published at.
          */
-        const val SDK_VERSION: String = "0.6.0"
+        const val SDK_VERSION: String = "0.6.1"
 
         /** This SDK, as `meta.platform` and the config's `X-Pintiv-Platform` name it. */
         const val PLATFORM: String = "android"

@@ -3,22 +3,46 @@ package dev.pintiv.feedback.ui
 import java.lang.ref.WeakReference
 
 /**
- * The current screen's name. A name set with `Pintiv.setScreen` belongs to the activity that was resumed when it was
- * set (or, when none was, to the next one that resumes) and is dropped when another activity resumes. Then the
- * resumed activity's class name is the screen again, so a name left over from one screen never hides another
- * screen's exclusion by class name. A name set while a dialog or bottom sheet is on show is that sheet's too
- * ([nameSheet], [sheetName]): its pins are kept under it. Pure (activities and sheets are plain objects here), so it
- * runs in JVM unit tests.
+ * The screens' names. A name set with `Pintiv.setScreen` belongs to the activity that was resumed when it was set (or,
+ * when none was, to the next one that resumes) and stays that activity's: another activity resuming in between (a
+ * payment screen, an ad, pintiv's own image picker) never drops it, and it's that activity's screen again when it
+ * comes back. Each activity has one name (the latest given while it was resumed); an activity without one is its class
+ * name, so one activity's name never hides another's exclusion by class name. pintiv's own activities never take a
+ * name ([isOwn]). A name set while a dialog or bottom sheet is on show is that sheet's too ([nameSheet], [sheetName]):
+ * its pins are kept under it. Pure (activities and sheets are plain objects here), so it runs in JVM unit tests.
+ * Activities are held weakly; at most [MAX_NAMED] are remembered (the oldest dropped first).
  */
-internal class ScreenNames {
-    private var name: String? = null
-    private var owner: WeakReference<Any>? = null
-    private var pending = false
+internal class ScreenNames(
+    private val isOwn: (Any) -> Boolean = { false },
+    /** Whether an activity is gone (destroyed or finishing): its name is dropped first when room is needed. */
+    private val isGone: (Any) -> Boolean = { false },
+) {
+    private class Named(val activity: WeakReference<Any>, val name: String)
+
+    /** Each named activity's name, the newest last. */
+    private val names = ArrayList<Named>()
+
+    /** A name given with no activity resumed: the next one (not pintiv's) to resume takes it. */
+    private var pending: String? = null
+
+    /** The latest name given (to any activity, or pending). */
+    private var lastGiven: String? = null
     private var sheetName: String? = null
     private var sheet: WeakReference<Any>? = null
 
     /** How many times [set] ran: a sheet is named only by the latest name ([nameSheet]). */
     private var generation = 0
+
+    private fun nameOf(activity: Any): String? = names.firstOrNull { it.activity.get() === activity }?.name
+
+    private fun put(activity: Any, name: String?) {
+        names.removeAll { it.activity.get() == null || it.activity.get() === activity }
+        // Room first from activities already gone (destroyed or finishing), only then the oldest.
+        if (names.size >= MAX_NAMED) names.removeAll { e -> e.activity.get()?.let { isGone(it) } ?: true }
+        if (name == null) return
+        names.add(Named(WeakReference(activity), name))
+        while (names.size > MAX_NAMED) names.removeAt(0)
+    }
 
     /**
      * `setScreen(name)`, called while [resumed] is the resumed activity (null between activities). Returns its turn, for
@@ -27,22 +51,27 @@ internal class ScreenNames {
      */
     @Synchronized
     fun set(name: String?, resumed: Any?): Int {
-        if (name != null && name == this.name) {
+        // pintiv's own activity in front: the name is the app's screen's, which resumes next.
+        val activity = resumed?.takeIf { !isOwn(it) }
+        if (activity == null) {
             // Given again with no activity resumed (paused for a permission or a result, or between activities), once or
             // more: it belongs to the next one that resumes, and a sheet on show keeps its own key.
-            if (resumed == null) {
-                owner = null
-                pending = true
-                return -1
-            }
+            val again = name != null && (name == pending || name == lastGiven)
+            pending = name
+            lastGiven = name
+            if (again) return -1
+        } else {
             // The resumed activity's own name again: nothing changes (a sheet on show keeps its own key).
-            if (!pending && owner?.get() === resumed) return -1
+            val again = name != null && pending == null && nameOf(activity) == name
+            lastGiven = name
+            if (again) return -1
+            pending = null
+            put(activity, name)
         }
         generation++
         // A name given with no sheet on show (or a later one) never stays on an earlier sheet shown again.
         sheetName = null
         sheet = null
-        setScreen(name, resumed)
         return generation
     }
 
@@ -57,31 +86,19 @@ internal class ScreenNames {
         this.sheet = if (name == null) null else WeakReference(sheet)
     }
 
-    private fun setScreen(name: String?, resumed: Any?) {
-        this.name = name
-        if (name == null) {
-            owner = null
-            pending = false
-        } else if (resumed != null) {
-            owner = WeakReference(resumed)
-            pending = false
-        } else {
-            owner = null
-            pending = true
-        }
-    }
-
-    /** An activity resumed. */
+    /** An activity resumed: it takes a name given while none was resumed; its own name, if it has one, stays. */
     @Synchronized
     fun onResumed(activity: Any) {
-        if (name == null) return
-        if (pending) {
-            owner = WeakReference(activity)
-            pending = false
-        } else if (owner?.get() !== activity) {
-            name = null
-            owner = null
-        }
+        if (isOwn(activity)) return
+        val p = pending ?: return
+        pending = null
+        put(activity, p)
+    }
+
+    /** An activity was destroyed: its name goes. */
+    @Synchronized
+    fun onDestroyed(activity: Any) {
+        names.removeAll { it.activity.get() == null || it.activity.get() === activity }
     }
 
     /** The name the app gave [sheet] while it was on show, or null. */
@@ -90,9 +107,13 @@ internal class ScreenNames {
 
     /** The screen's name for the resumed [activity] (whose class name is [activityName]). */
     @Synchronized
-    fun current(activity: Any, activityName: String): String {
-        val n = name
-        val explicit = if (n != null && !pending && owner?.get() === activity) n else null
-        return OpenRules.screenName(explicit, activityName)
+    fun current(activity: Any, activityName: String): String = OpenRules.screenName(nameOf(activity), activityName)
+
+    companion object {
+        /** How many activities' names are remembered at once (the oldest dropped first). */
+        const val MAX_NAMED: Int = 32
+
+        /** Whether [activity] is one of pintiv's own (its image picker): such an activity never takes a screen name. */
+        fun isPintivActivity(activity: Any): Boolean = activity.javaClass.name.startsWith("dev.pintiv.feedback.")
     }
 }

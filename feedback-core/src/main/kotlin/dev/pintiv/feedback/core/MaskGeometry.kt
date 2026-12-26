@@ -85,10 +85,12 @@ internal data class ViewFrame(
     /** This view's scroll, which moves its children. */
     val scrollX: Int = 0,
     val scrollY: Int = 0,
-    /** Whether this view clips its children to its bounds (ViewGroup.clipChildren; true for plain views). */
+    /** Whether this view clips each of its children to the child's own bounds (ViewGroup.clipChildren; true for plain views). */
     val clipChildren: Boolean = true,
     /** Null when the view has no transform. */
     val transform: ViewTransform? = null,
+    /** The view clips what it draws to its own bounds, whatever its parent does (a box inside a web view). */
+    val clipToBounds: Boolean = false,
 )
 
 internal object MaskGeometry {
@@ -98,9 +100,12 @@ internal object MaskGeometry {
     /**
      * The rectangle a view covers in its window's coordinates, or null when it covers nothing visible.
      *
-     * [chain] starts at the view and ends at the window's root view. The rectangle is clipped by every ancestor
-     * that clips its children and by the root's bounds. A 3D transform anywhere in the chain fails closed: the
-     * whole window is returned.
+     * [chain] starts at the view and ends at the window's root view. As Android draws: a view is clipped to its own
+     * bounds when its parent clips its children (`ViewGroup.clipChildren` clips each child to the child's own bounds,
+     * never the children to the group's bounds), or when it always clips itself ([ViewFrame.clipToBounds]); the
+     * root is clipped to the window. A group that doesn't clip its children lets its own children draw outside it,
+     * and so does the group above it. A 3D transform anywhere in the chain fails closed: the whole window is returned.
+     * Padding clips aren't applied: a mask that is too large is safe.
      */
     fun rectInWindow(chain: List<ViewFrame>): PxRect? {
         if (chain.isEmpty()) return null
@@ -112,23 +117,27 @@ internal object MaskGeometry {
         if (r.isEmpty) return null
         for (i in 0 until chain.size - 1) {
             val v = chain[i]
-            v.transform?.let { r = it.mapBounds(r) }
-            // Into the parent's content coordinates.
-            r = r.offset(v.left.toFloat(), v.top.toFloat())
             val p = chain[i + 1]
-            if (p.clipChildren) {
-                val visible = PxRect(
-                    p.scrollX.toFloat(), p.scrollY.toFloat(),
-                    (p.scrollX + p.width).toFloat(), (p.scrollY + p.height).toFloat(),
-                )
-                r = r.intersect(visible) ?: return null
+            // Clipped to its own bounds (in its own pixels, before its transform), when its parent clips children.
+            if (p.clipChildren || v.clipToBounds) {
+                r = r.intersect(PxRect(0f, 0f, v.width.toFloat(), v.height.toFloat())) ?: return null
             }
-            // Into the parent's own coordinates.
-            r = r.offset(-p.scrollX.toFloat(), -p.scrollY.toFloat())
+            v.transform?.let { r = it.mapBounds(r) }
+            // Into the parent's content coordinates, then the parent's own (its scroll moves its children).
+            r = r.offset((v.left - p.scrollX).toFloat(), (v.top - p.scrollY).toFloat())
         }
         root.transform?.let { r = it.mapBounds(r) }
         return r.intersect(rootBounds)
     }
+
+    /**
+     * A window's mask, in window pixels, where it lands in a copy of the window's surface: Android draws a panned
+     * window ([WindowPan]) shifted up inside its surface by between [panLow] and [panHigh] pixels (the pan as read,
+     * which Android rounds), so the mask moves up and covers every position in that range. With no pan (0, 0) it is
+     * unchanged; a window drawn from its view tree has none.
+     */
+    fun shiftForPan(r: PxRect, panLow: Int, panHigh: Int): PxRect =
+        PxRect(r.left, r.top - maxOf(panLow, panHigh), r.right, r.bottom - minOf(panLow, panHigh))
 
     /** The output size for a canvas, with the long edge capped at [maxLongEdge] and never upscaled. */
     fun outputSize(canvasWidth: Int, canvasHeight: Int, maxLongEdge: Int = MAX_LONG_EDGE): Pair<Int, Int> {

@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Picture
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
@@ -126,6 +127,20 @@ public object PintivCapture {
 
         /** TextureViews in this window, drawn over a view-drawn window (a software canvas leaves them blank). */
         var textureViews: List<TextureView> = emptyList()
+
+        /**
+         * The window couldn't be drawn (a dialog with an image a software canvas can't draw, on Android 8): its area
+         * is covered whole instead, and the other windows' copies are kept.
+         */
+        @Volatile
+        var coveredWhole = false
+
+        /**
+         * The window's pan as its pixels hold it: a copy of its surface holds the content shifted up by the pan
+         * ([WindowPan]); a window drawn from its view tree doesn't.
+         */
+        val pixelPan: WindowPan.Pan
+            get() = if (method == WindowMethod.VIEW_DRAW) WindowPan.NONE else window.pan ?: WindowPan.NONE
     }
 
     /** One SurfaceView: where it is in its window, and its copy. */
@@ -154,6 +169,9 @@ public object PintivCapture {
 
         /** Walk A of this try, per window root: what [begin]'s walk B must find again. */
         private var walksBefore: Map<android.view.View, List<WalkMask>> = emptyMap()
+
+        /** Each window's pan at walk A: walks B and C must find it again (the pan animates in as the keyboard opens). */
+        private var pansBefore: Map<android.view.View, WindowPan.Pan> = emptyMap()
         private val done = AtomicBoolean(false)
         private val pending = AtomicInteger(0)
         private var shots: List<Shot> = emptyList()
@@ -190,7 +208,9 @@ public object PintivCapture {
                 // One limit for the whole capture, every try, every frame it waits for and every wait for the
                 // content hook's answers included.
                 worker().postDelayed(timeout, options.timeoutMillis.coerceAtLeast(1))
-                onMain { askThenWalk() }
+                // A change the app made just before (hiding a view in the same click) is drawn first: walk A starts
+                // after a frame was drawn, so the copy can't hold a frame older than what the walks see.
+                afterFrames(FIRST_FRAMES, 0L, "capture first frame") { askThenWalk() }
             } catch (_: OutOfMemoryError) {
                 fail(UnavailableReason.ERROR)
             } catch (t: Throwable) {
@@ -254,12 +274,19 @@ public object PintivCapture {
          */
         private fun walkBeforeBegin() {
             // The same content answers as walks B and C, so a screen that holds still matches its own walks.
-            val collector = MaskCollector(sources, options.hiding, content)
+            val collector = MaskCollector(sources, options.hiding, content, coverMoving = lastTry)
             val walks = HashMap<android.view.View, List<WalkMask>>()
+            val pans = HashMap<android.view.View, WindowPan.Pan>()
             for (w in WindowFinder.find(activity).windows.take(MAX_WINDOWS + 1)) {
-                walks[w.root] = (collector.collect(w.root) ?: return fail(UnavailableReason.MASKING_FAILED)).walk
+                val scan = collector.collect(w.root) ?: return fail(UnavailableReason.MASKING_FAILED)
+                // A mask that a View animation moves: wait for it to end (another try), or no screenshot.
+                if (scan.animating) return moved()
+                walks[w.root] = scan.walk
+                // The window's pan can't be read for certain: no screenshot, rather than masks in a guessed place.
+                pans[w.root] = w.pan ?: return fail(UnavailableReason.MASKING_FAILED)
             }
             walksBefore = walks
+            pansBefore = pans
             afterFrames(STILL_FRAMES, 0L, "capture walk") { begin() }
         }
 
@@ -286,6 +313,15 @@ public object PintivCapture {
             Choreographer.getInstance().postFrameCallbackDelayed(callback, delayMs)
         }
 
+        /**
+         * The last try: content a running View animation moves is covered over the whole area it can draw in, rather
+         * than waited for again.
+         */
+        private val lastTry: Boolean get() = attempt + 1 >= MAX_ATTEMPTS
+
+        /** Windows drawn by the GPU in this try ([drawViewTreeByGpu]): at most [MAX_GPU_DRAWS]. */
+        private var gpuDraws = 0
+
         /** Main thread: the screen moved during this try: another, later, or no screenshot when none are left. */
         private fun moved() {
             if (attempt + 1 < MAX_ATTEMPTS) retry() else fail(UnavailableReason.MASKING_FAILED)
@@ -297,6 +333,7 @@ public object PintivCapture {
             if (found.reflectionFailed) PintivLog.d("window list unavailable; activity window only")
             if (windows.isEmpty()) return fail(UnavailableReason.NO_WINDOW)
             if (windows.any { it.isSecure }) return fail(UnavailableReason.SECURE_WINDOW)
+            if (windows.any { it.pan == null }) return fail(UnavailableReason.MASKING_FAILED)
             val base = windows.firstOrNull { it.isActivityWindow } ?: return fail(UnavailableReason.NO_WINDOW)
             canvasX = base.screenX
             canvasY = base.screenY
@@ -319,15 +356,17 @@ public object PintivCapture {
                 Shot(w, method)
             }
 
-            val collector = MaskCollector(sources, options.hiding, content)
+            val collector = MaskCollector(sources, options.hiding, content, coverMoving = lastTry)
             val loc = IntArray(2)
             var surfaceCount = 0
             var textureFrames = 0
             for (s in shots) {
                 val scan = collector.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
-                // Walk B: as walk A found it, or the screen is moving.
+                if (scan.animating) return moved()
+                // Walk B: as walk A found it, with the window's pan as it was, or the screen is moving.
                 val before = walksBefore[s.window.root]
                 if (before == null || !MaskGeometry.sameWalks(before, scan.walk)) return moved()
+                if (pansBefore[s.window.root] != s.window.pan) return moved()
                 s.firstWalk = scan.walk
                 // At most one TextureView frame per capture (a main-thread readback on the view-draw path).
                 if (textureFrames < MAX_TEXTURE_FRAMES && scan.textureViews.isNotEmpty()) {
@@ -339,15 +378,26 @@ public object PintivCapture {
                         PintivLog.d("surface cap reached; extra surfaces left black")
                         break
                     }
+                    // A surface can be secure (SurfaceView.setSecure), which Android doesn't let an app read back, and
+                    // its copy would show it: left black, unless the app opts the view in (pintivMasked = false) or a
+                    // wrapper SDK answers for what it draws (a Flutter view; its answer's masks are painted over it).
+                    if (!surfaceCopyAllowed(sv)) {
+                        PintivLog.d("surface left black (not opted in)")
+                        continue
+                    }
                     val clip = MaskCollector.rectOf(sv) ?: continue
                     sv.getLocationInWindow(loc)
-                    val frame = PxRect(loc[0].toFloat(), loc[1].toFloat(), (loc[0] + sv.width).toFloat(), (loc[1] + sv.height).toFloat())
+                    // getLocationInWindow takes the window's pan away; the view tree's own place (as the clip and the
+                    // masks have it) is the pan lower.
+                    val y = loc[1] + (s.window.pan?.low ?: 0)
+                    val frame = PxRect(loc[0].toFloat(), y.toFloat(), (loc[0] + sv.width).toFloat(), (y + sv.height).toFloat())
                     s.surfaces.add(SurfaceShot(sv, frame, clip))
                     surfaceCount++
                 }
             }
 
             walksBefore = emptyMap()
+            pansBefore = emptyMap()
 
             val asyncCopies = shots.count { it.method != WindowMethod.VIEW_DRAW } + surfaceCount
             pending.set(asyncCopies + 1) // +1 until every copy has been started
@@ -371,9 +421,19 @@ public object PintivCapture {
                     WindowMethod.VIEW_DRAW -> {
                         // Owned by the main thread while it draws: a timeout's release() must not recycle it meanwhile.
                         s.copyPending = true
-                        val drawn = drawViewTree(s, bmp)
+                        var drawn = drawViewTree(s, bmp)
+                        // A software canvas can't draw a hardware bitmap (an image library's): on Android 9 and later
+                        // the window is recorded and drawn by the GPU instead.
+                        if (!drawn) drawn = drawViewTreeByGpu(s)
                         s.copyPending = false
-                        if (!drawn) return fail(UnavailableReason.COPY_FAILED)
+                        if (!drawn) {
+                            // Any other window than the activity's: covered whole, and the rest of the screen kept.
+                            if (w.isActivityWindow) return fail(UnavailableReason.COPY_FAILED)
+                            PintivLog.d("a window couldn't be drawn; covered whole")
+                            s.bitmap?.let { recycle(it) }
+                            s.bitmap = null
+                            s.coveredWhole = true
+                        }
                         if (done.get()) return
                     }
                     WindowMethod.PIXEL_COPY_WINDOW -> {
@@ -451,6 +511,47 @@ public object PintivCapture {
             false
         }
 
+        /**
+         * Main thread, Android 9 and later: the window's view tree recorded into a [Picture] and drawn by the GPU into a
+         * hardware bitmap (which can hold hardware bitmaps), then read back at output size. Replaces [Shot.bitmap].
+         */
+        private fun drawViewTreeByGpu(s: Shot): Boolean {
+            if (Build.VERSION.SDK_INT < 28) return false
+            // A GPU render and a read-back on the main thread: at most one per try (and so per capture at most
+            // MAX_ATTEMPTS), so the cost stays bounded.
+            if (gpuDraws >= MAX_GPU_DRAWS) return false
+            gpuDraws++
+            val old = s.bitmap ?: return false
+            var drawn: Bitmap? = null
+            return try {
+                drawn = Api28.drawByGpu(s.window.root, old.width, old.height, s.window.width, s.window.height) ?: return false
+                trackAlloc(drawn.allocationByteCount.toLong())
+                // TextureViews over it, as on the software path, into the read-back copy.
+                if (s.textureViews.isNotEmpty()) {
+                    val c = Canvas(drawn)
+                    c.scale(drawn.width.toFloat() / s.window.width, drawn.height.toFloat() / s.window.height)
+                    for (tv in s.textureViews) drawTexture(c, s, tv)
+                }
+                recycle(old)
+                s.bitmap = drawn
+                drawn = null
+                true
+            } catch (_: Throwable) {
+                PintivLog.d("window draw by the GPU failed")
+                false
+            } finally {
+                drawn?.let { recycle(it) }
+            }
+        }
+
+        /**
+         * Main thread: whether [sv]'s surface may be copied. Android doesn't let an app read whether a surface is secure
+         * (SurfaceView.setSecure), and PixelCopy copies one anyway, so a surface is copied only when the app opts the
+         * view in (`pintivMasked = false`) or a wrapper SDK answers for it (its masks cover what it draws).
+         */
+        private fun surfaceCopyAllowed(sv: SurfaceView): Boolean =
+            sv.pintivMasked == false || content?.wasAsked(sv) == true
+
         /** Main thread: a software canvas leaves a TextureView blank, so its current frame is drawn over it. */
         private fun drawTexture(c: Canvas, s: Shot, tv: TextureView) {
             var frame: Bitmap? = null
@@ -463,6 +564,8 @@ public object PintivCapture {
                 trackAlloc(frame.allocationByteCount.toLong())
                 val loc = IntArray(2)
                 tv.getLocationInWindow(loc)
+                // The view tree's own place: getLocationInWindow takes the window's pan away, a view-tree draw has none.
+                loc[1] += s.window.pan?.low ?: 0
                 c.save()
                 c.clipRect(clip.left, clip.top, clip.right, clip.bottom)
                 c.drawBitmap(frame, null, RectF(loc[0].toFloat(), loc[1].toFloat(), (loc[0] + tv.width).toFloat(), (loc[1] + tv.height).toFloat()), Paint(Paint.FILTER_BITMAP_FLAG))
@@ -604,17 +707,19 @@ public object PintivCapture {
          * them), then the paint. The views in [coverWhole] (their page kept moving) are painted covered whole.
          */
         private fun walkC(answers: ContentAnswers?, coverWhole: Set<View>) {
-            val collector = MaskCollector(sources, options.hiding, answers)
+            val collector = MaskCollector(sources, options.hiding, answers, coverMoving = lastTry)
             val painter = if (answers != null && coverWhole.isNotEmpty()) {
-                MaskCollector(sources, options.hiding, answers.withoutAnswers(coverWhole))
+                MaskCollector(sources, options.hiding, answers.withoutAnswers(coverWhole), coverMoving = lastTry)
             } else {
                 null
             }
             for (s in shots) {
                 val again = collector.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
-                // Walk C: the masks must be where walks A and B found them. If anything moved, the copy may hold any
-                // frame of that motion, older ones included: another try, or no screenshot.
+                if (again.animating) return moved()
+                // Walk C: the masks must be where walks A and B found them, and the window's pan the same. If anything
+                // moved, the copy may hold any frame of that motion, older ones included: another try, or no screenshot.
                 if (!MaskGeometry.sameWalks(s.firstWalk, again.walk)) return moved()
+                if (WindowPan.of(s.window.root) != s.window.pan) return moved()
                 val paint = if (painter == null) again else painter.collect(s.window.root) ?: return fail(UnavailableReason.MASKING_FAILED)
                 s.firstWalk = emptyList()
                 s.masks.clear()
@@ -630,10 +735,12 @@ public object PintivCapture {
          */
         private fun retry() {
             attempt++
+            gpuDraws = 0
             val old = shots
             shots = emptyList()
             old.forEach { release(it) }
             walksBefore = emptyMap()
+            pansBefore = emptyMap()
             PintivLog.d("masks moved during the capture; capturing again (try ${attempt + 1} of $MAX_ATTEMPTS)")
             val delay = RETRY_DELAYS_MS.getOrElse(attempt - 1) { RETRY_DELAYS_MS.last() }
             afterFrames(1, delay, "capture retry") { askThenWalk() }
@@ -658,16 +765,33 @@ public object PintivCapture {
                 val painted = ArrayList<MaskRect>()
                 // The window manager shows one dim layer, behind the topmost window that asks for it.
                 val dimIndex = shots.indexOfLast { it.window.dimBehind > 0f }
+                var covered = 0
                 for ((index, s) in shots.withIndex()) {
                     val w = s.window
-                    val bmp = s.bitmap ?: return fail(UnavailableReason.COPY_FAILED)
                     if (index == dimIndex) canvas.drawColor(Color.argb(Math.round(w.dimBehind * 255), 0, 0, 0))
+                    if (s.coveredWhole) {
+                        // A window that couldn't be drawn: its whole area, solid.
+                        val whole = MaskGeometry.windowRectToOutput(
+                            PxRect(0f, 0f, w.width.toFloat(), w.height.toFloat()), w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH,
+                        )
+                        if (whole != null) {
+                            canvas.drawRect(whole.left.toFloat(), whole.top.toFloat(), whole.right.toFloat(), whole.bottom.toFloat(), maskPaint)
+                            painted.add(whole)
+                        }
+                        covered++
+                        release(s)
+                        continue
+                    }
+                    val bmp = s.bitmap ?: return fail(UnavailableReason.COPY_FAILED)
+                    // The masks, surfaces and their clips are in the view tree's places: a copy of a panned window's
+                    // surface holds everything the pan higher.
+                    val pan = s.pixelPan
                     // SurfaceViews sit under their window, which leaves a transparent hole over them.
                     for (sf in s.surfaces) {
                         val sb = sf.bitmap
                         if (sf.copied && sb != null && !sb.isRecycled) {
-                            val clip = MaskGeometry.windowRectToOutputF(sf.clip, w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH)
-                            val dst = MaskGeometry.windowRectToOutputF(sf.frame, w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH)
+                            val clip = MaskGeometry.windowRectToOutputF(sf.clip.offset(0f, -pan.low.toFloat()), w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH)
+                            val dst = MaskGeometry.windowRectToOutputF(sf.frame.offset(0f, -pan.low.toFloat()), w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH)
                             canvas.save()
                             canvas.clipRect(clip.left, clip.top, clip.right, clip.bottom)
                             canvas.drawBitmap(sb, null, RectF(dst.left, dst.top, dst.right, dst.bottom), surfacePaint)
@@ -689,7 +813,7 @@ public object PintivCapture {
                     canvas.drawBitmap(bmp, null, RectF(d.left, d.top, d.right, d.bottom), bitmapPaint)
                     for (m in s.masks) {
                         val r = MaskGeometry.windowRectToOutput(
-                            m, w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH,
+                            MaskGeometry.shiftForPan(m, pan.low, pan.high), w.screenX, w.screenY, canvasX, canvasY, canvasW, canvasH, outW, outH,
                         ) ?: continue
                         canvas.drawRect(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat(), maskPaint)
                         painted.add(r)
@@ -708,6 +832,7 @@ public object PintivCapture {
                     totalMillis = (SystemClock.elapsedRealtimeNanos() - startNs) / 1e6,
                     peakBitmapBytes = peakBitmapBytes,
                     mainThreadCpuMillis = if (mainCpuNs < 0) -1.0 else mainCpuNs / 1e6,
+                    coveredWindows = covered,
                 )
                 succeed(CaptureResult.Success(jpeg, outW, outH, stats))
             } catch (_: OutOfMemoryError) {
@@ -793,6 +918,31 @@ public object PintivCapture {
         }
     }
 
+    @TargetApi(28)
+    private object Api28 {
+        /**
+         * [root] drawn at [w] × [h] (scaled from [rootW] × [rootH]) by the GPU, read back into a software bitmap; null
+         * when it can't be.
+         */
+        fun drawByGpu(root: View, w: Int, h: Int, rootW: Int, rootH: Int): Bitmap? {
+            val picture = Picture()
+            val c = picture.beginRecording(w, h)
+            try {
+                c.scale(w.toFloat() / rootW, h.toFloat() / rootH)
+                root.draw(c)
+            } finally {
+                picture.endRecording()
+            }
+            val gpu = Bitmap.createBitmap(picture)
+            return try {
+                // Mutable: TextureView frames are drawn over it.
+                gpu.copy(Bitmap.Config.ARGB_8888, true)
+            } finally {
+                gpu.recycle()
+            }
+        }
+    }
+
     @TargetApi(34)
     private object Api34 {
         /** Copies the window's whole surface, insets included, into a bitmap PixelCopy allocates at its natural size. */
@@ -838,6 +988,12 @@ public object PintivCapture {
      * emulator's copy lagged a fling by about one).
      */
     private const val STILL_FRAMES = 2
+
+    /** At most this many windows per try are drawn by the GPU (a main-thread render and read-back each). */
+    private const val MAX_GPU_DRAWS = 1
+
+    /** Frames drawn before walk A: what the app changed just before the capture is on screen by then. */
+    private const val FIRST_FRAMES = 2
 
     /** At most this many SurfaceViews are copied per capture; any more stay black. */
     private const val MAX_SURFACES = 8

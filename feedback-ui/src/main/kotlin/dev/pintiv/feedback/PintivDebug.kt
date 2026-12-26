@@ -143,12 +143,13 @@ public object PintivDebug {
         FeedbackFlow.session?.dialog?.root?.dock?.offlineNote?.takeIf { it.isShown }?.text?.text?.toString()
     }
 
-    /** The pill showing now ("saved" or "sent"), or null. */
+    /** The pill showing now ("saved", "sent" or "kept": a comment refused after feedback closed), or null. */
     @JvmStatic
     public val outboxPill: String? get() = onMain {
         when (dev.pintiv.feedback.ui.PillPresenter.showing) {
             null -> null
             is dev.pintiv.feedback.ui.OfflineOutbox.Pill.Sent -> "sent"
+            dev.pintiv.feedback.ui.OfflineOutbox.Pill.Kept -> "kept"
             else -> "saved"
         }
     }

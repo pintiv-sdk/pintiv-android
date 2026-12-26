@@ -3,6 +3,63 @@
 All notable changes to the pintiv Android SDK. Versions follow [Semantic Versioning](https://semver.org);
 before 1.0.0, a minor version may change the public API.
 
+## [0.6.1] - 2026-12-25
+
+Fixed:
+
+- Private fields stay covered when the keyboard has pushed the screen up. With the keyboard open, a password, card,
+  one-time-code or marked field could show in the screenshot next to its mask; masks now follow the screen as it
+  is shown, and when that can't be known for certain there is no screenshot (feedback goes text-only).
+- Carousels that show the edge of the next card: a private card is now covered on the part that shows.
+- One-time codes with one box per digit (AndroidX's `smsOTPCode1` to `smsOTPCode8`) are masked, at every level.
+- `Modifier.pintivMask()` works in any order with other modifiers, `clearAndSetSemantics` included, and covers what
+  the marked content draws outside its own bounds.
+- Compose fields with a combined or custom content type stay masked on newer Compose UI versions; a content type
+  pintiv can't read is now treated as private.
+- Content that a View animation moves, or that is still leaving the screen, is no longer shown unmasked: pintiv
+  waits for it, then covers the area it can draw in.
+- Content hidden just before feedback opens is no longer in the screenshot from an older frame.
+- `SurfaceView` content (video, maps, camera, GL) stays black in screenshots, as a secure surface must; a surface
+  can be included with `pintivMasked = false`.
+- A dialog or pop-up showing an image that only the GPU can draw no longer costs the whole screenshot: on Android 9
+  and later it is drawn, and on Android 8 its window is covered and the rest of the screen kept.
+- The docs now say exactly what is masked, and what isn't, in these cases.
+- `Pintiv.isEnabled = false` now stops everything at once, as the way to withdraw consent: the network layer refuses
+  every request from that moment, right before it's made (comments, comments held for Undo, replies, reactions,
+  upvotes, edits, similar-feedback text, error reports, usage counts, saved reports). Open feedback closes, and so do
+  the chooser, My feedback, the pick-a-screen pin, a tip and the screenshot prompt. A comment being written is kept on
+  the device and offered back once pintiv is on again; comments already sent but still held for Undo are saved on the
+  device for their sender, unsent while off. The React Native, Capacitor and Flutter packages turn it off through the
+  same switch.
+- A screen named with `setScreen` stays named, and excluded, after another activity comes and goes (a payment screen,
+  an ad, pintiv's own photo picker): each activity keeps its own name. pintiv's own activities never take a name.
+- The project's remote off switch, the screens excluded in the dashboard and Screenshot privacy are kept on the device
+  from the last settings read, and apply from the app's first moment, before this launch's settings arrive.
+- Android's screenshot detection (Android 14 and later, which tells the person the app detected their screenshot) is
+  registered only when the last settings read had the screenshot prompt on, never on a device that hasn't read them,
+  and it's unregistered when the prompt or pintiv is turned off. The accelerometer listens for shake only when the
+  last settings read had shake on (an unknown setting was treated as on). The README names Android's message and how
+  to remove the permission.
+- pintiv no longer sets `URLConnection.defaultUseCaches`, a value shared by the whole process: the host app's own
+  `HttpURLConnection`s keep their HTTP cache.
+- "Is this fixed for you?": "Attach this screen" on the Still happening reply starts unticked every time, so the
+  screen is sent only when the person ticks it.
+- A comment the server refuses after feedback has closed (Done sends the last comment just before closing) now says so
+  in a pill over the app: "Couldn't send. It's kept for the next time you open feedback." Like the Sent pill, it waits
+  while the app holds pintiv's prompts.
+- A release build on `PintivApiHost.STAGING` is no longer a tester build: only a debuggable app or
+  `build = PintivBuild.TESTING` makes one, so a store release left on staging never turns on App Review's screen
+  capture or features set to testers. Release builds given to testers on staging need `build = PintivBuild.TESTING`.
+  The React Native, Capacitor and Flutter packages don't pass `build` yet: on Android, their release builds on
+  staging are store builds too.
+- Feedback sent with an expired or refused identity token (`401`) is no longer lost: it's kept on the device for the
+  person who wrote it and sends as soon as `Pintiv.identify` gives a new token for that same person (never with
+  anyone else's token). `submitFailed` then carries `reason: identityToken`.
+- Renewing the identity token for the same person (the same `sub`) no longer closes the "Is this fixed for you?"
+  sheet or drops its typed reply; only a change of person resets it.
+- `identify` logs a warning in debug builds when the token has no text `sub` (missing, empty or a number), which
+  pintiv's server refuses. The README now says to renew the token before it expires and that `sub` must be text.
+
 ## [0.6.0] - 2026-12-25
 
 Added:

@@ -82,7 +82,11 @@ public enum class UnavailableReason {
     /** No visible window of the activity was found. */
     NO_WINDOW,
 
-    /** The masks couldn't be found with certainty (the view walk's caps were reached). */
+    /**
+     * The masks couldn't be placed with certainty: the view walk's caps were reached, the screen kept moving (a list
+     * still scrolling, a View animation still running, the keyboard still panning the window), or a window's pan
+     * couldn't be read.
+     */
     MASKING_FAILED,
 
     /** A window couldn't be copied or drawn. */
@@ -116,6 +120,11 @@ public class CaptureStats internal constructor(
      * time the thread waited (for a CPU, a lock or the garbage collector). -1 when the device doesn't give it.
      */
     public val mainThreadCpuMillis: Double = -1.0,
+    /**
+     * Windows that couldn't be drawn (a dialog showing an image a software canvas can't draw, on Android 8) and were
+     * covered whole instead.
+     */
+    public val coveredWindows: Int = 0,
 )
 
 /** The result of [PintivCapture.capture]. */

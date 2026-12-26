@@ -33,6 +33,11 @@ internal class MaskCollector(
      * the web view and self-drawing rules, and covered whole when its answer can't be used.
      */
     private val content: ContentAnswers? = null,
+    /**
+     * The capture's last try: a mask under a running View animation covers the area its content is confined to
+     * instead of making the capture wait ([Scan.animating]).
+     */
+    private val coverMoving: Boolean = false,
 ) {
     class TooManyException : Exception()
 
@@ -43,7 +48,16 @@ internal class MaskCollector(
      * What one walk of a window found: masks in window pixels ([masks]; the same with what each covers, in [walk]), and
      * the surfaces the window's copy doesn't hold.
      */
-    class Scan(val walk: List<WalkMask>, val surfaceViews: List<SurfaceView>, val textureViews: List<TextureView>) {
+    class Scan(
+        val walk: List<WalkMask>,
+        val surfaceViews: List<SurfaceView>,
+        val textureViews: List<TextureView>,
+        /**
+         * A mask is on or inside a view that a running View animation moves (or that is leaving its parent while one
+         * runs): it is drawn somewhere the walk can't place, so the capture waits, or takes no screenshot.
+         */
+        val animating: Boolean = false,
+    ) {
         val masks: List<PxRect> get() = walk.map { it.rect }
     }
 
@@ -60,13 +74,18 @@ internal class MaskCollector(
     private var surfaceViews = ArrayList<SurfaceView>()
     private var textureViews = ArrayList<TextureView>()
 
+    /** Set during a walk: a mask was added under a running View animation. */
+    private var animating = false
+
     fun collect(root: View): Scan? = try {
         val out = ArrayList<WalkMask>()
         surfaceViews = ArrayList()
         textureViews = ArrayList()
+        animating = false
         provided = PintivContentHook.registeredNow()
+        rootPan = WindowPan.of(root)
         walk(root, out)
-        Scan(out, surfaceViews, textureViews)
+        Scan(out, surfaceViews, textureViews, animating)
     } catch (_: TooManyException) {
         PintivLog.d("mask walk over its caps (views $viewsVisited)")
         null
@@ -77,29 +96,49 @@ internal class MaskCollector(
 
     class TransitionRunningException : Exception()
 
+    /**
+     * One view to visit: whether a masked ancestor's box doesn't hold it, and, when a View animation (or a removal
+     * still drawn) moves what it draws, the view whose area holds it ([moving]: everything it draws stays inside the
+     * nearest view clipped to its own bounds, from there up) and whether that animation is still running ([running]).
+     */
+    private class Visit(val view: View, val insideMasked: Boolean, val moving: View? = null, val running: Boolean = false)
+
+    /** The pan of the window being walked, for masks a source gives in window pixels (which include it). */
+    private var rootPan: WindowPan.Pan? = null
+
     private fun walk(root: View, out: MutableList<WalkMask>) {
-        // Each entry: a view, and whether an ancestor that is masked but doesn't clip its children covers it.
-        val stack = ArrayDeque<Pair<View, Boolean>>()
-        stack.addLast(root to false)
+        val stack = ArrayDeque<Visit>()
+        stack.addLast(Visit(root, insideMasked = false))
         while (stack.isNotEmpty()) {
-            val (v, insideMasked) = stack.removeLast()
+            val visit = stack.removeLast()
+            val v = visit.view
+            val insideMasked = visit.insideMasked
             if (++viewsVisited > MAX_VIEWS) throw TooManyException()
             // INVISIBLE and GONE views draw nothing, nor does anything inside them, unless a legacy View animation
             // still runs on them (a ViewGroup keeps drawing such a child, e.g. startAnimation(fadeOut) then GONE).
             if (v.visibility != View.VISIBLE && v.animation == null) continue
             // A running LayoutTransition draws views that are leaving, which the walk can't reach: fail closed.
             if (v is ViewGroup && v.layoutTransition?.isRunning == true) throw TransitionRunningException()
+            // A legacy View animation moves what the view draws, not where the view is: masks under it can't be placed
+            // where the view is. A running one makes the capture wait; an ended one that keeps its last frame
+            // (fillAfter), or one not started yet, covers the area the view draws in.
+            val state = animationOf(v)
+            val moving = visit.moving ?: if (state != NOT_ANIMATED) (v.parent as? View ?: v) else null
+            val running = visit.running || state == RUNNING
+            this.movingArea = moving
+            this.movingRunning = running
             val asked = content?.wasAsked(v) == true
             // A view with a provider that this capture didn't ask: no answer, so covered whole whatever the level.
             val unasked = !asked && provided.isNotEmpty() && provided.any { it === v }
             val masked = insideMasked || unasked || if (asked) isMaskedByApp(v, hiding) else isMasked(v, hiding)
+            if (v is ViewGroup) pushLeaving(v, stack, masked, moving)
             if (!masked && asked) {
                 // A wrapper's view (a Capacitor web view): its answer's masks, or the whole view without a usable one.
                 val answer = content?.usable(v)
                 val boxes = answer?.let { ContentAnswerCheck.maskRects(it, hiding) }
                 if (boxes == null) {
                     addView(v, out)
-                    if (v is ViewGroup && !v.clipChildren) pushChildren(v, stack, true)
+                    if (v is ViewGroup && !clippedToItself(v)) pushChildren(v, stack, true, moving, running)
                     continue
                 }
                 // Each box from the page, with no key: walks match them in order (the same answer, the same order).
@@ -107,8 +146,9 @@ internal class MaskCollector(
             }
             if (masked) {
                 addView(v, out)
-                // The box covers everything inside it, unless the view lets its children draw outside its bounds.
-                if (v is ViewGroup && !v.clipChildren) pushChildren(v, stack, true)
+                // The box covers everything inside it only when the view is clipped to its own bounds (its parent
+                // clips its children). Otherwise its children may draw outside it: each is masked in turn.
+                if (v is ViewGroup && !clippedToItself(v)) pushChildren(v, stack, true, moving, running)
                 continue
             }
             // A SurfaceView's content is a separate surface, outside the window's own; a TextureView's isn't drawn by
@@ -118,15 +158,25 @@ internal class MaskCollector(
             if (source != null) {
                 val found = ArrayList<WalkMask>()
                 val ok = try {
-                    val sink = object : PintivKeyedMaskSink {
+                    val sink = object : PintivLocalMaskSink {
                         override fun add(left: Float, top: Float, right: Float, bottom: Float) {
                             if (found.size >= MAX_MASKS) throw TooManyException()
-                            found.add(WalkMask(PxRect(left, top, right, bottom), null))
+                            found.add(WalkMask(fromWindowPixels(left, top, right, bottom), null))
                         }
 
                         override fun add(key: Long, left: Float, top: Float, right: Float, bottom: Float) {
                             if (found.size >= MAX_MASKS) throw TooManyException()
-                            found.add(WalkMask(PxRect(left, top, right, bottom), SourceKey(v, key)))
+                            found.add(WalkMask(fromWindowPixels(left, top, right, bottom), SourceKey(v, key)))
+                        }
+
+                        override fun addInView(key: Long, left: Float, top: Float, right: Float, bottom: Float) {
+                            if (found.size >= MAX_MASKS) throw TooManyException()
+                            // In the view's own pixels: placed through the view tree, as the walk places views.
+                            val box = PxRect(left, top, right, bottom)
+                            if (box.isEmpty) return
+                            if (!(left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite())) throw UnplaceableException()
+                            val r = rectOf(v, box, clipToView = false) ?: return
+                            found.add(WalkMask(r, SourceKey(v, key)))
                         }
                     }
                     // A source that doesn't follow the level reports all it finds: over-masking, never under.
@@ -145,9 +195,26 @@ internal class MaskCollector(
                     continue
                 }
             }
-            if (v is ViewGroup) pushChildren(v, stack, false)
+            if (v is ViewGroup) pushChildren(v, stack, false, moving, running)
         }
     }
+
+    private class UnplaceableException : Exception()
+
+    /**
+     * A source's box in window pixels as Android reports positions (getLocationInWindow, Compose's boundsInWindow:
+     * less the window's pan), in the view tree's pixels as the walk's other masks are: the pan lower, over its whole
+     * range. A pan that can't be read can't place it: the source's view is masked whole.
+     */
+    private fun fromWindowPixels(left: Float, top: Float, right: Float, bottom: Float): PxRect {
+        val pan = rootPan ?: throw UnplaceableException()
+        if (!(left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite())) throw UnplaceableException()
+        return PxRect(left, top + pan.low, right, bottom + pan.high)
+    }
+
+    /** The visited view's moving area and whether its animation runs, for [add]. */
+    private var movingArea: View? = null
+    private var movingRunning = false
 
     /**
      * Who reads inside [v], if anyone. At [ScreenshotHiding.NONE] only a source that follows the level
@@ -163,11 +230,24 @@ internal class MaskCollector(
         return found ?: fallbackSource(hiding, ComposeMasks.isComposeHost(v))
     }
 
-    private fun pushChildren(v: ViewGroup, stack: ArrayDeque<Pair<View, Boolean>>, insideMasked: Boolean) {
+    private fun pushChildren(v: ViewGroup, stack: ArrayDeque<Visit>, insideMasked: Boolean, moving: View?, running: Boolean) {
         for (i in v.childCount - 1 downTo 0) {
             val child = v.getChildAt(i) ?: continue
-            stack.addLast(child to insideMasked)
+            stack.addLast(Visit(child, insideMasked, moving, running))
         }
+    }
+
+    /**
+     * Children that were removed from [v] but are still drawn while their exit animation runs (a ViewGroup's
+     * disappearing children): not among its children, so visited here, as moved by an animation, and masked whole
+     * when [v] is.
+     */
+    private fun pushLeaving(v: ViewGroup, stack: ArrayDeque<Visit>, masked: Boolean, moving: View?) {
+        // Past the cap: not all can be visited, so no screenshot.
+        val leaving = LeavingViews.of(v) ?: throw TooManyException()
+        // Drawn wherever their animation has them, inside v's area (or the area of an animation that moves v):
+        // anything masked there makes the capture wait.
+        for (child in leaving.asReversed()) stack.addLast(Visit(child, masked, moving ?: v, running = true))
     }
 
     private fun safeHandles(s: PintivViewMaskSource, v: View): Boolean = try {
@@ -184,8 +264,23 @@ internal class MaskCollector(
     private fun add(m: WalkMask, out: MutableList<WalkMask>) {
         if (m.rect.isEmpty) return
         if (out.size >= MAX_MASKS) throw TooManyException()
-        out.add(m)
+        val area = movingArea
+        if (area == null) {
+            out.add(m)
+            return
+        }
+        // Under an animation: a running one makes the capture wait, until its last try.
+        if (movingRunning && !coverMoving) {
+            animating = true
+            out.add(m)
+            return
+        }
+        // Everything the animated view draws stays inside the nearest view clipped to its own bounds: that area.
+        out.add(WalkMask(rectOf(clippingAncestor(area)) ?: return, MovingKey(area)))
     }
+
+    /** A mask covering a moving view's area, keyed by the view whose area it is. */
+    private data class MovingKey(val area: View)
 
     companion object {
         const val MAX_VIEWS: Int = 20_000
@@ -250,6 +345,48 @@ internal class MaskCollector(
             return isPasswordInputType(v.inputType) || v.transformationMethod is PasswordTransformationMethod
         }
 
+        /**
+         * Whether [v] is clipped to its own bounds when drawn: its parent clips its children (`clipChildren`, which
+         * clips each child to the child's bounds). A window's root is clipped to the window.
+         */
+        fun clippedToItself(v: View): Boolean {
+            val parent = v.parent
+            return if (parent is ViewGroup) parent.clipChildren else parent !is View
+        }
+
+        /**
+         * Whether a legacy View animation ([android.view.animation.Animation]) runs on [v], or is about to, or ended
+         * and keeps its last frame (fillAfter): what [v] draws isn't where [v] is then.
+         */
+        fun isAnimating(v: View): Boolean = animationOf(v) != NOT_ANIMATED
+
+        const val NOT_ANIMATED: Int = 0
+        const val RUNNING: Int = 1
+
+        /** Ended but keeping its last frame (fillAfter), or set and not started: what it draws stays moved. */
+        const val HELD: Int = 2
+
+        fun animationOf(v: View): Int {
+            val a = v.animation ?: return NOT_ANIMATED
+            return try {
+                when {
+                    a.hasStarted() && !a.hasEnded() -> RUNNING
+                    a.hasEnded() && !a.fillAfter -> NOT_ANIMATED
+                    else -> HELD
+                }
+            } catch (_: Throwable) {
+                HELD
+            }
+        }
+
+        /** [v], or the nearest view above it, that is clipped to its own bounds (the window's root at the latest). */
+        fun clippingAncestor(v: View): View {
+            var cur: View = v
+            var depth = 0
+            while (!clippedToItself(cur) && depth++ < 1_000) cur = cur.parent as? View ?: return cur
+            return cur
+        }
+
         /** The view's rectangle in its window, through every ancestor's offset, scroll, transform and clip. */
         fun rectOf(view: View): PxRect? {
             val chain = ArrayList<ViewFrame>()
@@ -266,7 +403,7 @@ internal class MaskCollector(
          * doesn't move it) in [view]'s window, through every ancestor's offset, scroll, transform and clip, and clipped
          * to the view itself. Rounded outwards.
          */
-        fun rectOf(view: View, box: PxRect): PxRect? {
+        fun rectOf(view: View, box: PxRect, clipToView: Boolean = true): PxRect? {
             if (box.isEmpty) return null
             val l = Math.floor(box.left.toDouble()).toInt()
             val t = Math.floor(box.top.toDouble()).toInt()
@@ -278,7 +415,7 @@ internal class MaskCollector(
             var v: View? = view
             while (v != null) {
                 val frame = frameOf(v)
-                chain.add(if (v === view) frame.copy(clipChildren = true) else frame)
+                chain.add(if (v === view && clipToView) frame.copy(clipToBounds = true) else frame)
                 v = v.parent as? View
             }
             return MaskGeometry.rectInWindow(chain)

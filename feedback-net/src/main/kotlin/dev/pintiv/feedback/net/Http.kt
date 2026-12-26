@@ -90,6 +90,41 @@ internal class HttpResponse(
     val isSuccess: Boolean get() = status in 200..299
 }
 
+/**
+ * The app's own switch (`Pintiv.isEnabled`), as the network sees it: while it's off ([isWithdrawn]), the real
+ * transport refuses every request before it opens a connection, whatever asked for it (a comment, a reply, a reaction,
+ * an upvote, similar-feedback text, saved reports, error reports, usage counts, the config). Set by the feedback UI on
+ * every change of the switch; read on any thread.
+ */
+@PintivInternalApi
+public object HostConsent {
+    @Volatile
+    private var withdrawn: Boolean = false
+
+    /**
+     * Set false to true: from now on no request starts, and the requests under way are disconnected at once (on a
+     * thread of their own), so a comment or screenshot on its way stops uploading. Never throws.
+     */
+    @JvmStatic
+    public var isWithdrawn: Boolean
+        get() = withdrawn
+        set(value) {
+            withdrawn = value
+            if (value) UrlConnectionTransport.disconnectAll()
+        }
+}
+
+/** A request refused because the app turned pintiv off (see [HostConsent]): nothing was sent. */
+internal class ConsentWithdrawnException : IOException("pintiv is off")
+
+/** [inner], refusing every request while the app has turned pintiv off ([HostConsent]): nothing is sent then. */
+internal class ConsentGatedTransport(private val inner: HttpTransport) : HttpTransport {
+    override fun execute(request: HttpRequest): HttpResponse {
+        if (HostConsent.isWithdrawn) throw ConsentWithdrawnException()
+        return inner.execute(request)
+    }
+}
+
 /** Sends one request. Throws [IOException] on a network failure; any HTTP status is a response. */
 internal fun interface HttpTransport {
     @Throws(IOException::class)
@@ -109,18 +144,48 @@ internal object UrlConnectionTransport : HttpTransport {
     const val MAX_RESPONSE_BYTES: Int = 64 * 1024
     const val STREAMING_THRESHOLD: Int = 64 * 1024
 
+    /** The connections under way (at most a few at once: the SDK's own threads), for [disconnectAll]. */
+    private val open = HashSet<HttpURLConnection>()
+
+    /**
+     * The app turned pintiv off: every connection under way is disconnected, so nothing more of its body goes. On a
+     * short thread of its own (closing a socket is network work, never on the caller's thread, which may be the main
+     * one). Never throws.
+     */
+    fun disconnectAll() {
+        val now = synchronized(open) { open.toList() }
+        if (now.isEmpty()) return
+        try {
+            Thread({
+                for (c in now) {
+                    try {
+                        c.disconnect()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }, "pintiv-off").apply { isDaemon = true }.start()
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun execute(request: HttpRequest): HttpResponse {
         val cancel = request.cancel
         if (cancel?.isCancelled == true) throw IOException("cancelled")
+        // The last check before anything leaves the device: with the app's `isEnabled` false, no request is made.
+        if (HostConsent.isWithdrawn) throw ConsentWithdrawnException()
         val connection = URL(request.url).openConnection() as? HttpURLConnection
             ?: throw IOException("not an HTTP URL")
         // Kept for the next request only after a successful answer read in full.
         var keep = false
+        synchronized(open) { open.add(connection) }
         try {
+            // Off between the check above and now: never connected.
+            if (HostConsent.isWithdrawn) throw ConsentWithdrawnException()
             if (cancel != null && !cancel.attach(connection)) throw IOException("cancelled")
             connection.requestMethod = request.method
+            // This connection only. (`defaultUseCaches` is one value for the whole process: setting it would turn the
+            // HTTP cache off for every connection the host app opens after, so pintiv never touches it.)
             connection.useCaches = false
-            connection.defaultUseCaches = false
             connection.instanceFollowRedirects = false
             connection.connectTimeout = request.connectTimeoutMillis
             connection.readTimeout = request.timeoutMillis
@@ -133,9 +198,15 @@ internal object UrlConnectionTransport : HttpTransport {
                 // Large bodies (a screenshot) stream instead of being copied again in memory. Small ones are
                 // buffered, so an error answer's body (its code) can always be read, whatever the status.
                 if (body.size > STREAMING_THRESHOLD || request.noResend) connection.setFixedLengthStreamingMode(body.size)
+                // The last check before the body leaves the device.
+                if (HostConsent.isWithdrawn) throw ConsentWithdrawnException()
                 try {
+                    // One write (so an early answer, a 413, is still read after a broken write). An upload the app
+                    // turns pintiv off during stops as its connection is disconnected ([disconnectAll]).
                     connection.outputStream.use { it.write(body) }
                 } catch (e: IOException) {
+                    // Disconnected because the app turned pintiv off: nothing more is read from it.
+                    if (HostConsent.isWithdrawn) throw ConsentWithdrawnException()
                     // The server may answer (413, 401, 403) and close before taking the whole body: its answer,
                     // when there is one, wins over the broken write.
                     val status = try {
@@ -162,6 +233,7 @@ internal object UrlConnectionTransport : HttpTransport {
             keep = request.keepAlive && status in 200..299
             return HttpResponse(status, headers, bytes)
         } finally {
+            synchronized(open) { open.remove(connection) }
             cancel?.detach()
             // A kept connection's stream was read to its end and closed above: the platform pools it.
             if (!keep) {

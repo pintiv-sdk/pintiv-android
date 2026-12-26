@@ -82,8 +82,9 @@ public object FeatureGate {
 
 /**
  * What kind of build of the host app is calling (`X-Pintiv-Build`, on every request): a debuggable app is [DEBUG],
- * else an app on pintiv's staging server, or one that `configure` marked a testing build, is [INTERNAL], else [STORE].
- * [DEBUG] and [INTERNAL] are testers.
+ * else one that `configure` marked a testing build is [INTERNAL], else [STORE]. [DEBUG] and [INTERNAL] are testers.
+ * The API host never makes a build a tester's: a store release left on staging by mistake stays [STORE], so App
+ * Review never records its users' screens.
  */
 @PintivInternalApi
 public enum class SdkBuild(public val wireName: String) {
@@ -98,13 +99,12 @@ public enum class SdkBuild(public val wireName: String) {
     internal companion object {
         /**
          * [debuggable] wins (a debug base URL override included); then a [testing] build (`configure`'s
-         * `PintivBuild.TESTING`, on any server: Google Play doesn't tell an app its track) or staging's base URL; else
-         * the store.
+         * `PintivBuild.TESTING`, on any server: Google Play doesn't tell an app its track), the only way a
+         * non-debuggable app becomes a tester's; else the store, on staging too.
          */
-        fun of(debuggable: Boolean, baseUrl: String?, testing: Boolean = false): SdkBuild = when {
+        fun of(debuggable: Boolean, testing: Boolean = false): SdkBuild = when {
             debuggable -> DEBUG
             testing -> INTERNAL
-            baseUrl != null && BaseUrls.sameServer(baseUrl, BaseUrls.STAGING) -> INTERNAL
             else -> STORE
         }
     }
